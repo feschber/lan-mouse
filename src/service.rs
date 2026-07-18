@@ -168,6 +168,7 @@ impl Service {
         let emulation_backend = config.emulation_backend().map(|b| b.into());
         let emulation = Emulation::new(
             emulation_backend,
+            config.emulation_options(),
             listener,
             Arc::clone(&emulation_window_id),
             notify_window_id.clone(),

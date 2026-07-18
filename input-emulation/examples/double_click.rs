@@ -12,7 +12,7 @@
 //! Two clicks 150ms apart are sent with libei-style timestamps.
 
 #[cfg(wlroots)]
-use input_emulation::{Backend, InputEmulation};
+use input_emulation::{Backend, EmulationOptions, InputEmulation};
 #[cfg(wlroots)]
 use input_event::{BTN_LEFT, Event, PointerEvent};
 #[cfg(wlroots)]
@@ -29,9 +29,13 @@ fn main() {
         .expect("failed to build runtime");
 
     runtime.block_on(async {
-        let mut emulation = InputEmulation::new(Some(Backend::Wlroots), Arc::new(Mutex::new(None)))
-            .await
-            .expect("this example requires a running wlroots compositor");
+        let mut emulation = InputEmulation::new(
+            Some(Backend::Wlroots),
+            EmulationOptions::default(),
+            Arc::new(Mutex::new(None)),
+        )
+        .await
+        .expect("this example requires a running wlroots compositor");
         emulation.create(0).await;
 
         let start = Instant::now();
