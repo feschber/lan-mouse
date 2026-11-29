@@ -2,7 +2,7 @@ use crate::config::local_commit;
 use crate::listen::{LanMouseListener, ListenEvent, ListenerCreationError};
 use futures::StreamExt;
 use input_emulation::{EmulationHandle, InputEmulation, InputEmulationError};
-use input_event::Event;
+use input_event::{Event, PointerEvent};
 use lan_mouse_proto::{Position, ProtoEvent};
 use local_channel::mpsc::{Receiver, Sender, channel};
 use std::{
@@ -22,6 +22,7 @@ pub(crate) struct Emulation {
     task: JoinHandle<()>,
     request_tx: Sender<EmulationRequest>,
     event_rx: Receiver<EmulationEvent>,
+    invert_vertical_scroll: Rc<Cell<bool>>,
 }
 
 pub(crate) enum EmulationEvent {
@@ -77,22 +78,30 @@ impl Emulation {
     pub(crate) fn new(
         backend: Option<input_emulation::Backend>,
         listener: LanMouseListener,
+        invert_vertical_scroll: bool,
     ) -> Self {
         let emulation_proxy = EmulationProxy::new(backend);
         let (request_tx, request_rx) = channel();
         let (event_tx, event_rx) = channel();
+        let invert_vertical_scroll = Rc::new(Cell::new(invert_vertical_scroll));
         let emulation_task = ListenTask {
             listener,
             emulation_proxy,
             request_rx,
             event_tx,
+            invert_vertical_scroll: Rc::clone(&invert_vertical_scroll),
         };
         let task = spawn_local(emulation_task.run());
         Self {
             task,
             request_tx,
             event_rx,
+            invert_vertical_scroll,
         }
+    }
+
+    pub(crate) fn set_invert_vertical_scroll(&self, enabled: bool) {
+        self.invert_vertical_scroll.set(enabled);
     }
 
     pub(crate) fn send_leave_event(&self, addr: SocketAddr) {
@@ -134,6 +143,7 @@ struct ListenTask {
     emulation_proxy: EmulationProxy,
     request_rx: Receiver<EmulationRequest>,
     event_tx: Sender<EmulationEvent>,
+    invert_vertical_scroll: Rc<Cell<bool>>,
 }
 
 impl ListenTask {
@@ -160,7 +170,10 @@ impl ListenTask {
                                 self.emulation_proxy.remove(addr);
                                 self.listener.reply(addr, ProtoEvent::Ack(0)).await;
                             }
-                            ProtoEvent::Input(event) => self.emulation_proxy.consume(event, addr),
+                            ProtoEvent::Input(event) => {
+                                let event = apply_scroll_inversion(event, self.invert_vertical_scroll.get());
+                                self.emulation_proxy.consume(event, addr);
+                            }
                             ProtoEvent::Ping => self.listener.reply(addr, ProtoEvent::Pong(self.emulation_proxy.emulation_active.get())).await,
                             // Peer's version handshake. Echo our own
                             // commit back so the peer's connect-side
@@ -222,6 +235,31 @@ impl ListenTask {
         }
         self.listener.terminate().await;
         self.emulation_proxy.terminate().await;
+    }
+}
+
+fn apply_scroll_inversion(event: Event, invert_vertical_scroll: bool) -> Event {
+    if !cfg!(windows) || !invert_vertical_scroll {
+        return event;
+    }
+
+    match event {
+        Event::Pointer(PointerEvent::Axis {
+            time,
+            axis: 0,
+            value,
+        }) => Event::Pointer(PointerEvent::Axis {
+            time,
+            axis: 0,
+            value: -value,
+        }),
+        Event::Pointer(PointerEvent::AxisDiscrete120 { axis: 0, value }) => {
+            Event::Pointer(PointerEvent::AxisDiscrete120 {
+                axis: 0,
+                value: value.saturating_neg(),
+            })
+        }
+        _ => event,
     }
 }
 
@@ -448,5 +486,62 @@ impl<T> Drop for DropGuard<T> {
         self.tx
             .send(self.on_drop.take().expect("item"))
             .expect("channel closed");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Event, PointerEvent, apply_scroll_inversion};
+    use input_event::KeyboardEvent;
+
+    #[test]
+    fn vertical_scroll_is_inverted_only_when_enabled_on_windows() {
+        let continuous = |value| {
+            Event::Pointer(PointerEvent::Axis {
+                time: 42,
+                axis: 0,
+                value,
+            })
+        };
+        let discrete = |value| Event::Pointer(PointerEvent::AxisDiscrete120 { axis: 0, value });
+
+        for (event, inverted) in [
+            (continuous(2.5), continuous(-2.5)),
+            (continuous(-2.5), continuous(2.5)),
+            (discrete(120), discrete(-120)),
+            (discrete(-120), discrete(120)),
+            (discrete(i32::MIN), discrete(i32::MAX)),
+        ] {
+            assert_eq!(apply_scroll_inversion(event, false), event);
+            let expected = if cfg!(windows) { inverted } else { event };
+            assert_eq!(apply_scroll_inversion(event, true), expected);
+        }
+    }
+
+    #[test]
+    fn scroll_inversion_leaves_other_input_alone() {
+        for event in [
+            Event::Pointer(PointerEvent::Axis {
+                time: 42,
+                axis: 1,
+                value: -2.5,
+            }),
+            Event::Pointer(PointerEvent::AxisDiscrete120 {
+                axis: 1,
+                value: 120,
+            }),
+            Event::Pointer(PointerEvent::Motion {
+                time: 42,
+                dx: 1.0,
+                dy: 2.0,
+            }),
+            Event::Keyboard(KeyboardEvent::Key {
+                time: 42,
+                key: 30,
+                state: 1,
+            }),
+        ] {
+            assert_eq!(apply_scroll_inversion(event, true), event);
+        }
     }
 }
