@@ -148,6 +148,7 @@ struct Window {
     surface: WlSurface,
     layer_surface: ZwlrLayerSurfaceV1,
     pos: Position,
+    size: (i32, i32),
 }
 
 impl Window {
@@ -204,6 +205,7 @@ impl Window {
         surface.commit();
         Window {
             pos,
+            size,
             buffer,
             surface,
             layer_surface,
@@ -721,8 +723,8 @@ impl Dispatch<WlPointer, ()> for State {
             wl_pointer::Event::Enter {
                 serial,
                 surface,
-                surface_x: _,
-                surface_y: _,
+                surface_x,
+                surface_y,
             } => {
                 // get client corresponding to the focused surface
                 {
@@ -733,13 +735,21 @@ impl Dispatch<WlPointer, ()> for State {
                         return;
                     }
                 }
-                let pos = app
+                let (pos, cross_axis) = app
                     .active_windows
                     .iter()
                     .find(|w| w.surface == surface)
-                    .map(|w| w.pos)
+                    .map(|w| {
+                        let (coord, extent) = match w.pos {
+                            Position::Left | Position::Right => (surface_y, w.size.1.max(1)),
+                            Position::Top | Position::Bottom => (surface_x, w.size.0.max(1)),
+                        };
+                        let normalized = (coord / extent as f64).clamp(0.0, 1.0);
+                        (w.pos, (normalized * 65534.0).round() as u16)
+                    })
                     .unwrap();
-                app.pending_events.push_back((pos, CaptureEvent::Begin));
+                app.pending_events
+                    .push_back((pos, CaptureEvent::BeginAt(cross_axis)));
             }
             wl_pointer::Event::Leave { .. } => {
                 /* There are rare cases, where when a window is opened in

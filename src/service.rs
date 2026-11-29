@@ -340,7 +340,9 @@ impl Service {
                 // we entered the capture zone for an incoming connection
                 // => notify it that its capture should be released
                 if let Some(incoming) = self.incoming_conn_info.get(&handle) {
-                    self.emulation.send_leave_event(incoming.addr);
+                    let vertical_edge = matches!(incoming.pos, Position::Left | Position::Right);
+                    let cross_axis = input_emulation::cursor_cross_axis(vertical_edge);
+                    self.emulation.send_leave_event(incoming.addr, cross_axis);
                 }
             }
             ICaptureEvent::CaptureDisabled => {

@@ -39,6 +39,9 @@ pub type CaptureHandle = u64;
 pub enum CaptureEvent {
     /// capture on this capture handle is now active
     Begin,
+    /// capture is active and the cross-axis cursor position is known.
+    /// Value is normalized to 0..=65534.
+    BeginAt(u16),
     /// input event coming from capture handle
     Input(Event),
 }
@@ -47,6 +50,7 @@ impl Display for CaptureEvent {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             CaptureEvent::Begin => write!(f, "begin capture"),
+            CaptureEvent::BeginAt(pos) => write!(f, "begin capture at {pos}"),
             CaptureEvent::Input(e) => write!(f, "{e}"),
         }
     }
