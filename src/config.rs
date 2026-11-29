@@ -40,7 +40,7 @@ pub fn local_commit() -> [u8; 8] {
     out
 }
 
-const CONFIG_FILE_NAME: &str = "config.toml";
+pub(crate) const CONFIG_FILE_NAME: &str = "config.toml";
 const CERT_FILE_NAME: &str = "lan-mouse.pem";
 
 fn default_path() -> Result<PathBuf, VarError> {
@@ -90,7 +90,7 @@ impl ConfigToml {
     }
 }
 
-#[derive(Parser, Debug)]
+#[derive(Parser, Debug, Default)]
 #[command(author, version=build::CLAP_LONG_VERSION, about, long_about = None)]
 struct Args {
     /// the listen port for lan-mouse
@@ -263,10 +263,14 @@ pub struct Config {
     config_dir: PathBuf,
     /// the (optional) toml config and it's path
     config_toml: Option<ConfigToml>,
-    // filesystem watcher
-    watcher: notify::RecommendedWatcher,
-    // channel for filesystem events
-    watch_rx: tokio::sync::mpsc::Receiver<Result<notify::Event, notify::Error>>,
+    // The protected receiver uses an immutable snapshot for the session.
+    watch: Option<ConfigWatch>,
+}
+
+#[derive(Debug)]
+struct ConfigWatch {
+    watcher: RecommendedWatcher,
+    events: tokio::sync::mpsc::Receiver<Result<notify::Event, notify::Error>>,
 }
 
 pub struct ConfigClient {
@@ -346,8 +350,10 @@ const DEFAULT_RELEASE_KEYS: [scancode::Linux; 4] =
 
 impl Config {
     pub fn new() -> Result<Self, ConfigError> {
-        let args = Args::parse();
+        Self::from_args(Args::parse())
+    }
 
+    fn from_args(args: Args) -> Result<Self, ConfigError> {
         // --config <file> overrules default location
         let config_path = args
             .config
@@ -388,39 +394,76 @@ impl Config {
             .unwrap_or(default_path()?.join(CERT_FILE_NAME));
 
         let (tx, watch_rx) = tokio::sync::mpsc::channel(16);
-        let watcher = RecommendedWatcher::new(
+        let mut watcher = RecommendedWatcher::new(
             move |res| {
                 let _ = tx.blocking_send(res);
             },
             notify::Config::default(),
         )?;
-        let mut config = Config {
+        watcher.watch(&config_dir, notify::RecursiveMode::NonRecursive)?;
+        Ok(Config {
             args,
             cert_path,
             config_path,
             config_dir,
             config_toml,
-            watcher,
-            watch_rx,
-        };
-        config.watch()?;
-        Ok(config)
+            watch: Some(ConfigWatch {
+                watcher,
+                events: watch_rx,
+            }),
+        })
     }
 
-    fn watch(&mut self) -> Result<(), notify::Error> {
-        self.watcher
-            .watch(&self.config_dir, notify::RecursiveMode::NonRecursive)?;
-        Ok(())
+    pub(crate) fn has_fixed_pairing(&self) -> bool {
+        self.watch.is_none()
     }
 
-    fn unwatch(&mut self) -> Result<(), notify::Error> {
-        self.watcher.unwatch(&self.config_dir)?;
-        Ok(())
+    #[cfg(any(test, all(windows, feature = "fixed-windows-pairing")))]
+    pub(crate) fn fixed_pairing(dir: &Path, contents: &str) -> Result<Self, ConfigError> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Pairing {
+            authorized_fingerprints: HashMap<String, String>,
+        }
+        let Pairing {
+            authorized_fingerprints,
+        } = toml::from_str(contents)?;
+        let mut keys = authorized_fingerprints.keys();
+        let valid = keys.next().is_some_and(|fp| {
+            fp.len() == 95
+                && fp.split(':').all(|part| {
+                    part.len() == 2
+                        && part
+                            .bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                })
+        });
+        if !valid || keys.next().is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "expected one lowercase SHA-256 certificate fingerprint",
+            )
+            .into());
+        }
+        Ok(Self {
+            args: Args::default(),
+            cert_path: dir.join(CERT_FILE_NAME),
+            config_path: dir.join(CONFIG_FILE_NAME),
+            config_dir: dir.to_owned(),
+            config_toml: Some(ConfigToml {
+                authorized_fingerprints: Some(authorized_fingerprints),
+                ..Default::default()
+            }),
+            watch: None,
+        })
     }
 
     pub async fn changed(&mut self) -> Result<(), notify::Error> {
         loop {
-            let event = self.watch_rx.recv().await.expect("channel closed");
+            let Some(watch) = &mut self.watch else {
+                return std::future::pending().await;
+            };
+            let event = watch.events.recv().await.expect("channel closed");
             let event = event.expect("filesystem event");
             if event.paths.contains(&self.config_path)
                 && matches!(
@@ -524,6 +567,9 @@ impl Config {
     }
 
     pub fn read_from_disk(&mut self) -> Result<bool, io::Error> {
+        if self.has_fixed_pairing() {
+            return Ok(false);
+        }
         log::info!("reading config from {:?}", self.config_path);
 
         let current_config = fs::read_to_string(&self.config_path)?;
@@ -554,6 +600,12 @@ impl Config {
     }
 
     pub fn write_back(&mut self) -> Result<(), io::Error> {
+        let Some(watch) = &mut self.watch else {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "the installed pairing is read-only",
+            ));
+        };
         log::info!("writing config to {:?}", self.config_path);
         /* the new config */
         let new_config = self.config_toml.clone().unwrap_or_default();
@@ -568,19 +620,83 @@ impl Config {
          * For now we just override the config file.
          */
 
-        let _ = self.unwatch();
+        let _ = watch.watcher.unwatch(&self.config_dir);
         /* write new config to file */
-        if let Some(p) = self.config_path().parent() {
+        if let Some(p) = self.config_path.parent() {
             fs::create_dir_all(p)?;
         }
         {
-            let mut f = File::create(self.config_path())?;
+            let mut f = File::create(&self.config_path)?;
             f.write_all(new_config.as_bytes())?;
             f.sync_all()?;
         }
 
-        let _ = self.watch();
+        let _ = watch
+            .watcher
+            .watch(&self.config_dir, notify::RecursiveMode::NonRecursive);
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::FutureExt;
+
+    #[test]
+    fn fixed_pairing_stays_immutable_for_the_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let fp = ["ab"; 32].join(":");
+        let text = format!("[authorized_fingerprints]\n\"{fp}\" = \"sender\"\n");
+        let mut config = Config::fixed_pairing(dir.path(), &text).unwrap();
+        assert!(config.has_fixed_pairing());
+        assert!(config.clients().is_empty());
+        assert_eq!(config.cert_path(), dir.path().join(CERT_FILE_NAME));
+        fs::write(config.config_path(), "").unwrap();
+        assert!(!config.read_from_disk().unwrap());
+        assert!(config.changed().now_or_never().is_none());
+        assert_eq!(
+            config.write_back().unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(fs::read_to_string(config.config_path()).unwrap(), "");
+        assert_eq!(config.authorized_fingerprints()[&fp], "sender");
+    }
+
+    #[test]
+    fn fixed_pairing_requires_one_fingerprint_and_rejects_other_settings() {
+        let fp = ["0a"; 32].join(":");
+        let text = format!("[authorized_fingerprints]\n\"{fp}\" = \"sender\"\n");
+        for invalid in [
+            String::new(),
+            "[authorized_fingerprints]".into(),
+            text.replace(&fp, "ab"),
+            text.replace(&fp, &fp.to_uppercase()),
+            format!("{text}\"{}\" = \"second\"\n", ["11"; 32].join(":")),
+            format!("cert_path = 'other.pem'\n{text}"),
+            format!("{text}[[clients]]\nposition = 'left'\n"),
+        ] {
+            assert!(Config::fixed_pairing(Path::new("."), &invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn regular_receiver_keeps_editable_pairings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CONFIG_FILE_NAME);
+        let args = Args {
+            config: Some(path.clone()),
+            ..Args::default()
+        };
+        let mut config = Config::from_args(args).unwrap();
+        assert!(!config.has_fixed_pairing());
+        let pair = HashMap::from([(["0a"; 32].join(":"), "sender".into())]);
+        config.set_authorized_keys(pair.clone());
+        config.write_back().unwrap();
+        assert_eq!(
+            ConfigToml::new(&path).unwrap().authorized_fingerprints,
+            Some(pair)
+        );
     }
 }

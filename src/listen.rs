@@ -68,6 +68,7 @@ impl LanMouseListener {
         port: u16,
         cert: Certificate,
         authorized_keys: Arc<RwLock<HashMap<String, String>>>,
+        report_pairing_requests: bool,
     ) -> Result<Self, ListenerCreationError> {
         let (listen_tx, listen_rx) = channel();
         let (request_port_change, mut request_port_change_rx) = channel();
@@ -79,24 +80,15 @@ impl LanMouseListener {
             let connection_attempts = connection_attempts.clone();
             Some(Arc::new(
                 move |certs: &[Vec<u8>], _chains: &[CertificateDer<'static>]| {
-                    assert!(certs.len() == 1);
-                    let fingerprints = certs
-                        .iter()
-                        .map(|c| crypto::generate_fingerprint(c))
-                        .collect::<Vec<_>>();
-                    if authorized
-                        .read()
-                        .expect("lock")
-                        .contains_key(&fingerprints[0])
-                    {
-                        Ok(())
-                    } else {
-                        let fingerprint = fingerprints.into_iter().next().expect("fingerprint");
-                        connection_attempts
-                            .lock()
-                            .expect("lock")
-                            .push_back(fingerprint);
-                        Err(webrtc_dtls::Error::ErrVerifyDataMismatch)
+                    match check_client_certificate(certs, &authorized.read().expect("lock")) {
+                        Ok(()) => Ok(()),
+                        Err(fingerprint) => {
+                            if let Some(fp) = fingerprint.filter(|_| report_pairing_requests) {
+                                let mut attempts = connection_attempts.lock().expect("lock");
+                                attempts.push_back(fp);
+                            }
+                            Err(webrtc_dtls::Error::ErrVerifyDataMismatch)
+                        }
                     }
                 },
             ))
@@ -234,6 +226,22 @@ impl LanMouseListener {
     }
 }
 
+fn check_client_certificate(
+    certs: &[Vec<u8>],
+    authorized: &HashMap<String, String>,
+) -> Result<(), Option<String>> {
+    let [cert] = certs else { return Err(None) };
+    if cert.is_empty() {
+        return Err(None);
+    }
+    let fingerprint = crypto::generate_fingerprint(cert);
+    if authorized.contains_key(&fingerprint) {
+        Ok(())
+    } else {
+        Err(Some(fingerprint))
+    }
+}
+
 impl Stream for LanMouseListener {
     type Item = ListenEvent;
 
@@ -280,4 +288,27 @@ async fn read_loop(
         .expect("connection not found");
     conns.remove(index);
     Ok(())
+}
+
+#[cfg(test)]
+mod certificate_tests {
+    use super::*;
+
+    #[test]
+    fn requires_one_paired_client_certificate() {
+        let trusted = vec![1, 2, 3];
+        let other = vec![4, 5, 6];
+        let keys = HashMap::from([(crypto::generate_fingerprint(&trusted), "paired".into())]);
+        assert_eq!(
+            check_client_certificate(std::slice::from_ref(&trusted), &keys),
+            Ok(())
+        );
+        assert_eq!(
+            check_client_certificate(std::slice::from_ref(&other), &keys),
+            Err(Some(crypto::generate_fingerprint(&other)))
+        );
+        for invalid in [vec![], vec![vec![]], vec![trusted, other]] {
+            assert_eq!(check_client_certificate(&invalid, &keys), Err(None));
+        }
+    }
 }
