@@ -64,6 +64,7 @@ fn default_path() -> Result<PathBuf, VarError> {
 struct ConfigToml {
     capture_backend: Option<CaptureBackend>,
     emulation_backend: Option<EmulationBackend>,
+    windows_invert_vertical_scroll: Option<bool>,
     port: Option<u16>,
     release_bind: Option<Vec<scancode::Linux>>,
     cert_path: Option<PathBuf>,
@@ -472,6 +473,13 @@ impl Config {
             .or(self.config_toml.as_ref().and_then(|c| c.emulation_backend))
     }
 
+    pub fn windows_invert_vertical_scroll(&self) -> bool {
+        self.config_toml
+            .as_ref()
+            .and_then(|c| c.windows_invert_vertical_scroll)
+            .unwrap_or(false)
+    }
+
     /// the port to use (initially)
     pub fn port(&self) -> u16 {
         self.args
@@ -582,5 +590,29 @@ impl Config {
         let _ = self.watch();
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ConfigToml;
+
+    #[test]
+    fn windows_scroll_inversion_defaults_to_disabled() {
+        let config: ConfigToml = toml::from_str("port = 4242").unwrap();
+
+        assert!(!config.windows_invert_vertical_scroll.unwrap_or(false));
+    }
+
+    #[test]
+    fn windows_scroll_inversion_survives_config_serialization() {
+        for enabled in [false, true] {
+            let contents = format!("windows_invert_vertical_scroll = {enabled}");
+            let config: ConfigToml = toml::from_str(&contents).unwrap();
+            let saved = toml_edit::ser::to_string_pretty(&config).unwrap();
+            let reloaded: ConfigToml = toml_edit::de::from_str(&saved).unwrap();
+
+            assert_eq!(reloaded.windows_invert_vertical_scroll, Some(enabled));
+        }
     }
 }
