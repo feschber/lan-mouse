@@ -1766,6 +1766,7 @@ dependencies = [
  "sha2",
  "shadow-rs",
  "slab",
+ "tempfile",
  "thiserror 2.0.18",
  "tokio",
  "tokio-util",
@@ -1773,6 +1774,7 @@ dependencies = [
  "toml_edit 0.22.27",
  "webrtc-dtls",
  "webrtc-util",
+ "windows",
 ]
 
 [[package]]
