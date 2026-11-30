@@ -1,8 +1,7 @@
 {
   description = "Nix Flake for lan-mouse";
   inputs = {
-    # 26.05 used here to keep allowing builds on x86_64-darwin, bump this to unstable once they deprecate 26.05
-    nixpkgs.url = "github:nixos/nixpkgs/nixos-26.05";
+    nixpkgs.url = "github:nixos/nixpkgs/nixos-unstable";
     rust-overlay = {
       url = "github:oxalica/rust-overlay";
       inputs.nixpkgs.follows = "nixpkgs";
@@ -17,6 +16,12 @@
     }:
     let
       inherit (nixpkgs) lib;
+
+      nixpkgs-darwin = fetchTarball {
+        url = "https://github.com/NixOS/nixpkgs/archive/54a944dd593ecbb99207abbad072442e0c7fed09.tar.gz";
+        sha256 = "sha256-M9HVHBFmiu+xEVe7qImwJPpLfJTacmhqHQ+jguFes5w=";
+      };
+
       forEachPkgs =
         f:
         lib.genAttrs
@@ -29,25 +34,21 @@
           (
             system:
             let
-              pkgs = import nixpkgs {
+              pkgs = import (if system == "x86_64-darwin" then nixpkgs-darwin else nixpkgs) {
                 inherit system;
                 overlays = [
                   rust-overlay.overlays.default
-
-                  #NOTE: appstream's meson build injects the literal string
-                  # "none required" into linker flags on 'aarch64-darwin', causing clang to fail.
-                  # remove this overlay once we bump nixpkgs to unstable branch
-                  (
-                    final: prev:
-                    lib.optionalAttrs prev.stdenv.hostPlatform.isDarwin {
-                      appstream = prev.appstream.overrideAttrs (old: {
-                        postConfigure = (old.postConfigure or "") + ''
-                          substituteInPlace build.ninja \
-                            --replace-fail "none required" ""
-                        '';
-                      });
-                    }
-                  )
+                ]
+                ++ lib.optionals (system == "x86_64-darwin") [
+                  # libfyaml leaks literal string "none required" into libfyaml.pc on x86_64-darwin.
+                  (final: prev: {
+                    libfyaml = prev.libfyaml.overrideAttrs (old: {
+                      postFixup = (old.postFixup or "") + ''
+                        substituteInPlace $dev/lib/pkgconfig/libfyaml.pc \
+                          --replace-fail "none required" ""
+                      '';
+                    });
+                  })
                 ];
               };
               # Default toolchain for devshell
