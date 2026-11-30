@@ -36,6 +36,9 @@ jobs:
         with:
           name: lan-mouse
           authToken: "${{ secrets.CACHIX_AUTH_TOKEN }}"
+          # cachix-action's default install uses a nixpkgs that has dropped
+          # x86_64-darwin (26.11), so install cachix from a pinned nixpkgs instead
+          installCommand: "${{ matrix.os == 'macos-15-intel' && 'nix-env --quiet -j8 -iA cachix -f https://github.com/NixOS/nixpkgs/archive/54a944dd593ecbb99207abbad072442e0c7fed09.tar.gz' || '' }}"
 
       - name: Build lan-mouse (x86_64-linux)
         if: matrix.os == 'ubuntu-latest'
