@@ -63,6 +63,7 @@ fn default_path() -> Result<PathBuf, VarError> {
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 struct ConfigToml {
     capture_backend: Option<CaptureBackend>,
+    capture_accelerated_motion: Option<bool>,
     emulation_backend: Option<EmulationBackend>,
     port: Option<u16>,
     release_bind: Option<Vec<scancode::Linux>>,
@@ -104,6 +105,12 @@ struct Args {
     /// capture backend override
     #[arg(long)]
     capture_backend: Option<CaptureBackend>,
+
+    /// If true, the layer-shell capture backend forwards accelerated
+    /// relative pointer motion (dx/dy) instead of unaccelerated motion.
+    /// Default: false.
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    capture_accelerated_motion: Option<bool>,
 
     /// emulation backend override
     #[arg(long)]
@@ -465,6 +472,19 @@ impl Config {
             .or(self.config_toml.as_ref().and_then(|c| c.capture_backend))
     }
 
+    /// If true, the layer-shell capture backend forwards accelerated
+    /// relative pointer motion (`dx`/`dy`) instead of unaccelerated
+    /// motion. CLI overrides the config file. Defaults to false.
+    pub fn capture_accelerated_motion(&self) -> bool {
+        self.args
+            .capture_accelerated_motion
+            .or(self
+                .config_toml
+                .as_ref()
+                .and_then(|c| c.capture_accelerated_motion))
+            .unwrap_or(false)
+    }
+
     /// optional input-emulation backend override
     pub fn emulation_backend(&self) -> Option<EmulationBackend> {
         self.args
@@ -582,5 +602,28 @@ impl Config {
         let _ = self.watch();
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capture_accelerated_motion_defaults_to_unset() {
+        let c: ConfigToml = toml::from_str("port = 4242").unwrap();
+        assert_eq!(c.capture_accelerated_motion, None);
+    }
+
+    #[test]
+    fn capture_accelerated_motion_parses_true() {
+        let c: ConfigToml = toml::from_str("capture_accelerated_motion = true").unwrap();
+        assert_eq!(c.capture_accelerated_motion, Some(true));
+    }
+
+    #[test]
+    fn capture_accelerated_motion_parses_false() {
+        let c: ConfigToml = toml::from_str("capture_accelerated_motion = false").unwrap();
+        assert_eq!(c.capture_accelerated_motion, Some(false));
     }
 }
