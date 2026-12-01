@@ -395,6 +395,12 @@ release_bind = [ "KeyA", "KeyS", "KeyD", "KeyF" ]
 # optional port (defaults to 4242)
 port = 4242
 
+# layer-shell only: send accelerated pointer motion (dx/dy) instead of
+# unaccelerated motion (dx_unaccel/dy_unaccel). Default is false.
+# Useful when the receiving compositor treats virtual-pointer motion as
+# already in screen space (Hyprland, Sway, other wlroots compositors).
+# capture_accelerated_motion = true
+
 # list of authorized tls certificate fingerprints that
 # are accepted for incoming traffic
 [authorized_fingerprints]
@@ -482,7 +488,7 @@ The following sections detail the emulation and capture backends provided by lan
 | MacOS                     |                          |                          |                          |   :heavy_check_mark:                   |     |
 | X11                       |                          |                          |                          |                                        | WIP |
 
-- `layer-shell`: This backend creates a single pixel wide window on the edges of Displays to capture the cursor using the [layer-shell protocol](https://wayland.app/protocols/wlr-layer-shell-unstable-v1).
+- `layer-shell`: This backend creates a single pixel wide window on the edges of Displays to capture the cursor using the [layer-shell protocol](https://wayland.app/protocols/wlr-layer-shell-unstable-v1). By default it forwards unaccelerated relative motion so the receiving compositor can apply its own acceleration. Set `capture_accelerated_motion = true` (or pass `--capture-accelerated-motion`) to forward accelerated `dx`/`dy` instead. That is useful on compositors such as Hyprland and Sway, where `zwlr_virtual_pointer_v1.motion` is already in global compositor space and is not accelerated again.
 - `libei`: This backend uses [libei](https://gitlab.freedesktop.org/libinput/libei) and is supported by GNOME >= 45 or KDE Plasma >= 6.1.
 - `windows`: Backend for input capture on Windows.
 - `macos`: Backend for input capture on MacOS.

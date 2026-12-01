@@ -128,6 +128,9 @@ struct State {
     pending_events: VecDeque<(Position, CaptureEvent)>,
     outputs: Vec<Output>,
     scroll_discrete_pending: bool,
+    /// When true, forward accelerated RelativeMotion dx/dy instead of
+    /// dx_unaccel/dy_unaccel.
+    accelerated_motion: bool,
 }
 
 struct Inner {
@@ -268,8 +271,33 @@ fn draw(f: &mut File, (width, height): (u32, u32)) {
     }
 }
 
+/// Pick the relative-motion delta the layer-shell backend should forward.
+///
+/// The relative-pointer protocol reports both accelerated, surface-local
+/// motion (`dx`/`dy`) and unaccelerated motion (`dx_unaccel`/`dy_unaccel`).
+/// The default is unaccelerated, so a receiving compositor can apply its
+/// own acceleration. Some compositors (notably Hyprland and other
+/// wlroots compositors) treat `zwlr_virtual_pointer_v1.motion` as already
+/// in global compositor space and do not accelerate it, so callers can
+/// opt in to the accelerated values instead.
+fn relative_motion_delta(
+    dx: f64,
+    dy: f64,
+    dx_unaccel: f64,
+    dy_unaccel: f64,
+    accelerated: bool,
+) -> (f64, f64) {
+    if accelerated {
+        (dx, dy)
+    } else {
+        (dx_unaccel, dy_unaccel)
+    }
+}
+
 impl LayerShellInputCapture {
-    pub fn new() -> std::result::Result<Self, LayerShellCaptureCreationError> {
+    pub fn new(
+        accelerated_motion: bool,
+    ) -> std::result::Result<Self, LayerShellCaptureCreationError> {
         let conn = Connection::connect_to_env()?;
         let (global_list, mut queue) = registry_queue_init::<State>(&conn)?;
 
@@ -335,6 +363,7 @@ impl LayerShellInputCapture {
             pending_events: VecDeque::new(),
             outputs: vec![],
             scroll_discrete_pending: false,
+            accelerated_motion,
         };
 
         for global in state.global_list.contents().clone_list() {
@@ -356,6 +385,10 @@ impl LayerShellInputCapture {
         state.read_guard = Some(read_guard);
 
         let inner = AsyncFd::new(Inner { queue, state })?;
+
+        if accelerated_motion {
+            log::info!("layer-shell capture: forwarding accelerated pointer motion");
+        }
 
         Ok(LayerShellInputCapture(inner))
     }
@@ -873,13 +906,16 @@ impl Dispatch<ZwpRelativePointerV1, ()> for State {
         if let zwp_relative_pointer_v1::Event::RelativeMotion {
             utime_hi,
             utime_lo,
-            dx_unaccel: dx,
-            dy_unaccel: dy,
-            ..
+            dx,
+            dy,
+            dx_unaccel,
+            dy_unaccel,
         } = event
         {
             if let Some(window) = &app.focused {
                 let time = ((((utime_hi as u64) << 32) | utime_lo as u64) / 1000) as u32;
+                let (dx, dy) =
+                    relative_motion_delta(dx, dy, dx_unaccel, dy_unaccel, app.accelerated_motion);
                 app.pending_events.push_back((
                     window.pos,
                     CaptureEvent::Input(Event::Pointer(PointerEvent::Motion { time, dx, dy })),
@@ -1019,3 +1055,24 @@ delegate_noop!(State: ignore wl_buffer::WlBuffer);
 delegate_noop!(State: ignore WlSurface);
 delegate_noop!(State: ignore ZwpKeyboardShortcutsInhibitorV1);
 delegate_noop!(State: ignore ZwpLockedPointerV1);
+
+#[cfg(test)]
+mod tests {
+    use super::relative_motion_delta;
+
+    #[test]
+    fn relative_motion_delta_defaults_to_unaccelerated() {
+        assert_eq!(
+            relative_motion_delta(1.5, -2.5, 10.0, -20.0, false),
+            (10.0, -20.0)
+        );
+    }
+
+    #[test]
+    fn relative_motion_delta_opt_in_uses_accelerated() {
+        assert_eq!(
+            relative_motion_delta(1.5, -2.5, 10.0, -20.0, true),
+            (1.5, -2.5)
+        );
+    }
+}
