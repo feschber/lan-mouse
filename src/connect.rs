@@ -262,18 +262,10 @@ async fn connect_to_handle(
         conns.lock().await.insert(addr, conn.clone());
         connecting.lock().await.remove(&handle);
 
-        // Best-effort version handshake. Send our commit hash once
-        // immediately after the DTLS handshake; the listen side
-        // mirrors a Hello back so the receive loop can populate
-        // `peer_commit`. Old peers will silently skip this event
-        // per the forward-compat handler in [`receive_loop`].
-        let (buf, len) = ProtoEvent::Hello {
-            commit: local_commit(),
-        }
-        .into();
-        if let Err(e) = conn.send(&buf[..len]).await {
-            log::debug!("hello send to {addr} failed: {e}");
-        }
+        // Do not initiate Hello from the connect side: v0.11.0 listeners break
+        // their read loop on unknown EventType::Hello, tearing down the
+        // connection (#559). Instead, modern listeners send Hello on Accept and
+        // `receive_loop` replies with our commit hash once it receives one.
 
         // poll connection for active
         spawn_local(ping_pong(addr, conn.clone(), ping_response.clone()));
@@ -332,6 +324,7 @@ async fn receive_loop(
     ping_response: Rc<RefCell<HashSet<SocketAddr>>>,
 ) {
     let mut buf = [0u8; MAX_EVENT_SIZE];
+    let mut sent_hello = false;
     while conn.recv(&mut buf).await.is_ok() {
         match buf.try_into() {
             Ok(event) => {
@@ -344,6 +337,16 @@ async fn receive_loop(
                     }
                     ProtoEvent::Hello { commit } => {
                         client_manager.set_peer_commit(handle, Some(commit));
+                        if !sent_hello {
+                            sent_hello = true;
+                            let (buf, len): ([u8; MAX_EVENT_SIZE], usize) = ProtoEvent::Hello {
+                                commit: local_commit(),
+                            }
+                            .into();
+                            if let Err(e) = conn.send(&buf[..len]).await {
+                                log::debug!("hello reply to {addr} failed: {e}");
+                            }
+                        }
                     }
                     event => tx.send((handle, event)).expect("channel closed"),
                 }
