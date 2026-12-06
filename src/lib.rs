@@ -11,4 +11,6 @@ mod listen;
 pub mod service;
 mod share;
 #[cfg(windows)]
-pub mod winservice;
+pub mod windows;
+#[cfg(windows)]
+pub mod windows_service;

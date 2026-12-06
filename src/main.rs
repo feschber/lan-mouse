@@ -14,8 +14,10 @@ use lan_mouse_ipc::{IpcError, IpcListenerCreationError};
 use std::{
     future::Future,
     io,
-    process::{self, Child},
+    process::{self},
 };
+#[cfg(feature = "gtk")]
+use std::process::Child;
 use thiserror::Error;
 use tokio::task::LocalSet;
 
@@ -41,17 +43,18 @@ enum LanMouseError {
 }
 
 fn main() {
-    // `lan-mouse.exe service`: run as the Windows service (before anything
-    // touches the configuration, which belongs to the user, not SYSTEM)
-    #[cfg(windows)]
-    if std::env::args().nth(1).as_deref() == Some("service") {
-        lan_mouse::winservice::main();
-        return;
-    }
-
     // init logging
     let env = Env::default().filter_or("LAN_MOUSE_LOG_LEVEL", "info");
     env_logger::init_from_env(env);
+
+    #[cfg(windows)]
+    if std::env::args_os().nth(1).as_deref() == Some("win-svc".as_ref()) {
+        if let Err(error) = lan_mouse::windows_service::run_dispatch() {
+            log::error!("{error}");
+            process::exit(1);
+        }
+        return;
+    }
 
     if let Err(e) = run() {
         log::error!("{e}");
@@ -66,6 +69,14 @@ fn run() -> Result<(), LanMouseError> {
             Command::TestEmulation(args) => run_async(emulation_test::run(config, args))?,
             Command::TestCapture(args) => run_async(capture_test::run(config, args))?,
             Command::Cli(cli_args) => run_async(lan_mouse_cli::run(cli_args))?,
+            #[cfg(windows)]
+            Command::Install => lan_mouse::windows::install().map_err(io::Error::other)?,
+            #[cfg(windows)]
+            Command::Uninstall => lan_mouse::windows::uninstall().map_err(io::Error::other)?,
+            #[cfg(windows)]
+            Command::Status => lan_mouse::windows_service::service_status().map_err(io::Error::other)?,
+            #[cfg(windows)]
+            Command::WinSvc => lan_mouse::windows_service::run_dispatch().map_err(io::Error::other)?,
             Command::Daemon => {
                 // if daemon is specified we run the service
                 match run_async(run_service(config)) {
@@ -134,6 +145,7 @@ where
     Ok(runtime.block_on(LocalSet::new().run_until(f))?)
 }
 
+#[cfg(feature = "gtk")]
 fn start_service() -> Result<Child, io::Error> {
     let child = process::Command::new(std::env::current_exe()?)
         .args(std::env::args().skip(1))

@@ -13,7 +13,7 @@ and other open source tools like [Deskflow](https://github.com/deskflow/deskflow
 
 Focus lies on performance, ease of use and a maintainable implementation that can be expanded to support additional backends for e.g. Android, iOS, ... in the future.
 
-***blazingly fast™*** because it's written in rust.
+***blazingly fastв„ў*** because it's written in rust.
 
 - _Now with a gtk frontend_
 
@@ -124,13 +124,13 @@ lock screen from another device, run Lan Mouse as a service. In an
 administrator PowerShell:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File packaging\windows\install-service.ps1 -Exe <path to lan-mouse.exe>
+lan-mouse.exe install
 ```
 
-The `LanMouse` service starts Lan Mouse in the signed-in user's session with
-system rights (like Barrier's service) and restarts it if it exits. It keeps
-using that user's configuration. Control it with `Start-Service LanMouse` /
-`Stop-Service LanMouse`; remove it with `install-service.ps1 -Uninstall`.
+The Windows service starts a daemon in the active console session using the
+machine configuration in `C:\ProgramData\lan-mouse`. Install the service
+from an administrator-controlled binary directory. Use `lan-mouse.exe status`
+to query it and `lan-mouse.exe uninstall` to remove it.
 
 </details>
 

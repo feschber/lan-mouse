@@ -136,6 +136,18 @@ pub enum Command {
     Cli(CliArgs),
     /// run in daemon mode
     Daemon,
+    /// Install the Windows service.
+    #[cfg(windows)]
+    Install,
+    /// Uninstall the Windows service.
+    #[cfg(windows)]
+    Uninstall,
+    /// Query the Windows service status.
+    #[cfg(windows)]
+    Status,
+    #[cfg(windows)]
+    #[command(hide = true)]
+    WinSvc,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, ValueEnum)]
