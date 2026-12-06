@@ -72,6 +72,9 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 clipboard-rs = "0.3.5"
 notify = "8.2.0"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+clipboard-rs = { version = "0.3.5", features = ["wayland"] }
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.148"
 
