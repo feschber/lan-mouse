@@ -128,6 +128,10 @@ struct State {
     pending_events: VecDeque<(Position, CaptureEvent)>,
     outputs: Vec<Output>,
     scroll_discrete_pending: bool,
+    /// Last wl_pointer.enter coordinates, used to deposit the cursor
+    /// just inside the screen when the lock is released.
+    last_surface_x: f64,
+    last_surface_y: f64,
 }
 
 struct Inner {
@@ -335,6 +339,8 @@ impl LayerShellInputCapture {
             pending_events: VecDeque::new(),
             outputs: vec![],
             scroll_discrete_pending: false,
+            last_surface_x: 0.0,
+            last_surface_y: 0.0,
         };
 
         for global in state.global_list.contents().clone_list() {
@@ -477,9 +483,27 @@ impl State {
     fn ungrab(&mut self) {
         // get focused client
         let window = match self.focused.as_ref() {
-            Some(focused) => focused,
+            Some(focused) => focused.clone(),
             None => return,
         };
+
+        // Deposit the pointer just inside the screen so it is not left
+        // sitting on the 1px barrier. Otherwise the next push against
+        // the same edge does not generate a new wl_pointer.enter until
+        // the pointer first leaves the surface. The hint is
+        // double-buffered and must be committed before the lock is
+        // destroyed.
+        if let Some(pointer_lock) = &self.pointer_lock {
+            const INSET: f64 = 40.0;
+            let (hx, hy) = match window.pos {
+                Position::Top => (self.last_surface_x, INSET),
+                Position::Bottom => (self.last_surface_x, -INSET),
+                Position::Left => (INSET, self.last_surface_y),
+                Position::Right => (-INSET, self.last_surface_y),
+            };
+            pointer_lock.set_cursor_position_hint(hx, hy);
+            window.surface.commit();
+        }
 
         // ungrab surface
         window
@@ -721,9 +745,11 @@ impl Dispatch<WlPointer, ()> for State {
             wl_pointer::Event::Enter {
                 serial,
                 surface,
-                surface_x: _,
-                surface_y: _,
+                surface_x,
+                surface_y,
             } => {
+                app.last_surface_x = surface_x;
+                app.last_surface_y = surface_y;
                 // get client corresponding to the focused surface
                 {
                     if let Some(window) = app.active_windows.iter().find(|w| w.surface == surface) {

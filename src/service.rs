@@ -19,6 +19,7 @@ use std::{
     io,
     net::{IpAddr, SocketAddr},
     sync::{Arc, RwLock},
+    time::{Duration, Instant},
 };
 use thiserror::Error;
 use tokio::{process::Command, signal, sync::Notify};
@@ -74,6 +75,11 @@ struct Incoming {
     fingerprint: String,
     addr: SocketAddr,
     pos: Position,
+    /// When this peer last sent Enter. Hits on the return-edge
+    /// EnterOnly barrier within RETURN_BARRIER_GRACE of this
+    /// instant are ignored so the arriving pointer is not bounced
+    /// back immediately.
+    last_entered: Instant,
 }
 
 impl Service {
@@ -301,6 +307,13 @@ impl Service {
                     });
                 } else {
                     self.update_incoming(addr, pos, fingerprint);
+                    if let Some(incoming) = self
+                        .incoming_conn_info
+                        .values_mut()
+                        .find(|i| i.addr == addr)
+                    {
+                        incoming.last_entered = Instant::now();
+                    }
                 }
             }
             EmulationEvent::Disconnected { addr } => {
@@ -348,7 +361,22 @@ impl Service {
                 // we entered the capture zone for an incoming connection
                 // => notify it that its capture should be released
                 if let Some(incoming) = self.incoming_conn_info.get(&handle) {
-                    self.emulation.send_leave_event(incoming.addr);
+                    // The return barrier is a 1px layer-shell surface on the
+                    // edge the peer entered from. The pointer is often still
+                    // sitting on that surface when a new Enter arrives, so
+                    // releasing the previous grab re-emits wl_pointer.enter
+                    // and would immediately bounce the peer back.
+                    const RETURN_BARRIER_GRACE: Duration = Duration::from_millis(500);
+                    if incoming.last_entered.elapsed() < RETURN_BARRIER_GRACE {
+                        log::info!(
+                            "ignoring return barrier for {} (entered {:.0}ms ago)",
+                            incoming.addr,
+                            incoming.last_entered.elapsed().as_secs_f64() * 1000.0
+                        );
+                    } else {
+                        let addr = incoming.addr;
+                        self.emulation.send_leave_event(addr);
+                    }
                 }
             }
             ICaptureEvent::CaptureDisabled => {
@@ -420,6 +448,7 @@ impl Service {
                 fingerprint,
                 addr,
                 pos,
+                last_entered: Instant::now(),
             },
         );
     }
