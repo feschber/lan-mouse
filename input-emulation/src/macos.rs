@@ -22,14 +22,16 @@ use keycode::{KeyMap, KeyMapping};
 use std::cell::Cell;
 use std::collections::HashSet;
 use std::rc::Rc;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::{sync::Notify, task::JoinHandle};
+use tokio::{sync::mpsc, task::JoinHandle};
 
 use super::error::MacOSEmulationCreationError;
 
 const DEFAULT_REPEAT_DELAY: Duration = Duration::from_millis(500);
 const DEFAULT_REPEAT_INTERVAL: Duration = Duration::from_millis(32);
+/// How long a key-up for the repeating key waits for a new key-down before it
+/// takes effect; absorbs compositor repeats forwarded as key-up/key-down pairs.
+const RELEASE_GRACE: Duration = Duration::from_millis(15);
 const DOUBLE_CLICK_INTERVAL: Duration = Duration::from_millis(500);
 
 pub(crate) struct MacOSEmulation {
@@ -37,6 +39,8 @@ pub(crate) struct MacOSEmulation {
     event_source: CGEventSource,
     /// task handle for key repeats
     repeat_task: Option<JoinHandle<()>>,
+    /// Mac keycode of the key currently auto-repeating, if any
+    repeat_key: Option<u16>,
     /// current state of the mouse buttons (tracked by evdev button code)
     pressed_buttons: HashSet<u32>,
     /// button previously pressed (evdev button code)
@@ -47,8 +51,10 @@ pub(crate) struct MacOSEmulation {
     button_click_state: i64,
     /// current modifier state
     modifier_state: Rc<Cell<XMods>>,
-    /// notify to cancel key repeats
-    notify_repeat_task: Arc<Notify>,
+    /// device-dependent (left/right) bits of the physically held modifier keys
+    modifier_sides: Rc<Cell<u64>>,
+    /// signals for the key repeat task
+    repeat_tx: Option<mpsc::UnboundedSender<RepeatSignal>>,
     /// cached key for `natural_scroll_enabled`
     natural_scroll_key: CFString,
 }
@@ -94,8 +100,10 @@ impl MacOSEmulation {
             previous_button_click: None,
             button_click_state: 0,
             repeat_task: None,
-            notify_repeat_task: Arc::new(Notify::new()),
+            repeat_key: None,
+            repeat_tx: None,
             modifier_state: Rc::new(Cell::new(XMods::empty())),
+            modifier_sides: Rc::new(Cell::new(0)),
             natural_scroll_key: CFString::new("com.apple.swipescrolldirection"),
         })
     }
@@ -105,52 +113,148 @@ impl MacOSEmulation {
         Some(event.location())
     }
 
-    async fn spawn_repeat_task(&mut self, key: u16) {
-        // there can only be one repeating key and it's
-        // always the last to be pressed
-        self.cancel_repeat_task().await;
-        // initial key event
-        key_event(self.event_source.clone(), key, 1, self.modifier_state.get());
-        // repeat task
-        let event_source = self.event_source.clone();
-        let notify = self.notify_repeat_task.clone();
-        let modifiers = self.modifier_state.clone();
-        let repeat_task = tokio::task::spawn_local(async move {
-            let stop = tokio::select! {
-                _ = tokio::time::sleep(DEFAULT_REPEAT_DELAY) => false,
-                _ = notify.notified() => true,
-            };
-            if !stop {
-                loop {
-                    key_event(event_source.clone(), key, 1, modifiers.get());
-                    tokio::select! {
-                        _ = tokio::time::sleep(DEFAULT_REPEAT_INTERVAL) => {},
-                        _ = notify.notified() => break,
-                    }
+    /// Handles a key-down from the client.
+    ///
+    /// Clients may forward their compositor's own key repeats for a key that is
+    /// still held (e.g. ~40/s on Hyprland), either as further key-downs or as
+    /// key-up/key-down pairs ~1ms apart. Treating them as fresh presses turned a
+    /// held key into a rapid stream of separate taps (holding Space on YouTube
+    /// toggled play/pause instead of switching to 2x). So a key-down for the key
+    /// that is held — or was released less than `RELEASE_GRACE` ago — only tells
+    /// the repeat task the key is still held; repeats are generated locally.
+    async fn key_pressed(&mut self, key: u16) {
+        if self.repeat_key == Some(key) {
+            if let Some(tx) = &self.repeat_tx {
+                if tx.send(RepeatSignal::Press).is_ok() {
+                    return;
                 }
             }
-            // Always release the key with the correct CGKeyCode, regardless of
-            // whether the repeat loop ran. This matches @feschber's review
-            // request: "still release the key repeat task but with the correct
-            // code."
-            //
-            // Do NOT call update_modifiers here: `key` is a Mac CGKeyCode but
-            // update_modifiers expects a Linux evdev scancode, and the two
-            // codespaces collide (e.g. Mac LeftShift=56 == Linux KeyLeftAlt=56,
-            // Mac Down=125 == Linux KeyLeftMeta=125), corrupting modifier
-            // state for chords like Shift+Option+X or Cmd+Down. Modifier state
-            // is owned by the main consume() loop, which already calls
-            // update_modifiers with the correct Linux scancode on the real key
-            // release event from the client.
-            key_event(event_source.clone(), key, 0, modifiers.get());
-        });
+        }
+        // There can only be one repeating key and it's always the last one
+        // pressed. A previously repeating key stops repeating but stays down
+        // until the client releases it, like on a real keyboard.
+        self.stop_repeat_task().await;
+        key_event(
+            self.event_source.clone(),
+            key,
+            true,
+            self.modifier_state.get(),
+            self.modifier_sides.get(),
+            false,
+        );
+        let (tx, rx) = mpsc::unbounded_channel();
+        let repeat_task = tokio::task::spawn_local(repeat_task(
+            self.event_source.clone(),
+            key,
+            self.modifier_state.clone(),
+            self.modifier_sides.clone(),
+            rx,
+        ));
         self.repeat_task = Some(repeat_task);
+        self.repeat_tx = Some(tx);
+        self.repeat_key = Some(key);
     }
 
-    async fn cancel_repeat_task(&mut self) {
+    /// Handles a key-up from the client.
+    ///
+    /// For the repeating key, the repeat task posts the keyUp itself once
+    /// `RELEASE_GRACE` passes without a new key-down (see `key_pressed`). Any
+    /// other key is released right away with its real CGKeyCode.
+    ///
+    /// Modifier state is not touched here: `key` is a Mac CGKeyCode, while
+    /// update_modifiers expects a Linux evdev scancode (the codespaces collide,
+    /// e.g. Mac LeftShift=56 == Linux KeyLeftAlt=56). consume() owns it.
+    async fn key_released(&mut self, key: u16) {
+        if self.repeat_key == Some(key) {
+            if let Some(tx) = &self.repeat_tx {
+                if tx.send(RepeatSignal::Release).is_ok() {
+                    return;
+                }
+            }
+        }
+        key_event(
+            self.event_source.clone(),
+            key,
+            false,
+            self.modifier_state.get(),
+            self.modifier_sides.get(),
+            false,
+        );
+    }
+
+    async fn stop_repeat_task(&mut self) {
+        self.repeat_key = None;
+        if let Some(tx) = self.repeat_tx.take() {
+            let _ = tx.send(RepeatSignal::Stop);
+        }
         if let Some(task) = self.repeat_task.take() {
-            self.notify_repeat_task.notify_waiters();
             let _ = task.await;
+        }
+    }
+}
+
+/// Messages from `consume()` to the task that repeats the held key.
+enum RepeatSignal {
+    /// The client sent another key-down: the key is (still) held.
+    Press,
+    /// The client released the key.
+    Release,
+    /// Another key was pressed and takes over repeating.
+    Stop,
+}
+
+/// Repeats a held key with autorepeat-flagged key-downs and posts its keyUp.
+///
+/// A release is applied only after `RELEASE_GRACE` without a new key-down, so
+/// a compositor repeat forwarded as a key-up/key-down pair is absorbed instead
+/// of reaching apps as a separate tap. No human releases and re-presses a key
+/// that quickly, so real taps are unaffected.
+async fn repeat_task(
+    event_source: CGEventSource,
+    key: u16,
+    modifiers: Rc<Cell<XMods>>,
+    sides: Rc<Cell<u64>>,
+    mut rx: mpsc::UnboundedReceiver<RepeatSignal>,
+) {
+    let release = |modifiers: &Rc<Cell<XMods>>, sides: &Rc<Cell<u64>>| {
+        key_event(
+            event_source.clone(),
+            key,
+            false,
+            modifiers.get(),
+            sides.get(),
+            false,
+        );
+    };
+    let mut next_repeat = tokio::time::Instant::now() + DEFAULT_REPEAT_DELAY;
+    let mut release_at: Option<tokio::time::Instant> = None;
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep_until(release_at.unwrap_or(next_repeat)) => {
+                if release_at.is_some() {
+                    release(&modifiers, &sides);
+                    return;
+                }
+                // Real repeats are key-downs flagged as autorepeat, with no
+                // keyUp in between; apps (browsers' KeyboardEvent.repeat,
+                // press-and-hold gestures) rely on the flag.
+                key_event(event_source.clone(), key, true, modifiers.get(), sides.get(), true);
+                next_repeat = tokio::time::Instant::now() + DEFAULT_REPEAT_INTERVAL;
+            }
+            signal = rx.recv() => match signal {
+                Some(RepeatSignal::Press) => release_at = None,
+                Some(RepeatSignal::Release) => {
+                    release_at = Some(tokio::time::Instant::now() + RELEASE_GRACE);
+                }
+                Some(RepeatSignal::Stop) | None => {
+                    // A pending release must still reach apps; otherwise the
+                    // key stays down until the client releases it.
+                    if release_at.is_some() {
+                        release(&modifiers, &sides);
+                    }
+                    return;
+                }
+            },
         }
     }
 }
@@ -204,15 +308,26 @@ fn is_arrow_key(key: u16) -> bool {
     )
 }
 
-fn key_event(event_source: CGEventSource, key: u16, state: u8, modifiers: XMods) {
-    let event = match CGEvent::new_keyboard_event(event_source, key, state != 0) {
+fn key_event(
+    event_source: CGEventSource,
+    key: u16,
+    down: bool,
+    modifiers: XMods,
+    sides: u64,
+    autorepeat: bool,
+) {
+    let event = match CGEvent::new_keyboard_event(event_source, key, down) {
         Ok(e) => e,
         Err(_) => {
             log::warn!("unable to create key event");
             return;
         }
     };
-    let mut flags = to_cgevent_flags(modifiers);
+    // A hardware key event carries the device-dependent left/right bits of the
+    // held modifiers, not just the device-independent word. Some apps resolve a
+    // chord from them (e.g. Microsoft's Windows App in its default keyboard
+    // mode ignored a synthetic Ctrl+V that lacked them).
+    let mut flags = with_device_bits(to_cgevent_flags(modifiers), modifiers, sides);
     // Hardware-generated arrow keys on macOS carry NumericPad + SecondaryFn.
     // CGEventTap-based hotkey matchers (e.g. tiling window managers) check
     // these flags to recognize navigation keys; without them synthesized
@@ -221,8 +336,11 @@ fn key_event(event_source: CGEventSource, key: u16, state: u8, modifiers: XMods)
         flags |= CGEventFlags::CGEventFlagNumericPad | CGEventFlags::CGEventFlagSecondaryFn;
     }
     event.set_flags(flags);
+    if autorepeat {
+        event.set_integer_value_field(EventField::KEYBOARD_EVENT_AUTOREPEAT, 1);
+    }
     event.post(CGEventTapLocation::HID);
-    log::trace!("key event: {key} {state}");
+    log::trace!("key event: {key} down={down} autorepeat={autorepeat}");
 }
 
 /// Posts a `FlagsChanged` event for a modifier key.
@@ -239,13 +357,13 @@ fn key_event(event_source: CGEventSource, key: u16, state: u8, modifiers: XMods)
 /// `FlagsChanged` events. The event is built as a key-down so it gets a valid
 /// keycode; the type is then overridden to `FlagsChanged` and the *current*
 /// modifier flags (already updated by the caller) describe the new state.
-fn modifier_key_event(event_source: CGEventSource, key: u16, depressed: XMods) {
+fn modifier_key_event(event_source: CGEventSource, key: u16, depressed: XMods, sides: u64) {
     let Ok(event) = CGEvent::new_keyboard_event(event_source, key, true) else {
         log::warn!("could not create modifier key event");
         return;
     };
     event.set_type(CGEventType::FlagsChanged);
-    event.set_flags(modifier_flags_changed_flags(depressed));
+    event.set_flags(modifier_flags_changed_flags(depressed, sides));
     event.post(CGEventTapLocation::HID);
     log::trace!("modifier key event: {key} {depressed:?}");
 }
@@ -268,37 +386,91 @@ fn modifier_key_event(event_source: CGEventSource, key: u16, depressed: XMods) {
 /// (`deviceIndependentFlagsMask`) and ignore these bits, so emitting them is
 /// hardware-faithful and safe for every app — no VM/bundle-id detection is
 /// required. See issue #450 and https://developer.apple.com/forums/thread/766014
-fn modifier_flags_changed_flags(depressed: XMods) -> CGEventFlags {
-    // Device-dependent left/right modifier bits (IOLLEvent.h). lan-mouse collapses
-    // left and right modifiers into a single mask, so we emit the left-hand device
-    // bit; AltGr (Mod5 / ISO_Level3_Shift) is physically the right Alt, so it maps
-    // to the right Option bit.
-    const NX_DEVICE_L_CTRL: u64 = 0x0000_0001;
-    const NX_DEVICE_L_SHIFT: u64 = 0x0000_0002;
-    const NX_DEVICE_L_CMD: u64 = 0x0000_0008;
-    const NX_DEVICE_L_ALT: u64 = 0x0000_0020;
-    const NX_DEVICE_R_ALT: u64 = 0x0000_0040;
+fn modifier_flags_changed_flags(depressed: XMods, sides: u64) -> CGEventFlags {
+    // CGEventFlagNonCoalesced is bit 8 (0x100), the marker a real hardware
+    // FlagsChanged carries on both press and release; VZ expects it present.
+    let flags = to_cgevent_flags(depressed) | CGEventFlags::CGEventFlagNonCoalesced;
+    with_device_bits(flags, depressed, sides)
+}
 
+// Device-dependent left/right modifier bits (IOKit/hidsystem/IOLLEvent.h).
+const NX_DEVICE_L_CTRL: u64 = 0x0000_0001;
+const NX_DEVICE_L_SHIFT: u64 = 0x0000_0002;
+const NX_DEVICE_R_SHIFT: u64 = 0x0000_0004;
+const NX_DEVICE_L_CMD: u64 = 0x0000_0008;
+const NX_DEVICE_R_CMD: u64 = 0x0000_0010;
+const NX_DEVICE_L_ALT: u64 = 0x0000_0020;
+const NX_DEVICE_R_ALT: u64 = 0x0000_0040;
+const NX_DEVICE_R_CTRL: u64 = 0x0000_2000;
+
+/// Device-dependent bit for a physical modifier key (Linux evdev scancode).
+fn modifier_side_bit(key: scancode::Linux) -> u64 {
+    match key {
+        scancode::Linux::KeyLeftCtrl => NX_DEVICE_L_CTRL,
+        scancode::Linux::KeyRightCtrl => NX_DEVICE_R_CTRL,
+        scancode::Linux::KeyLeftShift => NX_DEVICE_L_SHIFT,
+        scancode::Linux::KeyRightShift => NX_DEVICE_R_SHIFT,
+        scancode::Linux::KeyLeftAlt => NX_DEVICE_L_ALT,
+        scancode::Linux::KeyRightalt => NX_DEVICE_R_ALT,
+        scancode::Linux::KeyLeftMeta => NX_DEVICE_L_CMD,
+        scancode::Linux::KeyRightmeta => NX_DEVICE_R_CMD,
+        _ => 0,
+    }
+}
+
+/// Updates the held-modifier side bits for a modifier key event.
+fn update_modifier_sides(sides: &Cell<u64>, key: u32, state: u8) {
+    let Ok(key) = scancode::Linux::try_from(key) else {
+        return;
+    };
+    let bit = modifier_side_bit(key);
+    match state {
+        0 => sides.set(sides.get() & !bit),
+        _ => sides.set(sides.get() | bit),
+    }
+}
+
+/// Adds the device-dependent left/right bits for every depressed modifier.
+///
+/// The side comes from the physical modifier keys the client has pressed
+/// (`sides`), so Right Cmd is reported as Right Cmd: apps that bind one side
+/// (e.g. push-to-talk on Right Cmd) ignore the other. When a modifier is only
+/// known from a wholesale Modifiers state update (no key event), fall back to
+/// the left-hand bit; AltGr (Mod5 / ISO_Level3_Shift) is physically the right
+/// Alt, so it maps to the right Option bit.
+fn with_device_bits(flags: CGEventFlags, depressed: XMods, sides: u64) -> CGEventFlags {
+    let groups = [
+        (
+            XMods::ShiftMask,
+            NX_DEVICE_L_SHIFT | NX_DEVICE_R_SHIFT,
+            NX_DEVICE_L_SHIFT,
+        ),
+        (
+            XMods::ControlMask,
+            NX_DEVICE_L_CTRL | NX_DEVICE_R_CTRL,
+            NX_DEVICE_L_CTRL,
+        ),
+        (
+            XMods::Mod1Mask,
+            NX_DEVICE_L_ALT | NX_DEVICE_R_ALT,
+            NX_DEVICE_L_ALT,
+        ),
+        (
+            XMods::Mod4Mask,
+            NX_DEVICE_L_CMD | NX_DEVICE_R_CMD,
+            NX_DEVICE_L_CMD,
+        ),
+    ];
     let mut device_bits: u64 = 0;
-    if depressed.contains(XMods::ShiftMask) {
-        device_bits |= NX_DEVICE_L_SHIFT;
-    }
-    if depressed.contains(XMods::ControlMask) {
-        device_bits |= NX_DEVICE_L_CTRL;
-    }
-    if depressed.contains(XMods::Mod1Mask) {
-        device_bits |= NX_DEVICE_L_ALT;
+    for (mask, group, fallback) in groups {
+        if depressed.contains(mask) {
+            let held = sides & group;
+            device_bits |= if held != 0 { held } else { fallback };
+        }
     }
     if depressed.contains(XMods::Mod5Mask) {
         device_bits |= NX_DEVICE_R_ALT;
     }
-    if depressed.contains(XMods::Mod4Mask) {
-        device_bits |= NX_DEVICE_L_CMD;
-    }
-
-    // CGEventFlagNonCoalesced is bit 8 (0x100), the marker a real hardware
-    // FlagsChanged carries on both press and release; VZ expects it present.
-    let flags = to_cgevent_flags(depressed) | CGEventFlags::CGEventFlagNonCoalesced;
     CGEventFlags::from_bits_retain(flags.bits() | device_bits)
 }
 
@@ -599,6 +771,7 @@ impl Emulation for MacOSEmulation {
                     };
                     let is_modifier = update_modifiers(&self.modifier_state, key, state);
                     if is_modifier {
+                        update_modifier_sides(&self.modifier_sides, key, state);
                         // Modifier keys are posted as FlagsChanged events carrying
                         // their real keycode (see modifier_key_event). They must NOT
                         // enter the key-repeat machinery: there is only one repeat
@@ -609,12 +782,13 @@ impl Emulation for MacOSEmulation {
                             self.event_source.clone(),
                             code,
                             self.modifier_state.get(),
+                            self.modifier_sides.get(),
                         );
                     } else {
                         match state {
-                            // pressed
-                            1 => self.spawn_repeat_task(code).await,
-                            _ => self.cancel_repeat_task().await,
+                            0 => self.key_released(code).await,
+                            // 1 = pressed; 2 = evdev autorepeat, i.e. still held
+                            _ => self.key_pressed(code).await,
                         }
                     }
                 }
@@ -737,5 +911,76 @@ bitflags! {
         const Mod3Mask = (1<<5);
         const Mod4Mask = (1<<6);
         const Mod5Mask = (1<<7);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn press(sides: &Cell<u64>, key: scancode::Linux) {
+        update_modifier_sides(sides, key as u32, 1);
+    }
+
+    fn release(sides: &Cell<u64>, key: scancode::Linux) {
+        update_modifier_sides(sides, key as u32, 0);
+    }
+
+    fn low_word(flags: CGEventFlags) -> u64 {
+        flags.bits() & 0xffff
+    }
+
+    #[test]
+    fn right_cmd_reports_right_device_bit() {
+        let sides = Cell::new(0);
+        press(&sides, scancode::Linux::KeyRightmeta);
+        let flags = modifier_flags_changed_flags(XMods::Mod4Mask, sides.get());
+        assert!(flags.contains(CGEventFlags::CGEventFlagCommand));
+        assert_eq!(low_word(flags), NX_DEVICE_R_CMD | 0x100);
+    }
+
+    #[test]
+    fn both_sides_held_report_both_bits() {
+        let sides = Cell::new(0);
+        press(&sides, scancode::Linux::KeyLeftShift);
+        press(&sides, scancode::Linux::KeyRightShift);
+        let flags = with_device_bits(CGEventFlags::empty(), XMods::ShiftMask, sides.get());
+        assert_eq!(low_word(flags), NX_DEVICE_L_SHIFT | NX_DEVICE_R_SHIFT);
+        release(&sides, scancode::Linux::KeyLeftShift);
+        let flags = with_device_bits(CGEventFlags::empty(), XMods::ShiftMask, sides.get());
+        assert_eq!(low_word(flags), NX_DEVICE_R_SHIFT);
+    }
+
+    #[test]
+    fn key_events_carry_held_modifier_side() {
+        // Ctrl+V: the V key event must carry the left-Ctrl device bit.
+        let sides = Cell::new(0);
+        press(&sides, scancode::Linux::KeyLeftCtrl);
+        let flags = with_device_bits(
+            to_cgevent_flags(XMods::ControlMask),
+            XMods::ControlMask,
+            sides.get(),
+        );
+        assert!(flags.contains(CGEventFlags::CGEventFlagControl));
+        assert_eq!(low_word(flags), NX_DEVICE_L_CTRL);
+    }
+
+    #[test]
+    fn modifier_without_key_event_falls_back_to_left() {
+        let flags = with_device_bits(CGEventFlags::empty(), XMods::ControlMask, 0);
+        assert_eq!(low_word(flags), NX_DEVICE_L_CTRL);
+    }
+
+    #[test]
+    fn stale_side_bits_are_ignored_when_modifier_not_depressed() {
+        let sides = Cell::new(NX_DEVICE_R_CMD);
+        let flags = with_device_bits(CGEventFlags::empty(), XMods::empty(), sides.get());
+        assert_eq!(low_word(flags), 0);
+    }
+
+    #[test]
+    fn altgr_maps_to_right_option() {
+        let flags = with_device_bits(CGEventFlags::empty(), XMods::Mod5Mask, 0);
+        assert_eq!(low_word(flags), NX_DEVICE_R_ALT);
     }
 }
