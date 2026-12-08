@@ -74,6 +74,8 @@ notify = "8.2.0"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 clipboard-rs = { version = "0.3.5", features = ["wayland"] }
+wayland-client = "0.31.1"
+wayland-protocols = { version = "0.32.1", features = ["client", "staging"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.148"

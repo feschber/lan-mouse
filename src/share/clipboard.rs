@@ -11,6 +11,9 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use super::proto::ClipKind;
 
+#[cfg(target_os = "linux")]
+mod wayland;
+
 /// Formats password managers put on the clipboard to ask clipboard tools
 /// to leave the contents alone.
 const PRIVATE_FORMATS: &[&str] = &[
@@ -157,7 +160,15 @@ pub(crate) fn write(data: &ClipData) -> Result<(), String> {
                 let text = || String::from_utf8_lossy(data).into_owned();
                 match kind {
                     ClipKind::Text => contents.push(ClipboardContent::Text(text())),
-                    ClipKind::Html => contents.push(ClipboardContent::Html(text())),
+                    ClipKind::Html => {
+                        #[cfg(windows)]
+                        contents.push(ClipboardContent::Other(
+                            "HTML Format".into(),
+                            windows_html(&text()),
+                        ));
+                        #[cfg(not(windows))]
+                        contents.push(ClipboardContent::Html(text()));
+                    }
                     ClipKind::Rtf => contents.push(ClipboardContent::Rtf(text())),
                     ClipKind::Png => match RustImageData::from_bytes(data) {
                         Ok(img) => contents.push(ClipboardContent::Image(img)),
@@ -165,9 +176,54 @@ pub(crate) fn write(data: &ClipData) -> Result<(), String> {
                     },
                 }
             }
+            // clipboard-rs clears the Windows clipboard when it writes an image.
+            #[cfg(windows)]
+            contents.sort_by_key(|content| !matches!(content, ClipboardContent::Image(_)));
             ctx.set(contents).map_err(|e| e.to_string())
         }
     }
+}
+
+#[cfg(windows)]
+fn windows_html(fragment: &str) -> Vec<u8> {
+    const PREFIX: &str = "<html><body><!--StartFragment-->";
+    const SUFFIX: &str = "<!--EndFragment--></body></html>";
+    let header = |start, end, fragment_start, fragment_end| {
+        format!(
+            "Version:1.0\r\nStartHTML:{start:010}\r\nEndHTML:{end:010}\r\nStartFragment:{fragment_start:010}\r\nEndFragment:{fragment_end:010}\r\n"
+        )
+    };
+    let start = header(0, 0, 0, 0).len();
+    let fragment_start = start + PREFIX.len();
+    let fragment_end = fragment_start + fragment.len();
+    let end = fragment_end + SUFFIX.len();
+    let mut html = header(start, end, fragment_start, fragment_end);
+    html.push_str(PREFIX);
+    html.push_str(fragment);
+    html.push_str(SUFFIX);
+    // CF_HTML is a NUL-terminated UTF-8 byte string.
+    html.push('\0');
+    html.into_bytes()
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn windows_html_uses_utf8_byte_offsets_and_a_terminator() {
+    let fragment = "<b>café 🦀</b>";
+    let bytes = windows_html(fragment);
+    let encoded = std::str::from_utf8(&bytes).unwrap();
+    let offset = |key| {
+        encoded
+            .lines()
+            .find_map(|line| line.strip_prefix(key))
+            .unwrap()
+            .parse::<usize>()
+            .unwrap()
+    };
+    let start = offset("StartFragment:");
+    let end = offset("EndFragment:");
+    assert_eq!(&bytes[start..end], fragment.as_bytes());
+    assert_eq!(&bytes[offset("EndHTML:")..], &[0]);
 }
 
 struct Notify(UnboundedSender<()>);
@@ -183,6 +239,11 @@ pub(crate) fn watch(tx: UnboundedSender<()>) {
     thread::Builder::new()
         .name("clipboard-watch".into())
         .spawn(move || {
+            #[cfg(target_os = "linux")]
+            if wayland::watch(&tx).is_ok() {
+                return;
+            }
+
             let mut watcher = match ClipboardWatcherContext::new() {
                 Ok(w) => w,
                 Err(e) => {

@@ -1927,6 +1927,8 @@ dependencies = [
  "tokio-util",
  "toml 0.8.23",
  "toml_edit 0.22.27",
+ "wayland-client",
+ "wayland-protocols",
  "webrtc-dtls",
  "webrtc-util",
  "windows 0.61.3",
