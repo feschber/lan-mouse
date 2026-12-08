@@ -132,6 +132,29 @@ machine configuration in `C:\ProgramData\lan-mouse`. Install the service
 from an administrator-controlled binary directory. Use `lan-mouse.exe status`
 to query it and `lan-mouse.exe uninstall` to remove it.
 
+### Start the daemon at sign-in on Windows
+
+For ordinary desktop use, run `lan-mouse.exe daemon` as your signed-in user.
+To start it automatically without a console window, create an **At log on**
+task in Task Scheduler for that account. Select **Run only when user is logged
+on**, leave **Run with highest privileges** unchecked, and disable the
+execution time limit. Configure the action to start
+`C:\Windows\System32\conhost.exe` with arguments like these, using the path
+to your installed binary:
+
+```text
+--headless "C:\Apps\Lan Mouse\lan-mouse.exe" daemon
+```
+
+The daemon uses the signed-in user's configuration and certificate. The
+scheduled task and the Windows service are alternative launchers. If stopping
+the task leaves its child running, end the Lan Mouse daemon before restarting
+the task. For diagnosis, run `lan-mouse.exe daemon` in a terminal after
+stopping the existing daemon.
+
+On Linux, use the [systemd user service](#systemd-service) to run the same
+`daemon` command with access to the graphical session and clipboard.
+
 </details>
 
 <details>
