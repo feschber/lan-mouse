@@ -27,7 +27,10 @@ const DEFAULT_REPEAT_INTERVAL: Duration = Duration::from_millis(32);
 // X11-style modifier bits used by `KeyboardEvent::Modifiers` (see input-capture).
 const MOD_SHIFT: u32 = 1 << 0;
 const MOD_CTRL: u32 = 1 << 2;
-const MOD_ALT: u32 = 1 << 3;
+// Mod1 is Alt. Mod5 is ISO_Level3_Shift (AltGr), which is also how Alt is
+// reported on some xkb keymaps (e.g. COSMIC, see #450). Treat both as Alt so
+// a held Alt key is not released by a Modifiers event carrying only Mod5.
+const MOD_ALT: u32 = (1 << 3) | (1 << 7);
 const MOD_META: u32 = 1 << 6;
 
 // Linux evdev keycodes of the modifier keys: (mask, left, right).
