@@ -24,13 +24,74 @@ use super::{Emulation, EmulationHandle};
 const DEFAULT_REPEAT_DELAY: Duration = Duration::from_millis(500);
 const DEFAULT_REPEAT_INTERVAL: Duration = Duration::from_millis(32);
 
+// X11-style modifier bits used by `KeyboardEvent::Modifiers` (see input-capture).
+const MOD_SHIFT: u32 = 1 << 0;
+const MOD_CTRL: u32 = 1 << 2;
+const MOD_ALT: u32 = 1 << 3;
+const MOD_META: u32 = 1 << 6;
+
+// Linux evdev keycodes of the modifier keys: (mask, left, right).
+const MODIFIER_KEYS: [(u32, u32, u32); 4] = [
+    (MOD_SHIFT, 42, 54),  // KeyLeftShift, KeyRightShift
+    (MOD_CTRL, 29, 97),   // KeyLeftCtrl, KeyRightCtrl
+    (MOD_ALT, 56, 100),   // KeyLeftAlt, KeyRightAlt
+    (MOD_META, 125, 126), // KeyLeftMeta, KeyRightMeta
+];
+
+fn modifier_mask(key: u32) -> Option<u32> {
+    MODIFIER_KEYS
+        .iter()
+        .find(|(_, l, r)| *l == key || *r == key)
+        .map(|(m, _, _)| *m)
+}
+
 pub(crate) struct WindowsEmulation {
     repeat_task: Option<AbortHandle>,
+    /// modifier keys currently held down on this machine, as Linux keycodes
+    held_modifiers: Vec<u32>,
 }
 
 impl WindowsEmulation {
     pub(crate) fn new() -> Result<Self, WindowsEmulationCreationError> {
-        Ok(Self { repeat_task: None })
+        Ok(Self {
+            repeat_task: None,
+            held_modifiers: Vec::new(),
+        })
+    }
+
+    fn track_modifier_key(&mut self, key: u32, state: u8) {
+        if modifier_mask(key).is_none() {
+            return;
+        }
+        self.held_modifiers.retain(|k| *k != key);
+        if state != 0 {
+            self.held_modifiers.push(key);
+        }
+    }
+
+    /// Bring the held modifier keys in line with the modifier state sent by
+    /// the peer. Some senders (e.g. a macOS "Hyper key" that posts one
+    /// FlagsChanged event carrying Cmd+Opt+Ctrl) only report part of the
+    /// chord as key events, so synthesize the missing presses / releases.
+    fn sync_modifiers(&mut self, depressed: u32) {
+        for (mask, left, right) in MODIFIER_KEYS {
+            let wanted = depressed & mask != 0;
+            let held: Vec<u32> = self
+                .held_modifiers
+                .iter()
+                .copied()
+                .filter(|k| *k == left || *k == right)
+                .collect();
+            if wanted && held.is_empty() {
+                key_event(left, 1);
+                self.held_modifiers.push(left);
+            } else if !wanted && !held.is_empty() {
+                for k in held {
+                    key_event(k, 0);
+                    self.held_modifiers.retain(|h| *h != k);
+                }
+            }
+        }
     }
 }
 
@@ -60,15 +121,21 @@ impl Emulation for WindowsEmulation {
                     key,
                     state,
                 } => {
-                    match state {
-                        // pressed
-                        0 => self.kill_repeat_task(),
-                        1 => self.spawn_repeat_task(key).await,
-                        _ => {}
+                    if modifier_mask(key).is_some() {
+                        // modifiers never auto-repeat; don't cancel the repeat
+                        // of a regular key that is still held
+                        self.track_modifier_key(key, state);
+                    } else {
+                        match state {
+                            // pressed
+                            0 => self.kill_repeat_task(),
+                            1 => self.spawn_repeat_task(key).await,
+                            _ => {}
+                        }
                     }
                     key_event(key, state)
                 }
-                KeyboardEvent::Modifiers { .. } => {}
+                KeyboardEvent::Modifiers { depressed, .. } => self.sync_modifiers(depressed),
             },
         }
         // FIXME
