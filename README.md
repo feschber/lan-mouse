@@ -453,14 +453,14 @@ The following sections detail the emulation and capture backends provided by lan
 
 ### Input Emulation Support
 
-| Desktop / Backend         | wlroots                  | libei                    | remote-desktop portal    | windows                  |   macos                                | x11                |
-|---------------------------|--------------------------|--------------------------|--------------------------|--------------------------|----------------------------------------|--------------------|
-| Wayland (wlroots)         | :heavy_check_mark:       |                          |                          |                          |                                        |                    |
-| Wayland (KDE)             |                          | :heavy_check_mark:       | :heavy_check_mark:       |                          |                                        |                    |
-| Wayland (Gnome)           |                          | :heavy_check_mark:       | :heavy_check_mark:       |                          |                                        |                    |
-| Windows                   |                          |                          |                          | :heavy_check_mark:       |                                        |                    |
-| MacOS                     |                          |                          |                          |                          |   :heavy_check_mark:                   |                    |
-| X11                       |                          |                          |                          |                          |                                        | :heavy_check_mark: |
+| Desktop / Backend         | wlroots                  | libei                    | remote-desktop portal    | windows                  |   macos                                | x11                | uinput (opt-in)    |
+|---------------------------|--------------------------|--------------------------|--------------------------|--------------------------|----------------------------------------|--------------------|--------------------|
+| Wayland (wlroots)         | :heavy_check_mark:       |                          |                          |                          |                                        |                    | :heavy_check_mark: |
+| Wayland (KDE)             |                          | :heavy_check_mark:       | :heavy_check_mark:       |                          |                                        |                    |                    |
+| Wayland (Gnome)           |                          | :heavy_check_mark:       | :heavy_check_mark:       |                          |                                        |                    |                    |
+| Windows                   |                          |                          |                          | :heavy_check_mark:       |                                        |                    |                    |
+| MacOS                     |                          |                          |                          |                          |   :heavy_check_mark:                   |                    |                    |
+| X11                       |                          |                          |                          |                          |                                        | :heavy_check_mark: |                    |
 
 - `wlroots`: This backend makes use of the [wlr-virtual-pointer-unstable-v1](https://wayland.app/protocols/wlr-virtual-pointer-unstable-v1) and [virtual-keyboard-unstable-v1](https://wayland.app/protocols/virtual-keyboard-unstable-v1) protocols and is supported by most wlroots based compositors.
 - `libei`: This backend uses [libei](https://gitlab.freedesktop.org/libinput/libei) and is supported by GNOME >= 45 or KDE Plasma >= 6.1.
@@ -468,6 +468,7 @@ The following sections detail the emulation and capture backends provided by lan
 - `x11`: Backend for X11 sessions.
 - `windows`: Backend for Windows.
 - `macos`: Backend for MacOS.
+- `uinput`: Creates a virtual keyboard and pointer through the kernel's `/dev/uinput`, which the compositor treats like real hardware, so its own key bindings (e.g. `Super+1` on niri, which does not run bindings for virtual-keyboard protocol input) work for remote input too. Never chosen automatically: enable it with `--emulation-backend uinput` (or `emulation_backend = "uinput"`); built by default (cargo feature `uinput_emulation`). Needs write access to `/dev/uinput` (usually membership in the `uinput` or `input` group). Tested on niri and Hyprland; any Linux session should work, since the devices sit below the compositor.
 
 
 
