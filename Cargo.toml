@@ -95,6 +95,7 @@ default = [
     "libei_emulation",
     "rdp_emulation",
     "x11_emulation",
+    "uinput_emulation",
 ]
 gtk = ["dep:lan-mouse-gtk"]
 # attach input-capture / remote-desktop portal dialogs to the gtk window (wayland only)
@@ -106,6 +107,7 @@ libei_emulation = ["input-event/libei", "input-emulation/libei"]
 wlroots_emulation = ["input-emulation/wlroots"]
 x11_emulation = ["input-emulation/x11"]
 rdp_emulation = ["input-emulation/remote_desktop_portal"]
+uinput_emulation = ["input-emulation/uinput"]
 
 [package.metadata.bundle]
 name = "Lan Mouse"
