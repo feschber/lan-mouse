@@ -49,6 +49,9 @@ pub enum EmulationCreationError {
     #[cfg(x11)]
     #[error("x11: `{0}`")]
     X11(#[from] X11EmulationCreationError),
+    #[cfg(uinput)]
+    #[error("uinput: `{0}`")]
+    Uinput(#[from] UinputEmulationCreationError),
     #[cfg(target_os = "macos")]
     #[error("macos: `{0}`")]
     MacOs(#[from] MacOSEmulationCreationError),
@@ -155,3 +158,10 @@ pub enum MacOSEmulationCreationError {
 #[cfg(windows)]
 #[derive(Debug, Error)]
 pub enum WindowsEmulationCreationError {}
+
+#[cfg(uinput)]
+#[derive(Debug, Error)]
+pub enum UinputEmulationCreationError {
+    #[error("cannot open /dev/uinput (the uinput group?): `{0}`")]
+    Open(io::Error),
+}
