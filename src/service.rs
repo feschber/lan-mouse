@@ -2,7 +2,7 @@ use crate::{
     capture::{Capture, CaptureType, ICaptureEvent},
     client::ClientManager,
     config::{Config, ConfigClient},
-    connect::LanMouseConnection,
+    connect::{ConnectionHandle, LanMouseConnection},
     crypto,
     dns::{DnsEvent, DnsResolver},
     emulation::{Emulation, EmulationEvent},
@@ -18,7 +18,9 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     io,
     net::{IpAddr, SocketAddr},
+    rc::Rc,
     sync::{Arc, RwLock},
+    time::{Duration, Instant},
 };
 use thiserror::Error;
 use tokio::{process::Command, signal, sync::Notify};
@@ -44,6 +46,8 @@ pub struct Service {
     emulation: Emulation,
     /// dns resolver
     resolver: DnsResolver,
+    /// starts the same outgoing workers used by capture sends and recovery
+    connection: Rc<ConnectionHandle>,
     /// frontend listener
     frontend_listener: AsyncFrontendListener,
     /// authorized public key sha256 fingerprints
@@ -74,6 +78,11 @@ struct Incoming {
     fingerprint: String,
     addr: SocketAddr,
     pos: Position,
+    /// When this peer last sent Enter. Hits on the return-edge
+    /// EnterOnly barrier within RETURN_BARRIER_GRACE of this
+    /// instant are ignored so the arriving pointer is not bounced
+    /// back immediately.
+    last_entered: Instant,
 }
 
 impl Service {
@@ -94,16 +103,23 @@ impl Service {
         // listener + connection
         let listener =
             LanMouseListener::new(config.port(), cert.clone(), authorized_keys.clone()).await?;
-        let conn = LanMouseConnection::new(cert.clone(), client_manager.clone());
+        let resolver = DnsResolver::new()?;
+        let conn = LanMouseConnection::new(cert.clone(), client_manager.clone(), resolver.lookup());
+        let connection = conn.handle();
+
+        // clipboard and file sharing over a separate, reliable link
+        crate::share::spawn(
+            crate::share::ShareConfig::from_config(&config),
+            cert.clone(),
+            authorized_keys.clone(),
+            client_manager.clone(),
+        );
 
         // input capture + emulation
         let capture_backend = config.capture_backend().map(|b| b.into());
         let capture = Capture::new(capture_backend, conn, config.release_bind());
         let emulation_backend = config.emulation_backend().map(|b| b.into());
         let emulation = Emulation::new(emulation_backend, listener);
-
-        // create dns resolver
-        let resolver = DnsResolver::new()?;
 
         let port = config.port();
         let service = Self {
@@ -112,6 +128,7 @@ impl Service {
             emulation,
             frontend_listener,
             resolver,
+            connection,
             authorized_keys,
             public_key_fingerprint,
             client_manager,
@@ -293,6 +310,13 @@ impl Service {
                     });
                 } else {
                     self.update_incoming(addr, pos, fingerprint);
+                    if let Some(incoming) = self
+                        .incoming_conn_info
+                        .values_mut()
+                        .find(|i| i.addr == addr)
+                    {
+                        incoming.last_entered = Instant::now();
+                    }
                 }
             }
             EmulationEvent::Disconnected { addr } => {
@@ -324,7 +348,7 @@ impl Service {
                 // Map the peer's source addr back to its client handle
                 // and stamp the commit. Skip if we don't have an
                 // outgoing client configured for this peer (incoming-
-                // only setup) — there's nowhere to display the version
+                // only setup) РІР‚вЂќ there's nowhere to display the version
                 // in that case anyway.
                 if let Some(handle) = self.client_manager.get_client(addr) {
                     self.client_manager.set_peer_commit(handle, Some(commit));
@@ -340,7 +364,22 @@ impl Service {
                 // we entered the capture zone for an incoming connection
                 // => notify it that its capture should be released
                 if let Some(incoming) = self.incoming_conn_info.get(&handle) {
-                    self.emulation.send_leave_event(incoming.addr);
+                    // The return barrier is a 1px layer-shell surface on the
+                    // edge the peer entered from. The pointer is often still
+                    // sitting on that surface when a new Enter arrives, so
+                    // releasing the previous grab re-emits wl_pointer.enter
+                    // and would immediately bounce the peer back.
+                    const RETURN_BARRIER_GRACE: Duration = Duration::from_millis(500);
+                    if incoming.last_entered.elapsed() < RETURN_BARRIER_GRACE {
+                        log::info!(
+                            "ignoring return barrier for {} (entered {:.0}ms ago)",
+                            incoming.addr,
+                            incoming.last_entered.elapsed().as_secs_f64() * 1000.0
+                        );
+                    } else {
+                        let addr = incoming.addr;
+                        self.emulation.send_leave_event(addr);
+                    }
                 }
             }
             ICaptureEvent::CaptureDisabled => {
@@ -363,27 +402,17 @@ impl Service {
     }
 
     fn handle_resolver_event(&mut self, event: DnsEvent) {
-        let handle = match event {
-            DnsEvent::Resolving(handle) => {
-                self.client_manager.set_resolving(handle, true);
-                handle
-            }
-            DnsEvent::Resolved(handle, hostname, ips) => {
-                self.client_manager.set_resolving(handle, false);
-                if let Err(e) = &ips {
-                    log::warn!("could not resolve {hostname}: {e}");
-                }
-                let ips = ips.unwrap_or_default();
-                self.client_manager.set_dns_ips(handle, ips);
-                handle
-            }
-        };
-        self.broadcast_client(handle);
+        if let Some(handle) = event.apply(&self.client_manager) {
+            self.broadcast_client(handle);
+        }
     }
 
     fn resolve(&self, handle: ClientHandle) {
-        if let Some(hostname) = self.client_manager.get_hostname(handle) {
-            self.resolver.resolve(handle, hostname);
+        if let (Some(hostname), Some(settings)) = (
+            self.client_manager.get_hostname(handle),
+            self.client_manager.connection_changes(handle),
+        ) {
+            self.resolver.resolve(handle, hostname, settings);
         }
     }
 
@@ -412,6 +441,7 @@ impl Service {
                 fingerprint,
                 addr,
                 pos,
+                last_entered: Instant::now(),
             },
         );
     }
@@ -506,9 +536,6 @@ impl Service {
     fn activate_client(&mut self, handle: ClientHandle) {
         log::debug!("activating client {handle}");
 
-        /* resolve dns on activate */
-        self.resolve(handle);
-
         /* deactivate potential other client at this position */
         let Some(pos) = self.client_manager.get_pos(handle) else {
             return;
@@ -527,6 +554,7 @@ impl Service {
             self.broadcast_client(handle);
             log::info!("activated client {handle} ({pos})");
         }
+        self.connection.connect(handle);
     }
 
     fn change_port(&mut self, port: u16) {
