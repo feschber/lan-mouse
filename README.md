@@ -533,6 +533,8 @@ The following sections detail the emulation and capture backends provided by lan
 
 - `layer-shell`: This backend creates a single pixel wide window on the edges of Displays to capture the cursor using the [layer-shell protocol](https://wayland.app/protocols/wlr-layer-shell-unstable-v1).
 - `libei`: This backend uses [libei](https://gitlab.freedesktop.org/libinput/libei) and is supported by GNOME >= 45 or KDE Plasma >= 6.1.
+  It also works on Hyprland through the input capture portal of xdg-desktop-portal-hyprland. There, set `input-capture:capture_modifiers = true`:
+  with the default, a modifier pressed during a capture can make Hyprland replace the captured keyboard, and keys stop reaching the remote device until the next crossing.
 - `windows`: Backend for input capture on Windows.
 - `macos`: Backend for input capture on MacOS.
 - `x11`: TODO (not yet supported)

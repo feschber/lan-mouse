@@ -401,7 +401,10 @@ async fn receive_loop(
                 context.clients.set_peer_commit(handle, Some(commit));
                 if !sent_hello {
                     sent_hello = true;
-                    let (reply, len) = ProtoEvent::Hello { commit: local_commit() }.into();
+                    let (reply, len) = ProtoEvent::Hello {
+                        commit: local_commit(),
+                    }
+                    .into();
                     if let Err(error) = conn.send(&reply[..len]).await {
                         log::debug!("hello reply failed: {error}");
                     }

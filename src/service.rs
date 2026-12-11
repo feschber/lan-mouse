@@ -75,13 +75,6 @@ pub struct Service {
     connection: ConnectionHandle,
 }
 
-/// Decides when a failed send to a client may trigger a fresh DNS lookup.
-///
-/// Hostnames are resolved when a client is activated and the result is
-/// kept. If the lookup happened before name resolution was usable (a VPN
-/// such as Tailscale bringing up its DNS after login, a laptop still
-/// joining its Wi-Fi), the client is left with no addresses and every
-/// crossing fails with "not connected" until the service is restarted.
 #[derive(Debug)]
 struct Incoming {
     fingerprint: String,
@@ -358,7 +351,7 @@ impl Service {
                 // Map the peer's source addr back to its client handle
                 // and stamp the commit. Skip if we don't have an
                 // outgoing client configured for this peer (incoming-
-                // only setup) вЂ” there's nowhere to display the version
+                // only setup) РІР‚вЂќ there's nowhere to display the version
                 // in that case anyway.
                 if let Some(handle) = self.client_manager.get_client(addr) {
                     self.client_manager.set_peer_commit(handle, Some(commit));
@@ -411,10 +404,6 @@ impl Service {
         }
     }
 
-    /// A send to `handle` failed: look its hostname up again (rate
-    /// limited) so that addresses that were missing or stale when the
-    /// client was activated get refreshed. The connection is reopened
-    /// once the lookup comes back, see [`Self::handle_resolver_event`].
     fn handle_resolver_event(&mut self, event: DnsEvent) {
         if let Some(handle) = event.apply(&self.client_manager) {
             self.broadcast_client(handle);
@@ -680,4 +669,3 @@ impl std::fmt::Display for HookKind {
         }
     }
 }
-
