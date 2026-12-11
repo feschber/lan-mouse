@@ -32,7 +32,10 @@ const DEFAULT_REPEAT_DELAY: Duration = Duration::from_millis(500);
 const DEFAULT_REPEAT_INTERVAL: Duration = Duration::from_millis(32);
 const DOUBLE_CLICK_INTERVAL: Duration = Duration::from_millis(500);
 
+mod hid_keyboard;
 pub(crate) struct MacOSEmulation {
+    hid_helper: Option<std::ffi::OsString>,
+    keyboards: std::collections::HashMap<EmulationHandle, hid_keyboard::Keyboard>,
     /// global event source for all events
     event_source: CGEventSource,
     /// task handle for key repeats
@@ -83,11 +86,14 @@ unsafe impl Send for MacOSEmulation {}
 
 impl MacOSEmulation {
     pub(crate) fn new() -> Result<Self, MacOSEmulationCreationError> {
+        let hid_helper = std::env::var_os("LAN_MOUSE_HID_HELPER");
         request_macos_emulation_permissions()?;
 
         let event_source = CGEventSource::new(CGEventSourceStateID::CombinedSessionState)
             .map_err(|_| MacOSEmulationCreationError::EventSourceCreation)?;
         Ok(Self {
+            hid_helper,
+            keyboards: Default::default(),
             event_source,
             pressed_buttons: HashSet::new(),
             previous_button: None,
@@ -378,7 +384,7 @@ impl Emulation for MacOSEmulation {
     async fn consume(
         &mut self,
         event: Event,
-        _handle: EmulationHandle,
+        handle: EmulationHandle,
     ) -> Result<(), EmulationError> {
         log::trace!("{event:?}");
         match event {
@@ -581,6 +587,24 @@ impl Emulation for MacOSEmulation {
                     key,
                     state,
                 } => {
+                    if let (Some(helper), Ok(mapping)) = (
+                        self.hid_helper.as_ref(),
+                        KeyMap::from_key_mapping(KeyMapping::Evdev(key as u16)),
+                    ) {
+                        if (1..=0xe7).contains(&mapping.usb)
+                            && KeyMap::from_usb_code(7, mapping.usb) == Ok(mapping)
+                        {
+                            use std::collections::hash_map::Entry;
+                            let keyboard = match self.keyboards.entry(handle) {
+                                Entry::Occupied(e) => e.into_mut(),
+                                Entry::Vacant(e) => {
+                                    e.insert(hid_keyboard::Keyboard::start(helper.clone())?)
+                                }
+                            };
+                            keyboard.update(mapping, state)?;
+                            return Ok(());
+                        }
+                    }
                     // Fallback table for Linux evdev keys that have no macOS CGKeyCode in
                     // the keycode crate's Chromium-derived table. F13/F14/F15 are the
                     // conventional macOS stand-ins for Print Screen / Scroll Lock / Pause,
@@ -640,9 +664,13 @@ impl Emulation for MacOSEmulation {
 
     async fn create(&mut self, _handle: EmulationHandle) {}
 
-    async fn destroy(&mut self, _handle: EmulationHandle) {}
+    async fn destroy(&mut self, handle: EmulationHandle) {
+        self.keyboards.remove(&handle);
+    }
 
-    async fn terminate(&mut self) {}
+    async fn terminate(&mut self) {
+        self.keyboards.clear();
+    }
 }
 
 fn update_modifiers(modifiers: &Cell<XMods>, key: u32, state: u8) -> bool {
