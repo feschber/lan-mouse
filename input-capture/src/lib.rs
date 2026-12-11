@@ -255,7 +255,12 @@ impl Stream for InputCapture {
             .unwrap_or(0);
 
         match len {
-            0 => Poll::Pending,
+            // no handle at this position (yet / anymore): drop the event, but
+            // ask to be polled again, the backend already consumed our waker
+            0 => {
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            }
             1 => Poll::Ready(Some(Ok((
                 self.position_map.get(&pos).expect("no id")[0],
                 event,
