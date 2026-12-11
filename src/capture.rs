@@ -44,10 +44,6 @@ pub(crate) enum ICaptureEvent {
     /// remote `Leave`, explicit `Release` request, send
     /// failure, or destroy of the active capture).
     ClientLeft(u64),
-    /// Sending to the given client failed (no connection, or the peer
-    /// went away). The capture has already been released; the service
-    /// may want to refresh the client's addresses and reconnect.
-    SendFailed(u64),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -218,7 +214,7 @@ impl CaptureTask {
     }
 
     async fn run(mut self) {
-        loop {
+        'run: loop {
             if let Err(e) = self.do_capture().await {
                 log::warn!("input capture exited: {e}");
             }
@@ -233,10 +229,11 @@ impl CaptureTask {
                             self.release_bind.borrow_mut().clone_from(&bind);
                         }
                     },
-                    _ = self.cancellation_token.cancelled() => return,
+                    _ = self.cancellation_token.cancelled() => break 'run,
                 }
             }
         }
+        self.conn.terminate().await;
     }
 
     async fn do_capture(&mut self) -> Result<(), InputCaptureError> {
@@ -410,12 +407,6 @@ impl CaptureTask {
             // active_client field would stay stale until the next
             // Begin from a different handle).
             self.release_capture(capture).await?;
-            // Let the service refresh the addresses of this client and
-            // reconnect; the hostname may have resolved to nothing when
-            // the client was activated (e.g. the VPN's DNS was not up yet).
-            self.event_tx
-                .send(ICaptureEvent::SendFailed(handle))
-                .expect("channel closed");
         }
         Ok(())
     }
@@ -440,7 +431,7 @@ impl CaptureTask {
             // flips to passthrough and never reach the peer. The peer
             // then runs every subsequent keystroke through those held
             // mods until its watchdog times out (1+ s) or our Leave
-            // arrives — and Leave can be lost over UDP/DTLS.
+            // arrives вЂ” and Leave can be lost over UDP/DTLS.
             for key in capture.take_pressed_keys() {
                 let key_up = ProtoEvent::Input(Event::Keyboard(KeyboardEvent::Key {
                     time: 0,

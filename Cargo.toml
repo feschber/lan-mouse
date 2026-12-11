@@ -98,6 +98,9 @@ windows = { version = "0.61.2", features = [
     "Win32_System_Console",
 ] }
 
+[dev-dependencies]
+tokio = { version = "1.32.0", features = ["test-util"] }
+
 [features]
 default = [
     "gtk",
