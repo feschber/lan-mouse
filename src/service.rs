@@ -71,8 +71,6 @@ pub struct Service {
     /// map from capture handle to connection info
     incoming_conn_info: HashMap<ClientHandle, Incoming>,
     next_trigger_handle: u64,
-    /// opens outgoing connections ahead of the first crossing
-    connection: ConnectionHandle,
 }
 
 #[derive(Debug)]
@@ -142,7 +140,6 @@ impl Service {
             incoming_conn_info: Default::default(),
             incoming_conns: Default::default(),
             next_trigger_handle: 0,
-            connection,
         };
         Ok(service)
     }
