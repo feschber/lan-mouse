@@ -24,7 +24,7 @@ pub enum ProtocolError {
 }
 
 /// Position of a client
-#[derive(Clone, Copy, Debug, TryFromPrimitive, IntoPrimitive)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, TryFromPrimitive, IntoPrimitive)]
 #[repr(u8)]
 pub enum Position {
     Left,
@@ -46,13 +46,16 @@ impl Display for Position {
 }
 
 /// main lan-mouse protocol event type
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ProtoEvent {
-    /// notify a client that the cursor entered its region at the given position
+    /// notify a client that the cursor entered its region at the given position.
+    /// The optional value is the normalized cross-axis position in 0..=65534
+    /// (`0` on the wire means "unknown", for compatibility with older peers).
     /// [`ProtoEvent::Ack`] with the same serial is used for synchronization between devices
-    Enter(Position),
-    /// notify a client that the cursor left its region
-    /// [`ProtoEvent::Ack`] with the same serial is used for synchronization between devices
+    Enter(Position, Option<u16>),
+    /// notify a client that the cursor left its region.
+    /// The value is the normalized cross-axis exit position encoded as `n + 1`,
+    /// `0` meaning "unknown" (what older peers always send).
     Leave(u32),
     /// acknowledge of an [`ProtoEvent::Enter`] or [`ProtoEvent::Leave`] event
     Ack(u32),
@@ -77,7 +80,10 @@ pub enum ProtoEvent {
 impl Display for ProtoEvent {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
-            ProtoEvent::Enter(s) => write!(f, "Enter({s})"),
+            ProtoEvent::Enter(s, pos) => match pos {
+                Some(pos) => write!(f, "Enter({s}, {pos})"),
+                None => write!(f, "Enter({s})"),
+            },
             ProtoEvent::Leave(s) => write!(f, "Leave({s})"),
             ProtoEvent::Ack(s) => write!(f, "Ack({s})"),
             ProtoEvent::Input(e) => write!(f, "{e}"),
@@ -131,7 +137,7 @@ impl ProtoEvent {
             },
             ProtoEvent::Ping => EventType::Ping,
             ProtoEvent::Pong(_) => EventType::Pong,
-            ProtoEvent::Enter(_) => EventType::Enter,
+            ProtoEvent::Enter(..) => EventType::Enter,
             ProtoEvent::Leave(_) => EventType::Leave,
             ProtoEvent::Ack(_) => EventType::Ack,
             ProtoEvent::Hello { .. } => EventType::Hello,
@@ -186,7 +192,14 @@ impl TryFrom<[u8; MAX_EVENT_SIZE]> for ProtoEvent {
             ))),
             EventType::Ping => Ok(Self::Ping),
             EventType::Pong => Ok(Self::Pong(decode_u8(&mut buf)? != 0)),
-            EventType::Enter => Ok(Self::Enter(decode_u8(&mut buf)?.try_into()?)),
+            EventType::Enter => {
+                let pos = decode_u8(&mut buf)?.try_into()?;
+                // 0 means "no position" (also what an old peer leaves in
+                // the unused bytes), actual positions are encoded as n + 1.
+                let raw = decode_u16(&mut buf)?;
+                let cross_axis = raw.checked_sub(1);
+                Ok(Self::Enter(pos, cross_axis))
+            }
             EventType::Leave => Ok(Self::Leave(decode_u32(&mut buf)?)),
             EventType::Ack => Ok(Self::Ack(decode_u32(&mut buf)?)),
             EventType::Hello => {
@@ -257,7 +270,11 @@ impl From<ProtoEvent> for ([u8; MAX_EVENT_SIZE], usize) {
                 },
                 ProtoEvent::Ping => {}
                 ProtoEvent::Pong(alive) => encode_u8(buf, len, alive as u8),
-                ProtoEvent::Enter(pos) => encode_u8(buf, len, pos as u8),
+                ProtoEvent::Enter(pos, cross_axis) => {
+                    encode_u8(buf, len, pos as u8);
+                    let raw = cross_axis.map_or(0, |n| n.saturating_add(1));
+                    encode_u16(buf, len, raw);
+                }
                 ProtoEvent::Leave(serial) => encode_u32(buf, len, serial),
                 ProtoEvent::Ack(serial) => encode_u32(buf, len, serial),
                 ProtoEvent::Hello { commit } => {
@@ -284,6 +301,7 @@ macro_rules! decode_impl {
 }
 
 decode_impl!(u8);
+decode_impl!(u16);
 decode_impl!(u32);
 decode_impl!(i32);
 decode_impl!(f64);
@@ -304,6 +322,45 @@ macro_rules! encode_impl {
 }
 
 encode_impl!(u8);
+encode_impl!(u16);
 encode_impl!(u32);
 encode_impl!(i32);
 encode_impl!(f64);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn roundtrip(event: ProtoEvent) -> ProtoEvent {
+        let (buf, _) = event.into();
+        ProtoEvent::try_from(buf).expect("valid event")
+    }
+
+    #[test]
+    fn enter_cross_axis_roundtrips() {
+        assert_eq!(
+            roundtrip(ProtoEvent::Enter(Position::Right, Some(40000))),
+            ProtoEvent::Enter(Position::Right, Some(40000))
+        );
+    }
+
+    #[test]
+    fn enter_without_cross_axis_is_none() {
+        assert_eq!(
+            roundtrip(ProtoEvent::Enter(Position::Left, None)),
+            ProtoEvent::Enter(Position::Left, None)
+        );
+    }
+
+    #[test]
+    fn old_peer_enter_decodes_as_none() {
+        // Old peers only wrote the position byte and left the rest zeroed.
+        let mut buf = [0u8; MAX_EVENT_SIZE];
+        buf[0] = EventType::Enter as u8;
+        buf[1] = Position::Left as u8;
+        assert_eq!(
+            ProtoEvent::try_from(buf).expect("valid event"),
+            ProtoEvent::Enter(Position::Left, None)
+        );
+    }
+}

@@ -32,6 +32,47 @@ mod error;
 
 pub type EmulationHandle = u64;
 
+/// Screen edge an incoming cursor entered from.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Edge {
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+/// Largest normalized cross-axis value. 65535 is reserved so the wire format
+/// can encode positions as `n + 1` in a `u16`, leaving 0 for "unknown".
+pub const CROSS_AXIS_MAX: u16 = u16::MAX - 1;
+
+/// Map a pixel offset within `len` pixels to `0..=CROSS_AXIS_MAX`.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn normalize(offset: i32, len: i32) -> u16 {
+    let span = (len - 1).max(1) as f64;
+    ((offset as f64 / span).clamp(0.0, 1.0) * CROSS_AXIS_MAX as f64).round() as u16
+}
+
+/// Inverse of [`normalize`]: map `0..=CROSS_AXIS_MAX` to a pixel offset within `len`.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn denormalize(value: u16, len: i32) -> i32 {
+    let span = (len - 1).max(0) as f64;
+    (value.min(CROSS_AXIS_MAX) as f64 / CROSS_AXIS_MAX as f64 * span).round() as i32
+}
+
+/// Normalized cross-axis position of the local cursor, if the platform can
+/// report it. `vertical_edge` selects y (left/right edges), otherwise x.
+pub fn cursor_cross_axis(vertical_edge: bool) -> Option<u16> {
+    #[cfg(windows)]
+    {
+        windows::cursor_cross_axis(vertical_edge)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = vertical_edge;
+        None
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Backend {
     #[cfg(wlroots)]
@@ -153,6 +194,11 @@ impl InputEmulation {
         }
     }
 
+    /// Move the emulated cursor to the matching position on the given edge.
+    pub async fn warp_cursor(&mut self, edge: Edge, cross_axis: u16, handle: EmulationHandle) {
+        self.emulation.warp_cursor(edge, cross_axis, handle).await
+    }
+
     pub async fn create(&mut self, handle: EmulationHandle) -> bool {
         if self.handles.insert(handle) {
             self.pressed_keys.insert(handle, HashSet::new());
@@ -237,4 +283,30 @@ trait Emulation: Send {
     async fn create(&mut self, handle: EmulationHandle);
     async fn destroy(&mut self, handle: EmulationHandle);
     async fn terminate(&mut self);
+    /// Optional backend override: warp the cursor on an incoming Enter.
+    /// The default is a no-op for backends that cannot warp.
+    async fn warp_cursor(&mut self, _edge: Edge, _cross_axis: u16, _handle: EmulationHandle) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_roundtrip() {
+        for len in [1, 2, 768, 1080, 2160] {
+            assert_eq!(normalize(0, len), 0);
+            assert_eq!(denormalize(0, len), 0);
+            assert_eq!(denormalize(CROSS_AXIS_MAX, len), (len - 1).max(0));
+            for px in 0..len {
+                assert_eq!(denormalize(normalize(px, len), len), px);
+            }
+        }
+    }
+
+    #[test]
+    fn normalize_clamps() {
+        assert_eq!(normalize(-5, 1080), 0);
+        assert_eq!(normalize(5000, 1080), CROSS_AXIS_MAX);
+    }
 }

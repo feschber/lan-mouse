@@ -89,6 +89,7 @@ impl Capture {
             request_rx,
             release_bind: Rc::new(RefCell::new(release_bind)),
             state: Default::default(),
+            enter_pos: None,
         };
         let task = spawn_local(capture_task.run());
         Self {
@@ -173,6 +174,7 @@ struct CaptureTask {
     release_bind: Rc<RefCell<Vec<scancode::Linux>>>,
     request_rx: Receiver<CaptureRequest>,
     state: State,
+    enter_pos: Option<u16>,
 }
 
 impl CaptureTask {
@@ -293,9 +295,17 @@ impl CaptureTask {
                             self.state = State::Sending;
                         }
                         // client disconnected
-                        ProtoEvent::Leave(_) => {
+                        ProtoEvent::Leave(raw) => {
                             log::info!("releasing capture: left remote client device region");
+                            // raw is the peer's exit position as n + 1 (0 = none)
+                            let warp = raw
+                                .checked_sub(1)
+                                .and_then(|n| u16::try_from(n).ok())
+                                .zip(self.active_client.map(|h| self.get_pos(h)));
                             self.release_capture(capture).await?;
+                            if let Some((cross_axis, pos)) = warp {
+                                warp_local_cursor(pos, cross_axis);
+                            }
                         },
                         _ => {}
                     }
@@ -344,7 +354,12 @@ impl CaptureTask {
             return self.release_capture(capture).await;
         }
 
-        if event == CaptureEvent::Begin {
+        let is_begin = matches!(event, CaptureEvent::Begin | CaptureEvent::BeginAt(_));
+        if let CaptureEvent::BeginAt(pos) = event {
+            self.enter_pos = Some(pos);
+        }
+
+        if is_begin {
             self.event_tx
                 .send(ICaptureEvent::CaptureBegin(handle))
                 .expect("channel closed");
@@ -363,7 +378,7 @@ impl CaptureTask {
         }
 
         // activated a new client
-        if event == CaptureEvent::Begin && Some(handle) != self.active_client {
+        if is_begin && Some(handle) != self.active_client {
             self.state = State::WaitingForAck;
             self.active_client.replace(handle);
             self.event_tx
@@ -374,10 +389,12 @@ impl CaptureTask {
         let opposite_pos = to_proto_pos(self.get_pos(handle).opposite());
 
         let event = match event {
-            CaptureEvent::Begin => ProtoEvent::Enter(opposite_pos),
+            CaptureEvent::Begin | CaptureEvent::BeginAt(_) => {
+                ProtoEvent::Enter(opposite_pos, self.enter_pos)
+            }
             CaptureEvent::Input(e) => match self.state {
                 // connection not acknowledged, repeat `Enter` event
-                State::WaitingForAck => ProtoEvent::Enter(opposite_pos),
+                State::WaitingForAck => ProtoEvent::Enter(opposite_pos, self.enter_pos),
                 State::Sending => ProtoEvent::Input(e),
             },
         };
@@ -395,6 +412,7 @@ impl CaptureTask {
     }
 
     async fn release_capture(&mut self, capture: &mut InputCapture) -> Result<(), CaptureError> {
+        self.enter_pos = None;
         // If we have an active client, notify them we're leaving
         if let Some(handle) = self.active_client.take() {
             // Surface the leave to the service layer so it can fire
@@ -475,6 +493,56 @@ fn to_proto_pos(pos: input_capture::Position) -> lan_mouse_proto::Position {
         input_capture::Position::Top => lan_mouse_proto::Position::Top,
         input_capture::Position::Bottom => lan_mouse_proto::Position::Bottom,
     }
+}
+
+/// Move the local cursor to `cross_axis` (0..=65534) along the edge facing
+/// `pos`. Only Hyprland is supported (via `hyprctl`); a no-op elsewhere.
+fn warp_local_cursor(pos: input_capture::Position, cross_axis: u16) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::process::Command;
+        if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_none() {
+            return;
+        }
+        let Ok(out) = Command::new("hyprctl").args(["-j", "monitors"]).output() else {
+            return;
+        };
+        let Ok(monitors) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else {
+            return;
+        };
+        let Some(m) = monitors.as_array().and_then(|a| {
+            a.iter()
+                .find(|m| m["focused"].as_bool() == Some(true))
+                .or(a.first())
+        }) else {
+            return;
+        };
+        let f = |k: &str| m[k].as_f64().unwrap_or(0.0);
+        let scale = f("scale").max(0.1);
+        let (mut w, mut h) = (f("width") / scale, f("height") / scale);
+        if m["transform"].as_i64().unwrap_or(0) % 2 == 1 {
+            std::mem::swap(&mut w, &mut h);
+        }
+        let (x0, y0) = (f("x"), f("y"));
+        let n = cross_axis as f64 / 65534.0;
+        // stay off the barrier so the cursor doesn't immediately re-enter
+        const INSET: f64 = 3.0;
+        let (x, y) = match pos {
+            input_capture::Position::Left => (x0 + INSET, y0 + n * (h - 1.0)),
+            input_capture::Position::Right => (x0 + w - 1.0 - INSET, y0 + n * (h - 1.0)),
+            input_capture::Position::Top => (x0 + n * (w - 1.0), y0 + INSET),
+            input_capture::Position::Bottom => (x0 + n * (w - 1.0), y0 + h - 1.0 - INSET),
+        };
+        let (x, y) = (x.round() as i64, y.round() as i64);
+        if let Err(e) = Command::new("hyprctl")
+            .args(["dispatch", "movecursor", &x.to_string(), &y.to_string()])
+            .output()
+        {
+            log::warn!("hyprctl movecursor failed: {e}");
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (pos, cross_axis);
 }
 
 struct DropGuard<T> {
