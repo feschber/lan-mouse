@@ -143,7 +143,7 @@ impl From<WindowIdentifier> for ashpd::WindowIdentifier {
             WindowIdentifier::Wayland(handle) => {
                 ashpd::WindowIdentifier::from_xdg_foreign_exported(handle)
             }
-            WindowIdentifier::X11(_) => todo!(),
+            WindowIdentifier::X11(xid) => ashpd::WindowIdentifier::from_xid(xid.into()),
         }
     }
 }

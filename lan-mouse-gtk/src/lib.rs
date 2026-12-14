@@ -54,7 +54,10 @@ pub enum GtkError {
     NonZeroExitCode(i32),
 }
 
-pub fn run(local_commit: [u8; 8]) -> Result<(), GtkError> {
+/// runs the gtk frontend.
+/// `service_spawned` indicates that the caller just spawned the service,
+/// which might not be listening yet.
+pub fn run(local_commit: [u8; 8], service_spawned: bool) -> Result<(), GtkError> {
     log::debug!("running gtk frontend");
     LOCAL_COMMIT
         .set(local_commit)
@@ -64,12 +67,12 @@ pub fn run(local_commit: [u8; 8]) -> Result<(), GtkError> {
     let ret = std::thread::Builder::new()
         .stack_size(8 * 1024 * 1024) // https://gitlab.gnome.org/GNOME/gtk/-/commit/52dbb3f372b2c3ea339e879689c1de535ba2c2c3 -> caused crash on windows
         .name("gtk".into())
-        .spawn(gtk_main)
+        .spawn(move || gtk_main(service_spawned))
         .unwrap()
         .join()
         .unwrap();
     #[cfg(not(windows))]
-    let ret = gtk_main();
+    let ret = gtk_main(service_spawned);
 
     match ret {
         glib::ExitCode::SUCCESS => Ok(()),
@@ -77,7 +80,7 @@ pub fn run(local_commit: [u8; 8]) -> Result<(), GtkError> {
     }
 }
 
-fn gtk_main() -> glib::ExitCode {
+fn gtk_main(service_spawned: bool) -> glib::ExitCode {
     #[cfg(target_os = "macos")]
     {
         configure_macos_bundle_environment();
@@ -96,7 +99,7 @@ fn gtk_main() -> glib::ExitCode {
         setup_actions(app);
         setup_menu(app);
     });
-    app.connect_activate(build_ui);
+    app.connect_activate(move |app| build_ui(app, service_spawned));
 
     let args: Vec<&'static str> = vec![];
     app.run_with_args(&args)
@@ -203,7 +206,7 @@ fn setup_menu(app: &adw::Application) {
     app.set_menubar(Some(&menu))
 }
 
-fn build_ui(app: &Application) {
+fn build_ui(app: &Application, service_spawned: bool) {
     // If a window already exists (re-activation), just present it
     if let Some(window) = app.windows().first() {
         window.present();
@@ -211,27 +214,32 @@ fn build_ui(app: &Application) {
     }
 
     log::debug!("connecting to lan-mouse-socket");
-    let (mut frontend_rx, frontend_tx) = match lan_mouse_ipc::try_connect() {
-        Ok(conn) => conn,
-        Err(e) => {
+    let conn = if service_spawned {
+        // the service was just spawned and may not be listening yet:
+        // wait for it instead of racing it with a second instance
+        lan_mouse_ipc::connect()
+    } else {
+        lan_mouse_ipc::try_connect().or_else(|e| {
             log::warn!("could not connect to daemon ({e}), spawning a new one");
             if let Err(spawn_err) = process::Command::new(
                 env::current_exe().expect("could not determine executable path"),
             )
             .args(env::args().skip(1))
+            .arg("--wait-for-window")
             .arg("daemon")
             .spawn()
             {
                 log::error!("failed to spawn daemon: {spawn_err}");
                 process::exit(1);
             }
-            match lan_mouse_ipc::connect() {
-                Ok(conn) => conn,
-                Err(e) => {
-                    log::error!("{e}");
-                    process::exit(1);
-                }
-            }
+            lan_mouse_ipc::connect()
+        })
+    };
+    let (mut frontend_rx, frontend_tx) = match conn {
+        Ok(conn) => conn,
+        Err(e) => {
+            log::error!("{e}");
+            process::exit(1);
         }
     };
     log::debug!("connected to lan-mouse-socket");
