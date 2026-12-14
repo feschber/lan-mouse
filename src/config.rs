@@ -99,7 +99,7 @@ struct Args {
 
     /// wait for a window to overlay the capture / emulation dialogs
     /// used internally
-    #[arg(short, long)]
+    #[arg(long, hide = true)]
     pub(crate) wait_for_window: bool,
 
     /// non-default config file location
