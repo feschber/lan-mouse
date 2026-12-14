@@ -82,7 +82,7 @@ pub enum WindowIdentifier {
     X11(u32),
 }
 
-#[cfg(libei)]
+#[cfg(any(libei, rdp))]
 impl From<WindowIdentifier> for ashpd::WindowIdentifier {
     fn from(val: WindowIdentifier) -> Self {
         match val {
@@ -107,7 +107,9 @@ impl InputEmulation {
             #[cfg(x11)]
             Backend::X11 => Box::new(x11::X11Emulation::new()?),
             #[cfg(rdp)]
-            Backend::Xdp => Box::new(xdg_desktop_portal::DesktopPortalEmulation::new().await?),
+            Backend::Xdp => {
+                Box::new(xdg_desktop_portal::DesktopPortalEmulation::new(_window_identifier).await?)
+            }
             #[cfg(windows)]
             Backend::Windows => Box::new(windows::WindowsEmulation::new()?),
             #[cfg(target_os = "macos")]
