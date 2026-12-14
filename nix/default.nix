@@ -9,7 +9,8 @@
   libXtst,
   wrapGAppsHook4,
   librsvg,
-  git,
+  libgit2,
+  glib,
 }:
 let
   cargoToml = fromTOML (builtins.readFile ../Cargo.toml);
@@ -23,13 +24,14 @@ rustPlatform.buildRustPackage {
   nativeBuildInputs = [
     pkg-config
     wrapGAppsHook4
-    git
   ];
 
   buildInputs = [
+    glib
     gtk4
     libadwaita
     librsvg
+    libgit2
   ]
   ++ lib.optionals stdenv.hostPlatform.isLinux [
     libX11
@@ -42,9 +44,6 @@ rustPlatform.buildRustPackage {
   };
 
   cargoLock.lockFile = ../Cargo.lock;
-
-  # Set Environment Variables
-  RUST_BACKTRACE = "full";
 
   postInstall = ''
     install -Dm444 *.desktop -t $out/share/applications
