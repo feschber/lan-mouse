@@ -13,7 +13,7 @@ and other open source tools like [Deskflow](https://github.com/deskflow/deskflow
 
 Focus lies on performance, ease of use and a maintainable implementation that can be expanded to support additional backends for e.g. Android, iOS, ... in the future.
 
-***blazingly fast™*** because it's written in rust.
+***blazingly fastв„ў*** because it's written in rust.
 
 - _Now with a gtk frontend_
 
@@ -118,6 +118,42 @@ Lan Mouse can be installed from the [winget community repositories](https://gith
 ```sh
 winget install lan-mouse
 ```
+
+To control UAC prompts, elevated windows (e.g. Task Manager) and the sign-in /
+lock screen from another device, run Lan Mouse as a service. In an
+administrator PowerShell:
+
+```powershell
+lan-mouse.exe install
+```
+
+The Windows service starts a daemon in the active console session using the
+machine configuration in `C:\ProgramData\lan-mouse`. Install the service
+from an administrator-controlled binary directory. Use `lan-mouse.exe status`
+to query it and `lan-mouse.exe uninstall` to remove it.
+
+### Start the daemon at sign-in on Windows
+
+For ordinary desktop use, run `lan-mouse.exe daemon` as your signed-in user.
+To start it automatically without a console window, create an **At log on**
+task in Task Scheduler for that account. Select **Run only when user is logged
+on**, leave **Run with highest privileges** unchecked, and disable the
+execution time limit. Configure the action to start
+`C:\Windows\System32\conhost.exe` with arguments like these, using the path
+to your installed binary:
+
+```text
+--headless "C:\Apps\Lan Mouse\lan-mouse.exe" daemon
+```
+
+The daemon uses the signed-in user's configuration and certificate. The
+scheduled task and the Windows service are alternative launchers. If stopping
+the task leaves its child running, end the Lan Mouse daemon before restarting
+the task. For diagnosis, run `lan-mouse.exe daemon` in a terminal after
+stopping the existing daemon.
+
+On Linux, use the [systemd user service](#systemd-service) to run the same
+`daemon` command with access to the graphical session and clipboard.
 
 </details>
 
@@ -328,6 +364,8 @@ It is of the form "aa:bb:cc:..."
 Authorized devices can be persisted using the configuration file (see [Configuration](#configuration)).
 
 If the device still can not be entered, make sure you have UDP port `4242` (or the one selected) opened up in your firewall.
+Clipboard and file sharing use TCP on the same port; it is enough if one of
+the two devices accepts the connection.
 </details>
 
 <details>
@@ -395,6 +433,17 @@ release_bind = [ "KeyA", "KeyS", "KeyD", "KeyF" ]
 # optional port (defaults to 4242)
 port = 4242
 
+# share the clipboard (text, rich text, images) with connected devices
+# (defaults to true)
+clipboard = true
+# send files copied in the file manager to connected devices; once
+# received they are put on the clipboard, ready to paste (defaults to true)
+file_transfer = true
+# copied files larger than this in total (MiB) are not sent (defaults to 2048)
+file_auto_limit_mb = 2048
+# where received files are stored (defaults to Downloads/Lan Mouse)
+# download_dir = "/home/me/Downloads/Lan Mouse"
+
 # list of authorized tls certificate fingerprints that
 # are accepted for incoming traffic
 [authorized_fingerprints]
@@ -439,7 +488,7 @@ Where `left` can be either `left`, `right`, `top` or `bottom`.
 - [ ] X11 Input Capture
 - [ ] Latency measurement and visualization
 - [ ] Bandwidth usage measurement and visualization
-- [ ] Clipboard support
+- [x] Clipboard support
 
 
 ## Detailed OS Support
@@ -484,6 +533,8 @@ The following sections detail the emulation and capture backends provided by lan
 
 - `layer-shell`: This backend creates a single pixel wide window on the edges of Displays to capture the cursor using the [layer-shell protocol](https://wayland.app/protocols/wlr-layer-shell-unstable-v1).
 - `libei`: This backend uses [libei](https://gitlab.freedesktop.org/libinput/libei) and is supported by GNOME >= 45 or KDE Plasma >= 6.1.
+  It also works on Hyprland through the input capture portal of xdg-desktop-portal-hyprland. There, set `input-capture:capture_modifiers = true`:
+  with the default, a modifier pressed during a capture can make Hyprland replace the captured keyboard, and keys stop reaching the remote device until the next crossing.
 - `windows`: Backend for input capture on Windows.
 - `macos`: Backend for input capture on MacOS.
 - `x11`: TODO (not yet supported)
