@@ -13,11 +13,11 @@ use std::{
     rc::Rc,
     time::{Duration, Instant},
 };
-use tokio::sync::Notify;
 use tokio::{
     select,
     task::{JoinHandle, spawn_local},
 };
+use tokio_util::sync::CancellationToken;
 
 /// emulation handling events received from a listener
 pub(crate) struct Emulation {
@@ -80,7 +80,7 @@ impl Emulation {
         backend: Option<input_emulation::Backend>,
         listener: LanMouseListener,
         window_id: Arc<Mutex<Option<WindowIdentifier>>>,
-        notify_startup: Option<Arc<Notify>>,
+        notify_startup: Option<CancellationToken>,
     ) -> Self {
         let emulation_proxy = EmulationProxy::new(backend, window_id, notify_startup);
         let (request_tx, request_rx) = channel();
@@ -250,7 +250,7 @@ impl EmulationProxy {
     fn new(
         backend: Option<input_emulation::Backend>,
         window_id: Arc<Mutex<Option<WindowIdentifier>>>,
-        notify_startup: Option<Arc<Notify>>,
+        notify_startup: Option<CancellationToken>,
     ) -> Self {
         let (request_tx, request_rx) = channel();
         let (event_tx, event_rx) = channel();
@@ -325,13 +325,13 @@ struct EmulationTask {
     handles: HashMap<SocketAddr, EmulationHandle>,
     next_id: EmulationHandle,
     window_id: Arc<Mutex<Option<input_emulation::WindowIdentifier>>>,
-    notify_startup: Option<Arc<Notify>>,
+    notify_startup: Option<CancellationToken>,
 }
 
 impl EmulationTask {
     async fn run(mut self) {
-        if let Some(ref notify) = self.notify_startup {
-            notify.notified().await;
+        if let Some(ref startup) = self.notify_startup {
+            startup.cancelled().await;
         }
         loop {
             if let Err(e) = self.do_emulation().await {

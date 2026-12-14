@@ -13,10 +13,7 @@ use input_capture::{
 use input_event::{Event, KeyboardEvent, scancode};
 use lan_mouse_proto::ProtoEvent;
 use local_channel::mpsc::{Receiver, Sender, channel};
-use tokio::{
-    sync::Notify,
-    task::{JoinHandle, spawn_local},
-};
+use tokio::task::{JoinHandle, spawn_local};
 use tokio_util::sync::CancellationToken;
 
 use crate::connect::LanMouseConnection;
@@ -81,7 +78,7 @@ impl Capture {
         conn: LanMouseConnection,
         release_bind: Vec<scancode::Linux>,
         window_identifier: Arc<Mutex<Option<WindowIdentifier>>>,
-        notify_startup: Option<Arc<Notify>>,
+        notify_startup: Option<CancellationToken>,
     ) -> Self {
         let (request_tx, request_rx) = channel();
         let (event_tx, event_rx) = channel();
@@ -183,7 +180,7 @@ struct CaptureTask {
     request_rx: Receiver<CaptureRequest>,
     state: State,
     window_identifier: Arc<Mutex<Option<WindowIdentifier>>>,
-    notify_startup: Option<Arc<Notify>>,
+    notify_startup: Option<CancellationToken>,
 }
 
 impl CaptureTask {
@@ -218,8 +215,8 @@ impl CaptureTask {
     }
 
     async fn run(mut self) {
-        if let Some(notify) = self.notify_startup.clone() {
-            notify.notified().await;
+        if let Some(startup) = self.notify_startup.clone() {
+            startup.cancelled().await;
         }
         loop {
             if let Err(e) = self.do_capture().await {
