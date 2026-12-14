@@ -6,8 +6,11 @@ fn main() {
         .build()
         .expect("shadow build");
 
-    let unix = cfg!(unix);
-    let macos = cfg!(target_os = "macos");
+    // `cfg!(unix)` / `cfg!(target_os)` describe the host the build script runs on,
+    // not the compilation target, so read Cargo's target cfg env vars instead.
+    let unix =
+        std::env::var("CARGO_CFG_TARGET_FAMILY").is_ok_and(|f| f.split(',').any(|f| f == "unix"));
+    let macos = std::env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "macos");
 
     let layer_shell_capture = cfg!(feature = "layer_shell_capture");
     let libei_capture = cfg!(feature = "libei_capture");

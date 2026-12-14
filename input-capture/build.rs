@@ -1,9 +1,12 @@
 fn main() {
-    let unix = cfg!(unix);
+    // `cfg!(unix)` / `cfg!(target_os)` describe the host the build script runs on,
+    // not the compilation target, so read Cargo's target cfg env vars instead.
+    let unix =
+        std::env::var("CARGO_CFG_TARGET_FAMILY").is_ok_and(|f| f.split(',').any(|f| f == "unix"));
+    let macos = std::env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "macos");
     let layer_shell = cfg!(feature = "layer_shell");
     let libei = cfg!(feature = "libei");
     let x11 = cfg!(feature = "x11");
-    let macos = cfg!(target_os = "macos");
 
     let libei = unix && !macos && libei;
     let layer_shell = unix && !macos && layer_shell;
