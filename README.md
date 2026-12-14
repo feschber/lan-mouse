@@ -487,3 +487,10 @@ The following sections detail the emulation and capture backends provided by lan
 - `windows`: Backend for input capture on Windows.
 - `macos`: Backend for input capture on MacOS.
 - `x11`: TODO (not yet supported)
+
+### Optional local macOS HID keyboard receiver
+
+Set `LAN_MOUSE_HID_HELPER` to the absolute path of a signed HID writer that accepts
+`--hid-keyboard-stdin` and reads eight-byte USB boot keyboard reports on stdin.
+Each connected peer has its own helper and held-key state. The normal macOS
+pointer backend still requires Accessibility permission.
