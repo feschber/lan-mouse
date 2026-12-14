@@ -190,8 +190,11 @@ impl InputCapture {
     }
 
     /// creates a new [`InputCapture`]
-    pub async fn new(backend: Option<Backend>) -> Result<Self, CaptureCreationError> {
-        let capture = create(backend).await?;
+    pub async fn new(
+        backend: Option<Backend>,
+        accelerated_motion: bool,
+    ) -> Result<Self, CaptureCreationError> {
+        let capture = create(backend, accelerated_motion).await?;
         Ok(Self {
             capture,
             id_map: Default::default(),
@@ -293,6 +296,7 @@ trait Capture: Stream<Item = Result<(Position, CaptureEvent), CaptureError>> + U
 
 async fn create_backend(
     backend: Backend,
+    accelerated_motion: bool,
 ) -> Result<
     Box<dyn Capture<Item = Result<(Position, CaptureEvent), CaptureError>>>,
     CaptureCreationError,
@@ -301,7 +305,9 @@ async fn create_backend(
         #[cfg(libei)]
         Backend::InputCapturePortal => Ok(Box::new(libei::LibeiInputCapture::new().await?)),
         #[cfg(layer_shell)]
-        Backend::LayerShell => Ok(Box::new(layer_shell::LayerShellInputCapture::new()?)),
+        Backend::LayerShell => Ok(Box::new(layer_shell::LayerShellInputCapture::new(
+            accelerated_motion,
+        )?)),
         #[cfg(x11)]
         Backend::X11 => Ok(Box::new(x11::X11InputCapture::new()?)),
         #[cfg(windows)]
@@ -314,12 +320,13 @@ async fn create_backend(
 
 async fn create(
     backend: Option<Backend>,
+    accelerated_motion: bool,
 ) -> Result<
     Box<dyn Capture<Item = Result<(Position, CaptureEvent), CaptureError>>>,
     CaptureCreationError,
 > {
     if let Some(backend) = backend {
-        let b = create_backend(backend).await;
+        let b = create_backend(backend, accelerated_motion).await;
         if b.is_ok() {
             log::info!("using capture backend: {backend}");
         }
@@ -338,7 +345,7 @@ async fn create(
         #[cfg(target_os = "macos")]
         Backend::MacOs,
     ] {
-        match create_backend(backend).await {
+        match create_backend(backend, accelerated_motion).await {
             Ok(b) => {
                 log::info!("using capture backend: {backend}");
                 return Ok(b);

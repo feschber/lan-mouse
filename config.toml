@@ -6,6 +6,13 @@ release_bind = [ "KeyA", "KeyS", "KeyD", "KeyF" ]
 # optional port (defaults to 4242)
 port = 4242
 
+# layer-shell only: send accelerated pointer motion (dx/dy) instead of
+# unaccelerated motion (dx_unaccel/dy_unaccel). Default is false.
+# Useful when the receiving compositor treats virtual-pointer motion as
+# already in screen space (Hyprland, Sway, other wlroots compositors)
+# and therefore cannot apply its own acceleration.
+# capture_accelerated_motion = true
+
 # list of authorized tls certificate fingerprints that
 # are accepted for incoming traffic
 [authorized_fingerprints]
