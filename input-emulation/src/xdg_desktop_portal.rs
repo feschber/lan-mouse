@@ -9,6 +9,7 @@ use ashpd::{
     zbus::AsyncDrop,
 };
 use async_trait::async_trait;
+use std::sync::{Arc, Mutex};
 
 use futures::FutureExt;
 use input_event::{
@@ -16,7 +17,7 @@ use input_event::{
     KeyboardEvent, PointerEvent,
 };
 
-use crate::error::EmulationError;
+use crate::{WindowIdentifier, error::EmulationError};
 
 use super::{Emulation, EmulationHandle, error::XdpEmulationCreationError};
 
@@ -26,7 +27,11 @@ pub(crate) struct DesktopPortalEmulation {
 }
 
 impl DesktopPortalEmulation {
-    pub(crate) async fn new() -> Result<DesktopPortalEmulation, XdpEmulationCreationError> {
+    pub(crate) async fn new(
+        window_identifier: Arc<Mutex<Option<WindowIdentifier>>>,
+    ) -> Result<DesktopPortalEmulation, XdpEmulationCreationError> {
+        let window_identifier: Option<ashpd::WindowIdentifier> =
+            window_identifier.lock().unwrap().clone().map(|i| i.into());
         log::debug!("connecting to org.freedesktop.portal.RemoteDesktop portal ...");
         let proxy = RemoteDesktop::new().await?;
 
@@ -42,7 +47,7 @@ impl DesktopPortalEmulation {
 
         log::info!("requesting permission for input emulation");
         let _devices = proxy
-            .start(&session, None, Default::default())
+            .start(&session, window_identifier.as_ref(), Default::default())
             .await?
             .response()?;
 
