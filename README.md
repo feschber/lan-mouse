@@ -425,6 +425,50 @@ port = 4242
 
 Where `left` can be either `left`, `right`, `top` or `bottom`.
 
+### Controlling elevated Windows applications
+
+Windows restricts which applications can receive input from an ordinary
+receiver. The optional **Lan Mouse - Session** receiver uses normal Windows
+elevation for the signed-in desktop. The paired computer can control elevated
+windows on that desktop until the receiver exits or the user signs out.
+[Microsoft's SendInput documentation](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-sendinput)
+
+1. As a regular user, build the dedicated receiver and record the SHA-256 of
+   the executable you intend to install.
+
+   ```powershell
+   cargo build --locked --release --no-default-features --features fixed-windows-pairing --bin lan-mouse-session
+   Get-FileHash .\target\release\lan-mouse-session.exe -Algorithm SHA256
+   ```
+
+2. In an administrator Windows PowerShell window, run the installer from the
+   repository root. It prompts for the recorded hash, the trusted sender's
+   certificate fingerprint and LAN IPv4 address, and the receiving network
+   interface alias and firewall profile. The sender shows its fingerprint
+   under **General**.
+
+   ```powershell
+   .\service\Install-WindowsSession.ps1 -Executable .\target\release\lan-mouse-session.exe
+   ```
+
+3. Exit the ordinary receiver to free UDP port 4242. Open **Lan Mouse -
+   Session** from Start once per sign-in. Move the pointer across the usual
+   screen edge. To check elevated input, drag an elevated window by its title
+   bar and move the pointer back to the sender.
+
+The executable, pairing and receiver identity are under
+`%ProgramFiles%\Lan Mouse Session`. The receiver creates its own identity on
+first start and reads one authorized fingerprint for the session. To change
+the pairing, edit `private\config.toml` as an administrator and restart the
+receiver. The settings interface and outgoing clients are disabled in this
+mode. The installer creates a firewall rule for the specified sender,
+interface, profile and executable.
+
+To uninstall, end the session and use an administrator account to remove the
+`LanMouse-FixedPairing-UDP-4242` firewall rule, the **Lan Mouse - Session**
+shortcut in the all-users Start menu, and the installation directory with its
+local certificate.
+
 ## Roadmap
 - [x] Graphical frontend (gtk + libadwaita)
 - [x] respect xdg-config-home for config file location.
