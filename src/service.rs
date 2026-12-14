@@ -520,6 +520,15 @@ impl Service {
             }
         }
 
+        /* deactivate other clients with the same address: connections are
+         * kept per address, so they would replace each other's connection */
+        for other in self.client_manager.active_clients_at_same_addr(handle) {
+            log::warn!(
+                "client {other} has the same address as client {handle}, deactivating client {other}"
+            );
+            self.deactivate_client(other);
+        }
+
         /* activate the client */
         if self.client_manager.activate_client(handle) {
             /* notify capture and frontends */

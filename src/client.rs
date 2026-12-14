@@ -108,6 +108,27 @@ impl ClientManager {
             .map(|p| p as ClientHandle)
     }
 
+    /// get the other active clients that connect to the same address as the given client:
+    /// same port, and the same hostname or a shared ip
+    pub fn active_clients_at_same_addr(&self, handle: ClientHandle) -> Vec<ClientHandle> {
+        let clients = self.clients.borrow();
+        let Some((config, state)) = clients.get(handle as usize) else {
+            return vec![];
+        };
+        clients
+            .iter()
+            .filter(|&(k, (c, s))| {
+                k != handle as usize
+                    && s.active
+                    && c.port == config.port
+                    && (matches!((&c.hostname, &config.hostname),
+                        (Some(a), Some(b)) if a.eq_ignore_ascii_case(b))
+                        || !s.ips.is_disjoint(&state.ips))
+            })
+            .map(|(k, _)| k as ClientHandle)
+            .collect()
+    }
+
     /// get the client at the given position
     pub fn client_at(&self, pos: Position) -> Option<ClientHandle> {
         self.clients
@@ -331,5 +352,64 @@ impl ClientManager {
             .borrow()
             .get(handle as usize)
             .map(|(_, s)| s.ips.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn add(manager: &ClientManager, hostname: &str, port: u16, pos: Position) -> ClientHandle {
+        let handle = manager.add_client();
+        manager.set_config(
+            handle,
+            ClientConfig {
+                hostname: Some(hostname.to_owned()),
+                port,
+                pos,
+                ..Default::default()
+            },
+        );
+        manager.activate_client(handle);
+        handle
+    }
+
+    #[test]
+    fn same_hostname_and_port_is_same_addr() {
+        let manager = ClientManager::default();
+        let left = add(&manager, "desktop", 4242, Position::Left);
+        let right = add(&manager, "Desktop", 4242, Position::Right);
+        assert_eq!(manager.active_clients_at_same_addr(right), vec![left]);
+        assert_eq!(manager.active_clients_at_same_addr(left), vec![right]);
+    }
+
+    #[test]
+    fn other_port_or_host_is_not_same_addr() {
+        let manager = ClientManager::default();
+        let a = add(&manager, "desktop", 4242, Position::Left);
+        add(&manager, "desktop", 4243, Position::Right);
+        add(&manager, "laptop", 4242, Position::Top);
+        assert!(manager.active_clients_at_same_addr(a).is_empty());
+    }
+
+    #[test]
+    fn shared_ip_is_same_addr() {
+        let manager = ClientManager::default();
+        let a = add(&manager, "desktop", 4242, Position::Left);
+        let b = add(&manager, "desktop.local", 4242, Position::Right);
+        let ip: IpAddr = "192.168.1.10".parse().unwrap();
+        manager.set_fix_ips(a, vec![ip]);
+        assert!(manager.active_clients_at_same_addr(b).is_empty());
+        manager.set_dns_ips(b, vec![ip]);
+        assert_eq!(manager.active_clients_at_same_addr(b), vec![a]);
+    }
+
+    #[test]
+    fn inactive_client_is_ignored() {
+        let manager = ClientManager::default();
+        let a = add(&manager, "desktop", 4242, Position::Left);
+        let b = add(&manager, "desktop", 4242, Position::Right);
+        manager.deactivate_client(a);
+        assert!(manager.active_clients_at_same_addr(b).is_empty());
     }
 }
