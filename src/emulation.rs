@@ -2,7 +2,7 @@ use crate::config::local_commit;
 use crate::listen::{LanMouseListener, ListenEvent, ListenerCreationError};
 use futures::StreamExt;
 use input_emulation::{EmulationHandle, InputEmulation, InputEmulationError};
-use input_event::Event;
+use input_event::{Event, PointerEvent};
 use lan_mouse_proto::{Position, ProtoEvent};
 use local_channel::mpsc::{Receiver, Sender, channel};
 use std::{
@@ -151,9 +151,25 @@ impl ListenTask {
                             ProtoEvent::Enter(pos) => {
                                 if let Some(fingerprint) = self.listener.get_certificate_fingerprint(addr).await {
                                     log::info!("releasing capture: {addr} entered this device");
+                                    // Record Entered *before* ReleaseNotify so the
+                                    // return-barrier grace period starts before
+                                    // ungrab can re-emit wl_pointer.enter.
+                                    self.event_tx.send(EmulationEvent::Entered{addr, pos: to_ipc_pos(pos), fingerprint}).expect("channel closed");
                                     self.event_tx.send(EmulationEvent::ReleaseNotify).expect("channel closed");
                                     self.listener.reply(addr, ProtoEvent::Ack(0)).await;
-                                    self.event_tx.send(EmulationEvent::Entered{addr, pos: to_ipc_pos(pos), fingerprint}).expect("channel closed");
+                                    // Nudge the pointer inward off the 1px return
+                                    // barrier so a later jitter does not bounce
+                                    // the peer after the grace period.
+                                    let (dx, dy) = match pos {
+                                        Position::Bottom => (0.0, -32.0),
+                                        Position::Top => (0.0, 32.0),
+                                        Position::Left => (32.0, 0.0),
+                                        Position::Right => (-32.0, 0.0),
+                                    };
+                                    self.emulation_proxy.consume(
+                                        Event::Pointer(PointerEvent::Motion { time: 0, dx, dy }),
+                                        addr,
+                                    );
                                 }
                             }
                             ProtoEvent::Leave(_) => {
