@@ -32,9 +32,9 @@ pub(crate) fn local_commit_str() -> String {
         .to_string()
 }
 
-use lan_mouse_ipc::FrontendEvent;
 #[cfg(wayland_window_id)]
-use lan_mouse_ipc::{FrontendEvent, FrontendRequest, WindowIdentifier};
+use lan_mouse_ipc::WindowIdentifier;
+use lan_mouse_ipc::{FrontendEvent, FrontendRequest};
 
 use adw::Application;
 use gtk::{IconTheme, gdk::Display, glib::clone, prelude::*};
@@ -287,27 +287,36 @@ fn build_ui(app: &Application) {
         });
     }
 
-    // export TopLevel handle and send it to the service so that it can put the InpuCapture / RemoteDesktop
+    // export TopLevel handle and send it to the service so that it can put the InputCapture / RemoteDesktop
     // windows on top of it using xdg-foreign.
+    // The service waits for this request before creating capture / emulation, so a
+    // request must be sent on every path (`None` if no handle can be provided).
     #[cfg(wayland_window_id)]
     window.connect_show(|window| {
         // needs the surface so we have to present first!
-        if let Some(surface) = window.surface() {
-            if surface.display().backend().is_wayland() {
-                // let surface = surface.downcast::<WaylandSurface>();
-                let toplevel = surface.downcast::<WaylandToplevel>().expect("xdg-toplevel");
-                let window = window.clone();
-                toplevel.export_handle(move |_toplevel, handle| {
-                    if let Ok(handle) = handle {
-                        let handle = handle.to_string();
-                        window.request(FrontendRequest::WindowIdentifier(
-                            WindowIdentifier::Wayland(handle),
-                        ));
-                    }
-                });
-            }
-        }
+        let toplevel = window
+            .surface()
+            .filter(|s| s.display().backend().is_wayland())
+            .and_then(|s| s.downcast::<WaylandToplevel>().ok());
+        let Some(toplevel) = toplevel else {
+            window.request(FrontendRequest::WindowIdentifier(None));
+            return;
+        };
+        let window = window.clone();
+        toplevel.export_handle(move |_toplevel, handle| {
+            let id = match handle {
+                Ok(handle) => Some(WindowIdentifier::Wayland(handle.to_string())),
+                Err(e) => {
+                    log::warn!("failed to export toplevel handle: {e}");
+                    None
+                }
+            };
+            window.request(FrontendRequest::WindowIdentifier(id));
+        });
     });
+    // no window identifier available on this platform -> release the service right away
+    #[cfg(not(wayland_window_id))]
+    window.request(FrontendRequest::WindowIdentifier(None));
 
     glib::spawn_future_local(clone!(
         #[weak]

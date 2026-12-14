@@ -19,9 +19,11 @@ use std::{
     io,
     net::{IpAddr, SocketAddr},
     sync::{Arc, Mutex, RwLock},
+    time::Duration,
 };
 use thiserror::Error;
 use tokio::{process::Command, signal, sync::Notify};
+use tokio_util::sync::CancellationToken;
 
 #[derive(Debug, Error)]
 pub enum ServiceError {
@@ -69,8 +71,9 @@ pub struct Service {
     next_trigger_handle: u64,
     capture_window_id: Arc<Mutex<Option<input_capture::WindowIdentifier>>>,
     emulation_window_id: Arc<Mutex<Option<input_emulation::WindowIdentifier>>>,
-    /// notified on initial window id
-    notify_window_id: Option<Arc<Notify>>,
+    /// triggered once the frontend reported its window id (or that it has none);
+    /// a token instead of `Notify` so the signal is not lost if it arrives early
+    notify_window_id: Option<CancellationToken>,
 }
 
 #[derive(Debug)]
@@ -79,6 +82,10 @@ struct Incoming {
     addr: SocketAddr,
     pos: Position,
 }
+
+/// how long to wait for the frontend to report its window identifier
+/// before starting input capture / emulation without one
+const WINDOW_ID_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn to_emulation_window_id(
     handle: lan_mouse_ipc::WindowIdentifier,
@@ -126,12 +133,19 @@ impl Service {
         let capture_backend = config.capture_backend().map(|b| b.into());
         let capture_window_id = Arc::new(Mutex::new(None));
         let emulation_window_id = Arc::new(Mutex::new(None));
-        let notify_window_id = Arc::new(Notify::new());
-        let notify_window_id = if config.wait_for_window() {
-            Some(notify_window_id)
-        } else {
-            None
-        };
+        let notify_window_id = config.wait_for_window().then(CancellationToken::new);
+        if let Some(startup) = notify_window_id.clone() {
+            // fallback in case the frontend never reports a window id (e.g. it crashed)
+            tokio::task::spawn_local(async move {
+                tokio::select! {
+                    _ = startup.cancelled() => {}
+                    _ = tokio::time::sleep(WINDOW_ID_TIMEOUT) => {
+                        log::warn!("no window identifier received after {WINDOW_ID_TIMEOUT:?}, starting without");
+                        startup.cancel();
+                    }
+                }
+            });
+        }
         let capture = Capture::new(
             capture_backend,
             conn,
@@ -267,23 +281,26 @@ impl Service {
             }
             FrontendRequest::SaveConfiguration => self.save_config(),
             FrontendRequest::WindowIdentifier(handle) => {
-                log::info!("xdg-foreign handle: {handle:?}");
+                log::info!("window identifier: {handle:?}");
                 self.update_window_identifier(handle);
             }
         }
     }
 
-    fn update_window_identifier(&self, handle: lan_mouse_ipc::WindowIdentifier) {
-        self.capture_window_id
-            .lock()
-            .unwrap()
-            .replace(to_capture_window_id(handle.clone()));
-        self.emulation_window_id
-            .lock()
-            .unwrap()
-            .replace(to_emulation_window_id(handle));
-        if let Some(ref notify) = self.notify_window_id {
-            notify.notify_waiters();
+    fn update_window_identifier(&self, handle: Option<lan_mouse_ipc::WindowIdentifier>) {
+        if let Some(handle) = handle {
+            self.capture_window_id
+                .lock()
+                .unwrap()
+                .replace(to_capture_window_id(handle.clone()));
+            self.emulation_window_id
+                .lock()
+                .unwrap()
+                .replace(to_emulation_window_id(handle));
+        }
+        // release capture / emulation even if no identifier is available
+        if let Some(ref startup) = self.notify_window_id {
+            startup.cancel();
         }
     }
 
