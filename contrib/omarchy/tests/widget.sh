@@ -19,9 +19,11 @@ cat >"$work/bin/lan-mouse-control" <<'HELPER'
 #!/usr/bin/env bash
 set -eu
 [[ $* == watch ]]
+exec 9>"$HOME/monitor.lock"
+flock -n 9
 echo "$$" >> "$HOME/processes"
 printf '{"state":"off","error":null}\n'
-for state in idle off startFailed connected stopFailed missing invalid; do
+for state in idle off startFailed connected stopFailed missing external invalid; do
   read -r command
   [[ $command == toggle ]]
   echo "$command" >> "$HOME/commands"
@@ -49,7 +51,9 @@ for theme in gruvbox catppuccin-latte; do
     cat "$work/log"
     exit 1
   fi
-  [[ $(wc -l <"$work/home/processes") == 1 && $(wc -l <"$work/home/commands") == 7 ]]
+  # One shared process, followed by exactly one manual recovery from bad data.
+  [[ $(wc -l <"$work/home/processes") == 2 && $(wc -l <"$work/home/commands") == 8 ]]
+  flock -w 1 "$work/home/monitor.lock" true
   for state in off idle connected missing; do
     [[ -s $work/home/$state.png ]]
     if [[ -n ${2:-} ]]; then
