@@ -1,13 +1,19 @@
 use std::{
     io::{self, BufRead, Write},
+    sync::Arc,
     time::Duration,
 };
 
 use futures::{StreamExt, stream::select_all};
 use lan_mouse::systemd::{CONNECTED, IDLE};
+use notify::{EventKind, RecursiveMode, Watcher};
 use serde::Serialize;
 use thiserror::Error;
-use tokio::{sync::mpsc, time::Instant};
+use tokio::{
+    net::UnixStream,
+    sync::{Notify, mpsc},
+    time::{Instant, timeout},
+};
 use zbus::{
     Connection, Proxy,
     connection::Builder,
@@ -38,6 +44,7 @@ enum State {
     Running,
     Idle,
     Connected,
+    External,
     Failed,
     Missing,
     Masked,
@@ -120,6 +127,51 @@ type Unit = (
 );
 
 async fn read_state(manager: &Proxy<'_>, properties: &Proxy<'_>) -> zbus::Result<State> {
+    let state = read_unit(manager, properties).await?;
+    // The GUI can own a daemon independently of systemd. Never start a
+    // competing unit or claim we can stop a process we don't manage.
+    if matches!(
+        state,
+        State::Off | State::Failed | State::Missing | State::Masked
+    ) {
+        if let Ok(path) = lan_mouse_ipc::default_socket_path() {
+            match timeout(Duration::from_millis(500), UnixStream::connect(path)).await {
+                Ok(Ok(_)) => return Ok(State::External),
+                Ok(Err(e))
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                    ) => {}
+                _ => return Ok(State::Unavailable),
+            }
+        }
+    }
+    Ok(state)
+}
+
+fn watch_socket(changed: Arc<Notify>) -> notify::Result<Option<notify::RecommendedWatcher>> {
+    let Ok(path) = lan_mouse_ipc::default_socket_path() else {
+        return Ok(None);
+    };
+    let Some(directory) = path.parent().map(ToOwned::to_owned) else {
+        return Ok(None);
+    };
+    let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+        if let Ok(event) = event {
+            if matches!(
+                event.kind,
+                EventKind::Create(_) | EventKind::Remove(_) | EventKind::Modify(_)
+            ) && event.paths.contains(&path)
+            {
+                changed.notify_one();
+            }
+        }
+    })?;
+    watcher.watch(&directory, RecursiveMode::NonRecursive)?;
+    Ok(Some(watcher))
+}
+
+async fn read_unit(manager: &Proxy<'_>, properties: &Proxy<'_>) -> zbus::Result<State> {
     // Loading an inactive unit on each UnitRemoved would cause a load/GC loop.
     // Only consult the on-disk unit file when the manager has unloaded it.
     let units: Vec<Unit> = manager
@@ -219,6 +271,11 @@ pub(super) async fn run(watch: bool) -> Result<(), Error> {
     let mut owners = manager.receive_owner_changed().await?;
     manager.call::<_, _, ()>("Subscribe", &()).await?;
 
+    let socket = Arc::new(Notify::new());
+    let _watcher = watch_socket(socket.clone()).unwrap_or_else(|error| {
+        eprintln!("cannot watch the LAN Mouse socket: {error}");
+        None
+    });
     let mut input = commands();
     let mut job: Option<Job> = None;
     let mut current = Snapshot {
@@ -243,6 +300,7 @@ pub(super) async fn run(watch: bool) -> Result<(), Error> {
                 }
             }
             _ = owners.next() => return Err(Error::Disconnected),
+            _ = socket.notified() => {}
             signal = jobs.next() => {
                 let signal = signal.ok_or(Error::Disconnected)?;
                 let body = signal.body();

@@ -6,6 +6,7 @@
   "idle": "LAN Mouse is ready · No peers connected · Click to stop",
   "connected": "LAN Mouse has a connected peer · Click to stop",
   "running": "LAN Mouse is running · Peer status unknown · Click to stop",
+  "external": "LAN Mouse is running outside the user service · Close that instance to use the toggle",
   "failed": "LAN Mouse failed · Click to start again",
   "missing": "LAN Mouse user service is missing · Install the unit and click to recheck",
   "masked": "LAN Mouse user service is masked · Click to recheck",

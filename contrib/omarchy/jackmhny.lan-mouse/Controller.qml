@@ -44,7 +44,7 @@ QtObject {
     // Only local catalog keys reach the shell tooltip. Never display a bus
     // error, a peer identifier or arbitrary output from the helper.
     const known = ["off", "starting", "stopping", "running", "idle", "connected",
-                   "failed", "missing", "masked", "unavailable"]
+                   "failed", "missing", "masked", "unavailable", "external"]
     let data
     try {
       data = line.length <= 128 ? JSON.parse(line) : null

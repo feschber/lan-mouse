@@ -116,6 +116,7 @@ impl Service {
 }
 
 struct Watch {
+    runtime: tempfile::TempDir,
     _daemon: Child,
     bus: Connection,
     manager: Manager,
@@ -125,6 +126,7 @@ struct Watch {
 
 impl Watch {
     async fn new() -> Self {
+        let runtime = tempfile::tempdir().unwrap();
         let mut daemon = Command::new("dbus-daemon")
             .args([
                 "--session",
@@ -159,6 +161,7 @@ impl Watch {
         let mut control = Command::new(env!("CARGO_BIN_EXE_lan-mouse-control"))
             .arg("watch")
             .env_clear()
+            .env("XDG_RUNTIME_DIR", runtime.path())
             .env("DBUS_SESSION_BUS_ADDRESS", address)
             .kill_on_drop(true)
             .stdin(Stdio::piped())
@@ -167,6 +170,7 @@ impl Watch {
             .unwrap();
         let output = BufReader::new(control.stdout.take().unwrap()).lines();
         Self {
+            runtime,
             _daemon: daemon,
             bus,
             manager,
@@ -242,6 +246,24 @@ impl Watch {
             .await
             .unwrap();
     }
+}
+
+#[tokio::test]
+async fn leaves_standalone_daemons_alone_and_ignores_stale_sockets() {
+    let mut w = Watch::new().await;
+    w.expect("missing", None).await;
+    w.file("disabled").await;
+    w.expect("off", None).await;
+    let path = w.runtime.path().join("lan-mouse-socket.sock");
+    let listener = tokio::net::UnixListener::bind(&path).unwrap();
+    w.expect("external", None).await;
+    w.click().await;
+    w.expect("external", None).await;
+    drop(listener);
+    w.click().await;
+    w.expect("off", None).await;
+    assert!(w.manager.0.lock().unwrap().calls.is_empty());
+    std::fs::remove_file(path).unwrap();
 }
 
 #[tokio::test]
