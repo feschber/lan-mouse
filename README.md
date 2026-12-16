@@ -1,5 +1,11 @@
 # Lan Mouse
 
+> **Omarchy fork** — See the [release and setup guide](contrib/omarchy/README.md)
+> for the local Arch package, Rust service controller and optional right-of-clock
+> widget. The [verification record](contrib/omarchy/VERIFICATION.md) covers
+> isolated tests and the remaining two-machine checks. The build and
+> installation instructions below describe upstream Lan Mouse.
+
 [![CI](https://github.com/feschber/lan-mouse/actions/workflows/rust.yml/badge.svg)](https://github.com/feschber/lan-mouse/actions/workflows/rust.yml) [![Cachix](https://github.com/feschber/lan-mouse/actions/workflows/cachix.yml/badge.svg)](https://github.com/feschber/lan-mouse/actions/workflows/cachix.yml) [![Release](https://github.com/feschber/lan-mouse/actions/workflows/release.yml/badge.svg)](https://github.com/feschber/lan-mouse/actions/workflows/release.yml)
 
 [![crates.io](https://img.shields.io/crates/v/lan-mouse.svg)](https://crates.io/crates/lan-mouse)  [![license](https://img.shields.io/crates/l/lan-mouse.svg)](https://github.com/feschber/lan-mouse/blob/main/Cargo.toml)
@@ -359,6 +365,9 @@ lan-mouse daemon
 </details>
 
 ## Systemd Service
+
+The Omarchy package already supplies the user unit. Follow the
+[Omarchy setup guide](contrib/omarchy/README.md) to keep your login preference.
 
 In order to start lan-mouse with a graphical session automatically,
 the [systemd-service](service/lan-mouse.service) can be used:

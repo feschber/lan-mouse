@@ -53,7 +53,8 @@ package() {
   install -Dm644 -t "$pkgdir/usr/share/applications" "$repo/$app.desktop"
   install -Dm644 -t "$pkgdir/usr/share/icons/hicolor/scalable/apps" "$repo/lan-mouse-gtk/resources/$app.svg"
   install -Dm644 -t "$pkgdir/usr/share/licenses/$pkgname" "$repo/LICENSE"
-  install -Dm644 -t "$pkgdir/usr/share/doc/$pkgname" "$repo/README.md" "$integration/VERIFICATION.md"
+  install -Dm644 -t "$pkgdir/usr/share/doc/$pkgname" "$integration/"{README,VERIFICATION}.md
+  install -Dm644 "$repo/README.md" "$pkgdir/usr/share/doc/$pkgname/UPSTREAM.md"
   printf '%s\n' "$_commit" > "$pkgdir/usr/share/doc/$pkgname/REVISION"
   install -Dm644 -t "$pkgdir/usr/share/$pkgname/$widget" "$integration/$widget/"{manifest.json,qmldir,*.qml}
   install -Dm644 -t "$pkgdir/usr/share/$pkgname/$widget/i18n" "$integration/$widget/i18n/"*.json
