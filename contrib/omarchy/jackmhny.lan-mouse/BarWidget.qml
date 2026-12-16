@@ -1,46 +1,47 @@
 import QtQuick
-import Quickshell.Io
 import qs.Commons
-import qs.Ui
+import qs.Commons as Commons
+import qs.Ui as Ui
+import "." as Local
 
-BarWidget {
+Ui.BarWidget {
   id: root
   moduleName: "jackmhny.lan-mouse"
   implicitWidth: button.implicitWidth
   implicitHeight: button.implicitHeight
-  property string status: ""
-  property bool commandFailed: false
-  readonly property bool runningService: status === "active" || status === "reloading" || status === "activating"
 
+  readonly property string status: Local.Controller.status
+  readonly property string failure: Local.Controller.failure
+  readonly property bool warning: failure !== "" || ["failed", "missing", "masked", "unavailable", "offline"].includes(status)
+  readonly property string tooltip: strings.t(failure === "start" ? "startFailed" : failure === "stop" ? "stopFailed" : status)
+
+  Component.onCompleted: Local.Controller.attach()
+  Component.onDestruction: Local.Controller.detach()
   Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
 
-  Process {
-    id: monitor
-    command: ["/usr/bin/python", Qt.resolvedUrl("watch.py").toString().replace(/^file:\/\//, "")]
-    running: true
-    stdout: SplitParser { onRead: line => root.status = line.trim() }
-    onExited: retry.start()
-  }
-  Timer { id: retry; interval: 5000; onTriggered: monitor.running = true }
-
-  Process {
-    id: action
-    onExited: code => root.commandFailed = code !== 0
-  }
-
-  BarIconButton {
+  Ui.BarIconButton {
     id: button
     anchors.fill: parent
     bar: root.bar
     slotSize: Style.bar.statusSlot
-    text: "󰍽"
-    active: root.commandFailed || root.status === "failed"
-    opacity: action.running ? 0.65 : root.runningService || active ? 1 : 0.45
-    tooltipText: strings.t(action.running ? "busy" : active ? "failed" : root.runningService ? "on" : "off")
-    onPressed: function(mouseButton) {
-      if (mouseButton !== Qt.LeftButton || action.running || !root.status) return
-      action.command = ["systemctl", "--user", root.runningService ? "stop" : "start", "lan-mouse.service"]
-      action.running = true
+    text: root.warning ? "󰀪" : "󰍽"
+    active: root.warning
+    dimmed: !active && (root.status === "off" || Local.Controller.busy)
+    tooltipText: root.tooltip
+    pressable: !Local.Controller.busy
+    pressFeedbackButtons: Qt.LeftButton
+    onPressed: mouseButton => {
+      if (mouseButton === Qt.LeftButton) Local.Controller.toggle()
+    }
+
+    Rectangle {
+      visible: root.status === "connected" && !root.warning
+      width: Style.space(4)
+      height: width
+      radius: width / 2
+      color: Commons.Color.accent
+      x: Math.round(parent.width / 2 + Style.space(5))
+      y: Math.round(parent.height / 2 + Style.space(2))
     }
   }
 }

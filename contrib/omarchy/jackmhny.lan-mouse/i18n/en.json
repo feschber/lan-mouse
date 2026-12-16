@@ -1,6 +1,16 @@
 {
-  "on": "LAN Mouse is on · Click to stop",
+  "checking": "Checking LAN Mouse…",
   "off": "LAN Mouse is off · Click to start",
-  "failed": "LAN Mouse failed · Click to retry",
-  "busy": "LAN Mouse is switching…"
+  "starting": "Starting LAN Mouse…",
+  "stopping": "Stopping LAN Mouse…",
+  "idle": "LAN Mouse is ready · No peers connected · Click to stop",
+  "connected": "LAN Mouse has a connected peer · Click to stop",
+  "running": "LAN Mouse is running · Peer status unknown · Click to stop",
+  "failed": "LAN Mouse failed · Click to start again",
+  "missing": "LAN Mouse user service is missing · Install the unit and click to recheck",
+  "masked": "LAN Mouse user service is masked · Click to recheck",
+  "unavailable": "LAN Mouse user service is unavailable · Click to recheck",
+  "offline": "Cannot reach LAN Mouse control · Check the helper and user session, then click to reconnect",
+  "startFailed": "LAN Mouse could not start · Click to retry",
+  "stopFailed": "LAN Mouse could not stop · Click to retry"
 }
