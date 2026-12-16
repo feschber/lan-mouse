@@ -96,6 +96,22 @@ expect off
 [[ $(systemctl --user is-enabled "$unit") == enabled ]]
 echo '== Enabled login remains enabled PASSED =='
 
+# A bad command must stay stoppable while systemd waits to restart it.
+cat > "/root/.config/systemd/user/$unit" <<'UNIT'
+[Service]
+Type=notify
+ExecStart=/usr/bin/lan-mouse --invalid-fixture-argument
+Restart=on-failure
+RestartSec=15
+UNIT
+systemctl --user daemon-reload
+if systemctl --user start "$unit"; then fail "$LINENO"; fi
+expect retrying
+toggle
+expect stopping
+expect off
+echo '== Stop automatic retries after a failed start PASSED =='
+
 # A user-local unit should retain its own command and still receive the drop-in.
 cat > "/root/.config/systemd/user/$unit" <<'UNIT'
 [Service]

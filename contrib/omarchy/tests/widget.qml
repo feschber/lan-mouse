@@ -12,7 +12,8 @@ ShellRoot {
     ["off", "", "off"], ["idle", "", "No peers"], ["off", "", "off"],
     ["off", "start", "could not start"], ["connected", "", "connected peer"],
     ["connected", "stop", "could not stop"], ["missing", "", "missing"],
-    ["external", "", "outside"], ["offline", "", "reconnect"], ["off", "", "off"]
+    ["external", "", "outside"], ["retrying", "start", "stop automatic retries"],
+    ["offline", "", "reconnect"], ["off", "", "off"]
   ]
 
   FloatingWindow {
@@ -44,8 +45,8 @@ ShellRoot {
     check(second.status === expected[0] && second.failure === expected[1], "unexpected state " + second.status + "/" + second.failure)
     check(second.tooltip.includes(expected[2]) && !second.tooltip.includes("<"), "bad tooltip " + second.tooltip)
     const button = second.children[0]
-    check(button.active === [3, 5, 6, 8].includes(step), "wrong failure color")
-    check(button.dimmed === [0, 2, 9].includes(step), "wrong off opacity")
+    check(button.active === [3, 5, 6, 8, 9].includes(step), "wrong failure color")
+    check(button.dimmed === [0, 2, 10].includes(step), "wrong off opacity")
     if (step === 0 || step === 1) check(first.status === second.status, "screens disagree")
     if (step === cases.length - 1) {
       console.log("WIDGET_PASS")

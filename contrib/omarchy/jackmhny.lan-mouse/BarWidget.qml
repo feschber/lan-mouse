@@ -12,8 +12,12 @@ Ui.BarWidget {
 
   readonly property string status: Local.Controller.status
   readonly property string failure: Local.Controller.failure
-  readonly property bool warning: failure !== "" || ["failed", "missing", "masked", "unavailable", "offline"].includes(status)
-  readonly property string tooltip: strings.t(failure === "start" ? "startFailed" : failure === "stop" ? "stopFailed" : status)
+  readonly property bool warning: failure !== "" || ["failed", "retrying", "missing", "masked", "unavailable", "offline"].includes(status)
+  readonly property string tooltip: {
+    if (failure === "stop") return strings.t("stopFailed")
+    if (failure === "start" && status !== "retrying") return strings.t("startFailed")
+    return strings.t(status)
+  }
 
   Component.onCompleted: Local.Controller.attach()
   Component.onDestruction: Local.Controller.detach()

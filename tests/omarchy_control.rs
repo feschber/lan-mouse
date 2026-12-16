@@ -27,6 +27,7 @@ struct Fixture {
     subscribed: bool,
     file: Option<&'static str>,
     active: Option<&'static str>,
+    sub: &'static str,
     status: &'static str,
     calls: Vec<&'static str>,
     deny: bool,
@@ -78,7 +79,7 @@ impl Manager {
                     "fixture".into(),
                     "loaded".into(),
                     active.into(),
-                    "".into(),
+                    state.sub.into(),
                     "".into(),
                     PATH.try_into().unwrap(),
                     0,
@@ -246,6 +247,21 @@ impl Watch {
             .await
             .unwrap();
     }
+}
+
+#[tokio::test]
+async fn can_stop_a_failing_service_between_automatic_restarts() {
+    let mut w = Watch::new().await;
+    w.expect("missing", None).await;
+    w.manager.0.lock().unwrap().sub = "auto-restart";
+    w.change("activating", "").await;
+    w.expect("retrying", None).await;
+    w.click().await;
+    w.expect("stopping", None).await;
+    w.change("inactive", "").await;
+    w.finish("done").await;
+    w.expect("off", None).await;
+    assert_eq!(w.manager.0.lock().unwrap().calls, ["stop"]);
 }
 
 #[tokio::test]

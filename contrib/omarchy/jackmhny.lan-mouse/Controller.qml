@@ -43,7 +43,7 @@ QtObject {
   function update(line) {
     // Only local catalog keys reach the shell tooltip. Never display a bus
     // error, a peer identifier or arbitrary output from the helper.
-    const known = ["off", "starting", "stopping", "running", "idle", "connected",
+    const known = ["off", "starting", "retrying", "stopping", "running", "idle", "connected",
                    "failed", "missing", "masked", "unavailable", "external"]
     let data
     try {

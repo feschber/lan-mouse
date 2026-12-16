@@ -40,6 +40,7 @@ pub(super) enum Error {
 enum State {
     Off,
     Starting,
+    Retrying,
     Stopping,
     Running,
     Idle,
@@ -55,7 +56,7 @@ impl State {
     fn action(self) -> Option<Action> {
         match self {
             Self::Off | Self::Failed => Some(Action::Start),
-            Self::Running | Self::Idle | Self::Connected => Some(Action::Stop),
+            Self::Running | Self::Idle | Self::Connected | Self::Retrying => Some(Action::Stop),
             _ => None,
         }
     }
@@ -177,7 +178,7 @@ async fn read_unit(manager: &Proxy<'_>, properties: &Proxy<'_>) -> zbus::Result<
     let units: Vec<Unit> = manager
         .call("ListUnitsByPatterns", &(Vec::<&str>::new(), vec![UNIT]))
         .await?;
-    let Some((_, _, load, active, _, _, _, _, _, _)) = units.first() else {
+    let Some((_, _, load, active, sub, _, _, _, _, _)) = units.first() else {
         let file: zbus::Result<String> = manager.call("GetUnitFileState", &(UNIT,)).await;
         return match file {
             Ok(s) if matches!(s.as_str(), "masked" | "masked-runtime") => Ok(State::Masked),
@@ -212,6 +213,9 @@ async fn read_unit(manager: &Proxy<'_>, properties: &Proxy<'_>) -> zbus::Result<
                 _ => State::Running,
             }
         }
+        // Restart=on-failure can keep an unhealthy unit activating forever.
+        // Leave the user a way to cancel that automatic retry.
+        "activating" if sub.starts_with("auto-restart") => State::Retrying,
         "activating" => State::Starting,
         "deactivating" => State::Stopping,
         _ if load == "not-found" => State::Missing,

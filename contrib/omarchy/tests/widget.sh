@@ -23,13 +23,14 @@ exec 9>"$HOME/monitor.lock"
 flock -n 9
 echo "$$" >> "$HOME/processes"
 printf '{"state":"off","error":null}\n'
-for state in idle off startFailed connected stopFailed missing external invalid; do
+for state in idle off startFailed connected stopFailed missing external retrying invalid; do
   read -r command
   [[ $command == toggle ]]
   echo "$command" >> "$HOME/commands"
   case $state in
     startFailed) echo '{"state":"off","error":"start"}' ;;
     stopFailed) echo '{"state":"connected","error":"stop"}' ;;
+    retrying) echo '{"state":"retrying","error":"start"}' ;;
     invalid) echo '{"state":"<img src=invalid>","error":null}' ;;
     *) printf '{"state":"%s","error":null}\n' "$state" ;;
   esac
@@ -52,7 +53,7 @@ for theme in gruvbox catppuccin-latte; do
     exit 1
   fi
   # One shared process, followed by exactly one manual recovery from bad data.
-  [[ $(wc -l <"$work/home/processes") == 2 && $(wc -l <"$work/home/commands") == 8 ]]
+  [[ $(wc -l <"$work/home/processes") == 2 && $(wc -l <"$work/home/commands") == 9 ]]
   flock -w 1 "$work/home/monitor.lock" true
   for state in off idle connected missing; do
     [[ -s $work/home/$state.png ]]

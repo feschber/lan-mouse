@@ -2,6 +2,7 @@
   "checking": "Checking LAN Mouse…",
   "off": "LAN Mouse is off · Click to start",
   "starting": "Starting LAN Mouse…",
+  "retrying": "LAN Mouse failed · Click to stop automatic retries",
   "stopping": "Stopping LAN Mouse…",
   "idle": "LAN Mouse is ready · No peers connected · Click to stop",
   "connected": "LAN Mouse has a connected peer · Click to stop",
