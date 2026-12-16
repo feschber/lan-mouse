@@ -10,7 +10,7 @@ test_bin=$(mise exec rust@stable -- cargo test --locked -p lan-mouse --lib --fea
   jq -r 'select(.target.name=="lan_mouse" and .executable != null) | .executable')
 [[ -x $test_bin && -x $daemon ]]
 run_peer_test() {
-  "$test_bin" --list | grep -Fxq "systemd::peers::$2: test"
+  grep -Fxq "systemd::peers::$2: test" <<< "$("$test_bin" --list)"
   timeout 35 bwrap --die-with-parent --unshare-all --new-session \
     --ro-bind /usr /usr --symlink usr/lib /lib --symlink usr/lib /lib64 \
     --dev /dev --proc /proc --tmpfs /tmp --dir /run/fixture --dir /run/sender \
