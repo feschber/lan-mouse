@@ -8,10 +8,12 @@ url='https://github.com/jackmhny/lan-mouse'
 license=('GPL-3.0-or-later')
 provides=('lan-mouse=0.11.0')
 conflicts=(lan-mouse)
-depends=(glibc libgcc glib2 gtk4 libadwaita libx11 libxtst hicolor-icon-theme systemd)
+depends=(glibc libgcc glib2 gtk4 libadwaita libx11 libxtst hicolor-icon-theme systemd
+         bash coreutils diffutils findutils tar util-linux)
 makedepends=(git mise pkgconf)
-checkdepends=(dbus jq tar diffutils findutils util-linux)
+checkdepends=(dbus jq)
 optdepends=('omarchy: optional Quickshell bar widget'
+            'quickshell: render the optional Omarchy widget'
             'jq: edit the Omarchy layout with lan-mouse-widget')
 options=('!debug' '!lto')
 _commit='@COMMIT@'
@@ -47,6 +49,7 @@ package() {
   local app=de.feschber.LanMouse
   install -Dm755 -t "$pkgdir/usr/bin" "$srcdir/target/release/lan-mouse"{,-control} "$integration/lan-mouse-widget"
   install -Dm644 -t "$pkgdir/usr/lib/systemd/user" "$integration/lan-mouse.service"
+  install -Dm644 -t "$pkgdir/usr/lib/systemd/user/lan-mouse.service.d" "$integration/lan-mouse.service.d/10-omarchy.conf"
   install -Dm644 -t "$pkgdir/usr/share/applications" "$repo/$app.desktop"
   install -Dm644 -t "$pkgdir/usr/share/icons/hicolor/scalable/apps" "$repo/lan-mouse-gtk/resources/$app.svg"
   install -Dm644 -t "$pkgdir/usr/share/licenses/$pkgname" "$repo/LICENSE"

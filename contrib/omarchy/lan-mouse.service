@@ -5,9 +5,7 @@ PartOf=graphical-session.target
 
 [Service]
 Type=notify
-NotifyAccess=main
 ExecStart=/usr/bin/lan-mouse daemon
-KillSignal=SIGINT
 Restart=on-failure
 RestartSec=2
 

@@ -109,7 +109,7 @@ fingerprint() {
   local special
   special=$(find "$1" ! -type d ! -type f -print -quit) || return 1
   [[ -z $special ]] || return 1
-  TAR_OPTIONS= tar --format=gnu --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner \
+  TAR_OPTIONS='' tar --format=gnu --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner \
     --anchored --exclude="./$stamp" -C "$1" -cf - . | sha256sum
 }
 

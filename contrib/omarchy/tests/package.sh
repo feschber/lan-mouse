@@ -50,6 +50,9 @@ share=$root/usr/share/lan-mouse-omarchy/jackmhny.lan-mouse
 [[ $(<"$root/usr/share/doc/lan-mouse-omarchy/REVISION") =~ ^[a-f0-9]{40}$ ]]
 "$bin/lan-mouse" --version
 grep -Fxq 'ExecStart=/usr/bin/lan-mouse daemon' "$unit"
+grep -Fxq 'NotifyAccess=main' "$unit.d/10-omarchy.conf"
+grep -Fxq 'KillSignal=SIGINT' "$unit.d/10-omarchy.conf"
+cp -R -- "$unit.d" "$work/"
 sed "s|^ExecStart=/usr/bin/|ExecStart=$bin/|" "$unit" > "$work/lan-mouse.service"
 systemd-analyze --user --generators=no verify "$work/lan-mouse.service"
 omarchy plugin validate "$share"
@@ -63,10 +66,10 @@ jq -es '.[0] == .[1]' "${OMARCHY_PATH:-/usr/share/omarchy}/config/omarchy/shell.
 if [[ -n $stock ]]; then
   install_package "$stock"
   staged_pacman -Qk lan-mouse
-  [[ ! -e $unit && ! -e $bin/lan-mouse-control && ! -e $share ]]
+  [[ ! -e $unit && ! -e $unit.d && ! -e $bin/lan-mouse-control && ! -e $share ]]
   install_package "$fork"
 fi
 staged_pacman -Rdd --noconfirm --noscriptlet lan-mouse-omarchy
-[[ ! -e $bin/lan-mouse && ! -e $bin/lan-mouse-control && ! -e $bin/lan-mouse-widget && ! -e $unit && ! -e $share ]]
+[[ ! -e $bin/lan-mouse && ! -e $bin/lan-mouse-control && ! -e $bin/lan-mouse-widget && ! -e $unit && ! -e $unit.d && ! -e $share ]]
 head -n 3 "$work/before" | sha256sum --check
 echo 'Staged package checks passed.'
