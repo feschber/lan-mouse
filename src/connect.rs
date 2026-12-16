@@ -267,6 +267,9 @@ async fn receive_loop(
     tx: Sender<(ClientHandle, ProtoEvent)>,
     ping_response: Rc<RefCell<HashSet<SocketAddr>>>,
 ) {
+    #[cfg(omarchy)]
+    let _connection = crate::systemd::Connection::open();
+
     let mut buf = [0u8; MAX_EVENT_SIZE];
     while conn.recv(&mut buf).await.is_ok() {
         match buf.try_into() {

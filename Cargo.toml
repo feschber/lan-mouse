@@ -72,6 +72,7 @@ notify = "8.2.0"
 libc = "0.2.148"
 
 [features]
+omarchy = []
 default = [
     "gtk",
     "layer_shell_capture",

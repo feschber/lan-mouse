@@ -1,0 +1,15 @@
+[Unit]
+Description=LAN Mouse keyboard and mouse sharing
+After=graphical-session-pre.target
+PartOf=graphical-session.target
+
+[Service]
+Type=notify
+NotifyAccess=main
+ExecStart=/usr/bin/lan-mouse daemon
+KillSignal=SIGINT
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target

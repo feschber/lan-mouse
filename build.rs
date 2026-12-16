@@ -9,6 +9,11 @@ fn main() {
     let unix = cfg!(unix);
     let macos = cfg!(target_os = "macos");
 
+    println!("cargo::rustc-check-cfg=cfg(omarchy)");
+    if cfg!(feature = "omarchy") && std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
+        println!("cargo::rustc-cfg=omarchy");
+    }
+
     let layer_shell_capture = cfg!(feature = "layer_shell_capture");
     let libei_capture = cfg!(feature = "libei_capture");
     let x11_capture = cfg!(feature = "x11_capture");

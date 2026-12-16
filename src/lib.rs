@@ -9,3 +9,5 @@ mod emulation;
 pub mod emulation_test;
 mod listen;
 pub mod service;
+#[cfg(omarchy)]
+pub mod systemd;

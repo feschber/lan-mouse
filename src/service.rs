@@ -140,6 +140,9 @@ impl Service {
             self.activate_client(handle);
         }
 
+        #[cfg(omarchy)]
+        crate::systemd::ready();
+
         loop {
             tokio::select! {
                 request = self.frontend_listener.next() => self.handle_frontend_request(request),

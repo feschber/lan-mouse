@@ -136,6 +136,12 @@ struct ListenTask {
     event_tx: Sender<EmulationEvent>,
 }
 
+struct LastResponse {
+    at: Instant,
+    #[cfg(omarchy)]
+    _connection: crate::systemd::Connection,
+}
+
 impl ListenTask {
     async fn run(mut self) {
         let mut interval = tokio::time::interval(Duration::from_secs(5));
@@ -146,7 +152,14 @@ impl ListenTask {
                 e = self.listener.next() => {match e {
                     Some(ListenEvent::Msg { event, addr }) => {
                         log::trace!("{event} <-<-<-<-<- {addr}");
-                        last_response.insert(addr, Instant::now());
+                        let now = Instant::now();
+                        last_response.entry(addr)
+                            .and_modify(|response: &mut LastResponse| response.at = now)
+                            .or_insert_with(|| LastResponse {
+                                at: now,
+                                #[cfg(omarchy)]
+                                _connection: crate::systemd::Connection::open(),
+                            });
                         match event {
                             ProtoEvent::Enter(pos) => {
                                 if let Some(fingerprint) = self.listener.get_certificate_fingerprint(addr).await {
@@ -207,8 +220,8 @@ impl ListenTask {
                     EmulationRequest::Terminate => break,
                 },
                 _ = interval.tick() => {
-                    last_response.retain(|&addr,instant| {
-                        if instant.elapsed() > Duration::from_secs(1) {
+                    last_response.retain(|&addr, response| {
+                        if response.at.elapsed() > Duration::from_secs(1) {
                             log::warn!("releasing keys: {addr} not responding!");
                             self.emulation_proxy.remove(addr);
                             self.event_tx.send(EmulationEvent::Disconnected { addr }).expect("channel closed");
