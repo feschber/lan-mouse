@@ -198,17 +198,8 @@ async fn connect_to_handle(
         conns.lock().await.insert(addr, conn.clone());
         connecting.lock().await.remove(&handle);
 
-        // Best-effort version handshake. Send our commit hash once
-        // immediately after the DTLS handshake; the listen side
-        // mirrors a Hello back so the receive loop can populate
-        // `peer_commit`. Old peers will silently skip this event
-        // per the forward-compat handler in [`receive_loop`].
-        let (buf, len) = ProtoEvent::Hello {
-            commit: local_commit(),
-        }
-        .into();
-        if let Err(e) = conn.send(&buf[..len]).await {
-            log::debug!("hello send to {addr} failed: {e}");
+        if !crate::LISTENER_GREETS_FIRST {
+            send_hello(conn.as_ref(), addr).await;
         }
 
         // poll connection for active
@@ -228,6 +219,16 @@ async fn connect_to_handle(
     }
     connecting.lock().await.remove(&handle);
     Err(LanMouseConnectionError::NotConnected)
+}
+
+async fn send_hello(conn: &dyn Conn, addr: SocketAddr) {
+    let (buf, len) = ProtoEvent::Hello {
+        commit: local_commit(),
+    }
+    .into();
+    if let Err(e) = conn.send(&buf[..len]).await {
+        log::debug!("hello send to {addr} failed: {e}");
+    }
 }
 
 async fn ping_pong(
@@ -270,6 +271,7 @@ async fn receive_loop(
     #[cfg(omarchy)]
     let _connection = crate::systemd::Connection::open();
 
+    let mut hello_sent = !crate::LISTENER_GREETS_FIRST;
     let mut buf = [0u8; MAX_EVENT_SIZE];
     while conn.recv(&mut buf).await.is_ok() {
         match buf.try_into() {
@@ -283,6 +285,10 @@ async fn receive_loop(
                     }
                     ProtoEvent::Hello { commit } => {
                         client_manager.set_peer_commit(handle, Some(commit));
+                        if !hello_sent {
+                            hello_sent = true;
+                            send_hello(conn.as_ref(), addr).await;
+                        }
                     }
                     event => tx.send((handle, event)).expect("channel closed"),
                 }

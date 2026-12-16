@@ -58,6 +58,88 @@ async fn connect(cert: Certificate) -> LanMouseConnection {
 }
 
 #[tokio::test]
+#[ignore = "requires two isolated daemon binaries in contrib/omarchy/tests/peers.sh"]
+async fn paired_daemons() {
+    use std::process::Stdio;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    assert_eq!(
+        std::env::var("NOTIFY_SOCKET").as_deref(),
+        Ok("/tmp/outgoing")
+    );
+    let cert = Certificate::generate_self_signed(vec!["fixture".into()]).unwrap();
+    fs::write("/tmp/sender.pem", cert.serialize_pem()).unwrap();
+    fs::write(
+        "/tmp/sender.toml",
+        r#"
+        port = 4243
+        cert_path = "/tmp/sender.pem"
+        [[clients]]
+        position = "left"
+        ips = ["127.0.0.1"]
+        activate_on_startup = true
+    "#,
+    )
+    .unwrap();
+    fs::write(
+        "/tmp/receiver.toml",
+        format!(
+            "[authorized_fingerprints]\n\"{}\" = \"fixture\"\n",
+            certificate_fingerprint(&cert)
+        ),
+    )
+    .unwrap();
+
+    let launch = |binary: &str, config: &str, runtime: &str| {
+        Command::new(binary)
+            .args([
+                "--config",
+                config,
+                "--capture-backend",
+                "dummy",
+                "--emulation-backend",
+                "dummy",
+                "daemon",
+            ])
+            .env_remove("NOTIFY_SOCKET")
+            .env("XDG_RUNTIME_DIR", runtime)
+            .env("LAN_MOUSE_LOG_LEVEL", "warn,input_emulation::dummy=info")
+            .kill_on_drop(true)
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let mut receiver = launch("/fixture/lan-mouse", "/tmp/receiver.toml", "/run/fixture");
+    let (mut events, _requests) = connect_async(Some(Duration::from_secs(3))).await.unwrap();
+    timeout(Duration::from_secs(3), async {
+        while !matches!(
+            events.next().await.unwrap().unwrap(),
+            FrontendEvent::EmulationStatus(lan_mouse_ipc::Status::Enabled)
+        ) {}
+    })
+    .await
+    .unwrap();
+    let mut sender = launch("/fixture/sender", "/tmp/sender.toml", "/run/sender");
+
+    // Dummy capture generates its own motion. Reaching the dummy sink proves
+    // the peers exchanged more than just certificates and the first ping.
+    let mut log = BufReader::new(receiver.stderr.take().unwrap()).lines();
+    timeout(Duration::from_secs(6), async {
+        while let Some(line) = log.next_line().await.unwrap() {
+            if line.contains("received event:") && line.contains("motion(") {
+                return;
+            }
+            eprintln!("{line}");
+        }
+        panic!("receiver exited before dummy motion arrived");
+    })
+    .await
+    .expect("dummy motion did not reach the receiving daemon");
+    sender.kill().await.unwrap();
+    receiver.kill().await.unwrap();
+}
+
+#[tokio::test]
 #[ignore = "requires the isolated network, runtime and dummy daemon in contrib/omarchy/tests/peers.sh"]
 async fn authenticated_loopback() {
     assert_eq!(
