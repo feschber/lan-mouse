@@ -1,0 +1,6 @@
+{
+  "on": "LAN Mouse is on · Click to stop",
+  "off": "LAN Mouse is off · Click to start",
+  "failed": "LAN Mouse failed · Click to retry",
+  "busy": "LAN Mouse is switching…"
+}

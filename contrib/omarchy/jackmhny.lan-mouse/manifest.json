@@ -1,0 +1,7 @@
+{
+  "schemaVersion": 1, "id": "jackmhny.lan-mouse", "name": "LAN Mouse",
+  "author": "jackmhny", "version": "1.0.0",
+  "description": "Toggle the LAN Mouse user service.",
+  "kinds": ["bar-widget"], "entryPoints": {"barWidget": "BarWidget.qml"},
+  "barWidget": {"displayName": "LAN Mouse", "description": "Toggle keyboard and mouse sharing", "category": "Tools", "allowMultiple": false, "defaultSection": "centerBegin"}
+}
