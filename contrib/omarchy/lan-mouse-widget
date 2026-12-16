@@ -1,0 +1,183 @@
+#!/usr/bin/env bash
+# Opt in per user. Omarchy watches both the plugin directory and shell.json.
+set -euo pipefail
+umask 077
+
+id=jackmhny.lan-mouse
+source_dir=/usr/share/lan-mouse-omarchy/$id
+stamp=.lan-mouse-widget.sha256
+generated=.lan-mouse-widget-shell.sha256
+
+usage() {
+  cat <<'EOF'
+Usage: lan-mouse-widget install [--source DIR]
+       lan-mouse-widget remove
+
+Install or update the widget from the package or a trusted plugin directory.
+Remove takes it off the bar and keeps any locally modified plugin files.
+Neither command changes the LAN Mouse service or its settings.
+EOF
+}
+
+fail() {
+  printf 'lan-mouse-widget: %s\n' "$*" >&2
+  exit 1
+}
+
+action=${1:-}
+case $action in
+  install)
+    if [[ $# == 3 && $2 == --source && -n $3 ]]; then
+      source_dir=$3
+    elif (( $# != 1 )); then
+      usage >&2
+      exit 2
+    fi
+    ;;
+  remove) (( $# == 1 )) || { usage >&2; exit 2; } ;;
+  -h|--help) usage; exit 0 ;;
+  *) usage >&2; exit 2 ;;
+esac
+
+# Match the shell's own paths, including when HOME points at a staging tree.
+[[ ${HOME:-} == /* ]] || fail 'HOME must be an absolute path'
+dir=$HOME/.config/omarchy
+config=$dir/shell.json
+defaults=${OMARCHY_PATH:-/usr/share/omarchy}/config/omarchy/shell.json
+plugin=$dir/plugins/$id
+if [[ $action == remove && ! -e $dir ]]; then exit 0; fi
+mkdir -p -- "$dir"
+exec 9<"$dir"
+flock -x 9
+[[ ! -L $config && ! -L $dir/plugins ]] || fail 'Refusing to replace linked shell configuration or plugins directory'
+[[ ! -e $config || -f $config ]] || fail "$config is not a regular file"
+
+# Stage both changes on the destination filesystem. If publishing the layout
+# fails, put the original plugin back before cleaning up the staging tree.
+work=$(mktemp -d "$dir/.lan-mouse-widget.XXXXXXXX")
+undo=
+cleanup() {
+  local status=$?
+  if (( status != 0 )); then
+    case $undo in
+      install) mv -T -- "$plugin" "$work/plugin" ;;
+      upgrade) mv -T --exchange -- "$plugin" "$work/plugin" ;;
+      remove) mv -T -- "$work/plugin" "$plugin" ;;
+    esac || fail "Could not restore the plugin. Recovery files remain at $work"
+  fi
+  rm -rf -- "$work"
+}
+trap cleanup EXIT
+
+if [[ -f $config || $action == install ]]; then
+  original=$config
+  if [[ ! -f $original ]]; then original=$defaults; fi
+  [[ -f $original ]] || fail "Missing Omarchy shell defaults at $defaults"
+  cp -- "$original" "$work/original"
+  # A v1 shell.json replaces all defaults. Change only known bar sections,
+  # retaining per-widget options when moving an earlier installation.
+  jq -s --arg id "$id" --arg action "$action" '
+    def sections: "centerEnd", "centerBegin", "center", "left", "right", "tray";
+    def widget: if type == "object" then .id else . end;
+    if length != 1 or .[0].version != 1 or (.[0].bar.layout | type) != "object"
+    then error("expected one version 1 shell config with bar.layout") end
+    | .[0] as $before | $before
+    | .bar.layout |= (
+        (first(.[sections][]? | objects | select(.id == $id)) // {id: $id}) as $entry
+        | reduce sections as $s (.;
+            if has($s) then
+              if (.[$s] | type) != "array" then error("invalid bar section: " + $s) end
+              | .[$s] |= map(select(widget != $id))
+            end)
+        | if $action == "install" then
+            .centerEnd |= (
+              (. // [])
+              | ((map(widget) | index("crmne.hyprmoncfg") // -1) + 1) as $i
+              | .[:$i] + [$entry] + .[$i:])
+          end)
+    | select(. != $before)
+  ' "$work/original" > "$work/layout" || fail "Cannot safely edit $original"
+  if [[ $original == "$config" && -s $work/layout ]]; then
+    [[ -w $config ]] || fail "Cannot write $config"
+    chmod --reference="$config" "$work/layout"
+  fi
+fi
+
+# Hash the whole tree, including extra files, empty directories and modes.
+# Normalize archive metadata so copying or touching files is harmless.
+fingerprint() {
+  local special
+  special=$(find "$1" ! -type d ! -type f -print -quit) || return 1
+  [[ -z $special ]] || return 1
+  TAR_OPTIONS= tar --format=gnu --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner \
+    --anchored --exclude="./$stamp" -C "$1" -cf - . | sha256sum
+}
+
+managed() {
+  local tree=$1
+  [[ -d $tree && ! -L $tree && -f $tree/$stamp && ! -L $tree/$stamp ]] &&
+    fingerprint "$tree" | cmp -s -- "$tree/$stamp" -
+}
+
+if [[ $action == install ]]; then
+  [[ -d $source_dir && ! -L $source_dir ]] || fail "Missing or linked plugin source: $source_dir"
+  cp -R -- "$source_dir" "$work/plugin"
+  for marker in "$stamp" "$generated"; do
+    [[ ! -e $work/plugin/$marker && ! -L $work/plugin/$marker ]] || fail 'Source already has a setup marker'
+  done
+  if [[ -e $plugin || -L $plugin ]]; then
+    managed "$plugin" || fail "Move the unmanaged or modified plugin aside before installing: $plugin"
+    replacing=true
+  else
+    replacing=false
+  fi
+  # Only undo creation of shell.json if it still matches exactly. Carry the
+  # checksum across upgrades without storing a copy of the user's settings.
+  if [[ $original != "$config" ]]; then
+    sha256sum < "$work/layout" > "$work/plugin/$generated"
+  elif [[ -f $plugin/$generated ]]; then
+    cp -- "$plugin/$generated" "$work/plugin/$generated"
+  fi
+  fingerprint "$work/plugin" > "$work/$stamp" || fail 'Expected regular files and directories only'
+  [[ -f $work/plugin/BarWidget.qml && -s $work/plugin/BarWidget.qml && -f $work/plugin/manifest.json ]] ||
+    fail "Incomplete $id widget source"
+  jq -es --arg id "$id" '
+    length == 1 and (.[0] | .schemaVersion == 1 and .id == $id
+      and (.kinds | type == "array" and index("bar-widget") != null)
+      and .entryPoints.barWidget == "BarWidget.qml")
+  ' "$work/plugin/manifest.json" >/dev/null || fail "Invalid $id widget source"
+  mv -- "$work/$stamp" "$work/plugin/$stamp"
+  mkdir -p -- "$dir/plugins"
+  if [[ $replacing == false ]]; then
+    mv -T --update=none-fail -- "$work/plugin" "$plugin"
+    undo=install
+  elif ! cmp -s -- "$plugin/$stamp" "$work/plugin/$stamp"; then
+    mv -T --exchange -- "$plugin" "$work/plugin"
+    undo=upgrade
+  fi
+elif managed "$plugin"; then
+  mv -T -- "$plugin" "$work/plugin"
+  undo=remove
+elif [[ -e $plugin || -L $plugin ]]; then
+  printf 'Kept unmanaged or modified plugin at %s\n' "$plugin" >&2
+fi
+
+# A local edit during staging must survive the directory swap too.
+if [[ $undo == upgrade || $undo == remove ]]; then
+  managed "$work/plugin" || fail 'The plugin changed during setup. Please retry.'
+fi
+if [[ -s $work/layout ]]; then
+  if [[ $original == "$config" ]]; then
+    if [[ -L $config ]] || ! cmp -s -- "$work/original" "$config"; then
+      fail 'Omarchy shell config changed during setup. Please retry.'
+    fi
+    if [[ $undo == remove && -f $work/plugin/$generated ]] &&
+      sha256sum < "$work/original" | cmp -s -- "$work/plugin/$generated" -; then
+      mv -T -- "$config" "$work/removed"
+    else
+      mv -T -- "$work/layout" "$config"
+    fi
+  else
+    mv -T --update=none-fail -- "$work/layout" "$config"
+  fi
+fi
