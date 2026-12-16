@@ -94,3 +94,7 @@ mod tests {
         assert!(send(b"relative", "READY=1").is_err());
     }
 }
+
+#[cfg(test)]
+#[path = "../contrib/omarchy/tests/peers.rs"]
+mod peers;
