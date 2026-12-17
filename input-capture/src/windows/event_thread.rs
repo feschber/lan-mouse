@@ -8,7 +8,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use tokio::sync::mpsc::Sender;
 use tokio::sync::mpsc::error::TrySendError;
-use windows::Win32::Foundation::{FALSE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{FALSE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     DEVMODEW, DISPLAY_DEVICE_ATTACHED_TO_DESKTOP, DISPLAY_DEVICEW, ENUM_CURRENT_SETTINGS,
     EnumDisplayDevicesW, EnumDisplaySettingsW,
@@ -19,6 +19,7 @@ use windows::core::{PCWSTR, w};
 
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DispatchMessageW, EDD_GET_DEVICE_INTERFACE_NAME, GetMessageW,
+    GetPhysicalCursorPos, SetPhysicalCursorPos,
     HOOKPROC, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, MSG, MSLLHOOKSTRUCT, PostThreadMessageW,
     RegisterClassW, SetWindowsHookExW, TranslateMessage, WH_KEYBOARD_LL, WH_MOUSE_LL, WINDOW_STYLE,
     WM_DISPLAYCHANGE, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
@@ -230,6 +231,7 @@ fn start_routine(
                 x if x == RequestType::Exit as usize => break,
                 x if x == RequestType::Release as usize => {
                     ACTIVE_CLIENT.take();
+                    inset_cursor();
                 }
                 x if x == RequestType::ClientUpdate as usize => {
                     let requests = {
@@ -348,6 +350,65 @@ unsafe extern "system" fn kybrd_proc(ncode: i32, wparam: WPARAM, lparam: LPARAM)
 
     /* don't pass event to applications */
     LRESULT(1)
+}
+
+/// After a handover the cursor rests on the barrier it just crossed (or, on the
+/// receiving side, wherever it was parked, often the return barrier), so the
+/// slightest jitter crosses again and control ping-pongs between devices.
+/// If the cursor is closer than RELEASE_INSET (48 px) to an outer display edge
+/// that has a client, move it RELEASE_INSET px inwards.
+///
+/// Uses the physical cursor APIs: hook coordinates (MSLLHOOKSTRUCT.pt) and
+/// EnumDisplaySettings are physical pixels, while GetCursorPos / SetCursorPos
+/// are DPI virtualized for a DPI unaware process such as lan-mouse.exe.
+fn inset_cursor() {
+    use crate::edge_inset::{inset_target, Edge, Rect, RELEASE_INSET};
+    let mut p = POINT::default();
+    if unsafe { GetPhysicalCursorPos(&mut p) }.is_err() {
+        return;
+    }
+    let (x, y) = (p.x, p.y);
+    let target = DISPLAYS.with_borrow_mut(|(displays, generation)| {
+        update_display_regions(displays, generation);
+        let inside = |px: i32, py: i32| {
+            displays
+                .iter()
+                .any(|d| px >= d.left && px < d.right && py >= d.top && py < d.bottom)
+        };
+        let d = *displays
+            .iter()
+            .find(|d| x >= d.left && x < d.right && y >= d.top && y < d.bottom)?;
+        let edges: Vec<Edge> = CLIENTS.with_borrow(|clients| {
+            clients
+                .iter()
+                .map(|pos| match pos {
+                    Position::Left => Edge::Left,
+                    Position::Right => Edge::Right,
+                    Position::Top => Edge::Top,
+                    Position::Bottom => Edge::Bottom,
+                })
+                .collect()
+        });
+        let is_outer = |e: Edge| match e {
+            Edge::Left => !inside(d.left - 1, y),
+            Edge::Right => !inside(d.right, y),
+            Edge::Top => !inside(x, d.top - 1),
+            Edge::Bottom => !inside(x, d.bottom),
+        };
+        let rect = Rect {
+            left: d.left,
+            top: d.top,
+            right: d.right,
+            bottom: d.bottom,
+        };
+        inset_target((x, y), rect, &edges, is_outer, RELEASE_INSET)
+    });
+    if let Some((nx, ny)) = target {
+        if unsafe { SetPhysicalCursorPos(nx, ny) }.is_ok() {
+            PREV_POS.replace(Some((nx, ny)));
+            log::debug!("inset cursor after release: ({x}, {y}) -> ({nx}, {ny})");
+        }
+    }
 }
 
 unsafe extern "system" fn window_proc(
