@@ -4,7 +4,7 @@ use local_channel::mpsc::{Receiver, Sender, channel};
 use rustls::pki_types::CertificateDer;
 use std::{
     collections::{HashMap, VecDeque},
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     rc::Rc,
     sync::{Arc, Mutex, RwLock},
     time::Duration,
@@ -65,6 +65,8 @@ type VerifyPeerCertificateFn = Arc<
 
 impl LanMouseListener {
     pub(crate) async fn new(
+        listen_ip: IpAddr,
+        tailscale_only: bool,
         port: u16,
         cert: Certificate,
         authorized_keys: Arc<RwLock<HashMap<String, String>>>,
@@ -109,7 +111,8 @@ impl LanMouseListener {
             ..Default::default()
         };
 
-        let listen_addr = SocketAddr::new("0.0.0.0".parse().expect("invalid ip"), port);
+        let listen_addr = SocketAddr::new(listen_ip, port);
+        log::info!("listening on {listen_addr} (tailscale_only: {tailscale_only})");
         let mut listener = listen(listen_addr, cfg.clone()).await?;
 
         let conns: Rc<AsyncMutex<Vec<(SocketAddr, ArcConn)>>> =
@@ -126,6 +129,10 @@ impl LanMouseListener {
                         /* workaround for https://github.com/webrtc-rs/webrtc/issues/614 */
                         _ = sleep => continue,
                         c = listener.accept() => match c {
+                            Ok((conn, addr)) if tailscale_only && !is_tailnet_addr(addr.ip()) => {
+                                log::warn!("dropping connection from {addr}: not a Tailscale address (tailscale_only)");
+                                let _ = conn.close().await;
+                            },
                             Ok((conn, addr)) => {
                                 log::info!("dtls client connected, ip: {addr}");
                                 let mut conns = conns_clone.lock().await;
@@ -158,7 +165,7 @@ impl LanMouseListener {
                         },
                         port = request_port_change_rx.recv() => {
                             let port = port.expect("channel closed");
-                            let listen_addr = SocketAddr::new("0.0.0.0".parse().expect("invalid ip"), port);
+                            let listen_addr = SocketAddr::new(listen_ip, port);
                             match listen(listen_addr, cfg.clone()).await {
                                 Ok(new_listener) => {
                                     let _ = listener.close().await;
@@ -280,4 +287,36 @@ async fn read_loop(
         .expect("connection not found");
     conns.remove(index);
     Ok(())
+}
+
+/// Tailscale assigns 100.64.0.0/10 (CGNAT) and fd7a:115c:a1e0::/48
+pub(crate) fn is_tailnet_addr(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            o[0] == 100 && (o[1] & 0xc0) == 64
+        }
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => is_tailnet_addr(IpAddr::V4(v4)),
+            None => {
+                let s = v6.segments();
+                s[0] == 0xfd7a && s[1] == 0x115c && s[2] == 0xa1e0
+            }
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_tailnet_addr;
+
+    #[test]
+    fn tailnet_addresses() {
+        for ok in ["100.64.0.1", "100.100.50.25", "100.90.1.2", "100.127.255.255", "100.64.0.0", "fd7a:115c:a1e0::1", "::ffff:100.100.50.25"] {
+            assert!(is_tailnet_addr(ok.parse().unwrap()), "{ok}");
+        }
+        for bad in ["192.168.1.10", "100.63.255.255", "100.128.0.0", "10.0.0.1", "127.0.0.1", "fd7a:115c:a1e1::1", "::1", "::ffff:192.168.1.20"] {
+            assert!(!is_tailnet_addr(bad.parse().unwrap()), "{bad}");
+        }
+    }
 }

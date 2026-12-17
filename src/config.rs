@@ -69,6 +69,11 @@ struct ConfigToml {
     cert_path: Option<PathBuf>,
     clients: Option<Vec<TomlClient>>,
     authorized_fingerprints: Option<HashMap<String, String>>,
+    /// address the DTLS listener binds to (default 0.0.0.0)
+    listen_addr: Option<IpAddr>,
+    /// drop incoming connections from outside the tailnet
+    /// (100.64.0.0/10, fd7a:115c:a1e0::/48)
+    tailscale_only: Option<bool>,
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug, Eq, PartialEq)]
@@ -478,6 +483,22 @@ impl Config {
             .port
             .or(self.config_toml.as_ref().and_then(|c| c.port))
             .unwrap_or(DEFAULT_PORT)
+    }
+
+    /// address the listener binds to (config listen_addr, default 0.0.0.0)
+    pub fn listen_addr(&self) -> IpAddr {
+        self.config_toml
+            .as_ref()
+            .and_then(|c| c.listen_addr)
+            .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED))
+    }
+
+    /// accept connections from Tailscale addresses only (config tailscale_only)
+    pub fn tailscale_only(&self) -> bool {
+        self.config_toml
+            .as_ref()
+            .and_then(|c| c.tailscale_only)
+            .unwrap_or(false)
     }
 
     /// list of configured clients

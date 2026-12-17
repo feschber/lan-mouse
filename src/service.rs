@@ -93,7 +93,14 @@ impl Service {
         let authorized_keys = Arc::new(RwLock::new(config.authorized_fingerprints()));
         // listener + connection
         let listener =
-            LanMouseListener::new(config.port(), cert.clone(), authorized_keys.clone()).await?;
+            LanMouseListener::new(
+                config.listen_addr(),
+                config.tailscale_only(),
+                config.port(),
+                cert.clone(),
+                authorized_keys.clone(),
+            )
+            .await?;
         let conn = LanMouseConnection::new(cert.clone(), client_manager.clone());
 
         // input capture + emulation
