@@ -26,11 +26,16 @@ const DEFAULT_REPEAT_INTERVAL: Duration = Duration::from_millis(32);
 
 pub(crate) struct WindowsEmulation {
     repeat_task: Option<AbortHandle>,
+    /// sub-pixel remainder of relative motion not yet injected
+    motion_remainder: (f64, f64),
 }
 
 impl WindowsEmulation {
     pub(crate) fn new() -> Result<Self, WindowsEmulationCreationError> {
-        Ok(Self { repeat_task: None })
+        Ok(Self {
+            repeat_task: None,
+            motion_remainder: (0.0, 0.0),
+        })
     }
 }
 
@@ -40,7 +45,18 @@ impl Emulation for WindowsEmulation {
         match event {
             Event::Pointer(pointer_event) => match pointer_event {
                 PointerEvent::Motion { time: _, dx, dy } => {
-                    rel_mouse(dx as i32, dy as i32);
+                    // SendInput takes whole pixels; casting used to truncate
+                    // every event, losing fractional motion from senders that
+                    // report it (macOS, libinput). Carry the remainder instead.
+                    let (rx, ry) = &mut self.motion_remainder;
+                    *rx += dx;
+                    *ry += dy;
+                    let (ix, iy) = (rx.trunc(), ry.trunc());
+                    *rx -= ix;
+                    *ry -= iy;
+                    if ix != 0.0 || iy != 0.0 {
+                        rel_mouse(ix as i32, iy as i32);
+                    }
                 }
                 PointerEvent::Button {
                     time: _,
@@ -77,7 +93,9 @@ impl Emulation for WindowsEmulation {
 
     async fn create(&mut self, _handle: EmulationHandle) {}
 
-    async fn destroy(&mut self, _handle: EmulationHandle) {}
+    async fn destroy(&mut self, _handle: EmulationHandle) {
+        self.motion_remainder = (0.0, 0.0);
+    }
 
     async fn terminate(&mut self) {}
 }
