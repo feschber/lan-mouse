@@ -1,4 +1,5 @@
 use std::cell::{Cell, RefCell};
+use std::time::{Duration, Instant};
 use std::collections::HashSet;
 use std::ptr::addr_of_mut;
 
@@ -8,7 +9,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use tokio::sync::mpsc::Sender;
 use tokio::sync::mpsc::error::TrySendError;
-use windows::Win32::Foundation::{FALSE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{FALSE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     DEVMODEW, DISPLAY_DEVICE_ATTACHED_TO_DESKTOP, DISPLAY_DEVICEW, ENUM_CURRENT_SETTINGS,
     EnumDisplayDevicesW, EnumDisplaySettingsW,
@@ -20,7 +21,8 @@ use windows::core::{PCWSTR, w};
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DispatchMessageW, EDD_GET_DEVICE_INTERFACE_NAME, GetMessageW,
     HOOKPROC, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, MSG, MSLLHOOKSTRUCT, PostThreadMessageW,
-    RegisterClassW, SetWindowsHookExW, TranslateMessage, WH_KEYBOARD_LL, WH_MOUSE_LL, WINDOW_STYLE,
+    GetCursorPos, GetPhysicalCursorPos, RegisterClassW, SetWindowsHookExW, TranslateMessage,
+    WH_KEYBOARD_LL, WH_MOUSE_LL, WINDOW_STYLE,
     WM_DISPLAYCHANGE, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
     WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP,
     WM_SYSKEYDOWN, WM_SYSKEYUP, WM_USER, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WNDPROC,
@@ -122,6 +124,58 @@ thread_local! {
     static PREV_POS: Cell<Option<(i32, i32)>> = const { Cell::new(None) };
     /// displays and generation counter
     static DISPLAYS: RefCell<(Vec<RECT>, i32)> = const { RefCell::new((Vec::new(), 0)) };
+    /// where the real cursor sat at the previous captured event
+    static PARKED_AT: Cell<Option<(i32, i32)>> = const { Cell::new(None) };
+    /// captured events Windows let through anyway (hook timed out), and their distance
+    static LEAKS: Cell<(u64, i64, i64)> = const { Cell::new((0, 0, 0)) };
+    static LAST_LEAK_LOG: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+/// Live cursor position in physical pixels, the unit of `MSLLHOOKSTRUCT.pt`.
+///
+/// `GetCursorPos` is DPI virtualized according to the awareness context of the
+/// caller. `lan-mouse.exe` ships without a DPI manifest (the process is DPI
+/// unaware), and inside the low-level hook `GetCursorPos` returns logical
+/// coordinates on a scaled display (for example pt / 1.25 at 125%), while
+/// `MSLLHOOKSTRUCT.pt` is always physical. `GetPhysicalCursorPos` returns
+/// physical pixels regardless of the caller's DPI awareness.
+fn live_cursor_pos() -> (i32, i32) {
+    let mut p = POINT::default();
+    if unsafe { GetPhysicalCursorPos(&mut p) }.is_ok() {
+        return (p.x, p.y);
+    }
+    if unsafe { GetCursorPos(&mut p) }.is_ok() {
+        (p.x, p.y)
+    } else {
+        ENTRY_POINT.get()
+    }
+}
+
+/// While captured the hook swallows every event, so the real cursor should not
+/// move. If it did, Windows passed an event through because the hook missed
+/// `LowLevelHooksTimeout`. Deltas are relative to the live cursor, so this no
+/// longer skews motion; count it so the logs show how often it happens.
+fn note_cursor_leak() {
+    let cur = live_cursor_pos();
+    let prev = PARKED_AT.replace(Some(cur));
+    let Some(prev) = prev else { return };
+    if prev == cur {
+        return;
+    }
+    let (n, sx, sy) = LEAKS.get();
+    let leaks = (n + 1, sx + (cur.0 - prev.0) as i64, sy + (cur.1 - prev.1) as i64);
+    LEAKS.set(leaks);
+    let now = Instant::now();
+    if LAST_LEAK_LOG
+        .get()
+        .is_none_or(|t| now.duration_since(t) > Duration::from_secs(5))
+    {
+        LAST_LEAK_LOG.set(Some(now));
+        log::info!(
+            "cursor moved while captured: {} leak(s) so far, total ({}, {}) px; hook missed LowLevelHooksTimeout (motion deltas use the live cursor, no drift)",
+            leaks.0, leaks.1, leaks.2
+        );
+    }
 }
 
 fn get_msg() -> Option<MSG> {
@@ -295,6 +349,7 @@ fn check_client_activation(wparam: WPARAM, lparam: LPARAM) -> bool {
         display_util::clamp_to_display_bounds(displays, prev_pos, curr_pos)
     });
     ENTRY_POINT.replace(entry_point);
+    PARKED_AT.set(None);
 
     /* notify main thread */
     log::debug!("ENTERED @ {prev_pos:?} -> {curr_pos:?}");
@@ -316,6 +371,8 @@ unsafe extern "system" fn mouse_proc(ncode: i32, wparam: WPARAM, lparam: LPARAM)
     let Some(pos) = ACTIVE_CLIENT.get() else {
         return LRESULT(1);
     };
+
+    note_cursor_leak();
 
     /* convert to lan-mouse event */
     let Some(pointer_event) = to_mouse_event(wparam, lparam) else {
@@ -511,11 +568,24 @@ fn to_mouse_event(wparam: WPARAM, lparam: LPARAM) -> Option<PointerEvent> {
             state: 0,
         }),
         WPARAM(p) if p == WM_MOUSEMOVE as usize => {
+            /* pt is the position Windows *would* move the cursor to (pointer
+             * speed already applied), so the delta is pt minus where the
+             * cursor actually is right now.
+             *
+             * This used to be pt - ENTRY_POINT, assuming the cursor stays
+             * frozen at the entry point. It does not: whenever the hook misses
+             * LowLevelHooksTimeout Windows ignores the "swallow" and moves the
+             * real cursor. From then on every motion event carried the constant
+             * offset (cursor - entry) as a phantom delta, a bias that only went
+             * away on the next crossing (new ENTRY_POINT). */
             let (x, y) = (mouse_low_level.pt.x, mouse_low_level.pt.y);
-            let (ex, ey) = ENTRY_POINT.get();
-            let (dx, dy) = (x - ex, y - ey);
-            let (dx, dy) = (dx as f64, dy as f64);
-            Some(PointerEvent::Motion { time: 0, dx, dy })
+            let (cx, cy) = live_cursor_pos();
+            let (dx, dy) = ((x - cx) as f64, (y - cy) as f64);
+            Some(PointerEvent::Motion {
+                time: mouse_low_level.time,
+                dx,
+                dy,
+            })
         }
         WPARAM(p) if p == WM_MOUSEWHEEL as usize => Some(PointerEvent::AxisDiscrete120 {
             axis: 0,
