@@ -34,7 +34,7 @@ use std::{
 };
 use tokio::sync::{
     Mutex,
-    mpsc::{self, Receiver, Sender},
+    mpsc::{self, Receiver, Sender, UnboundedSender},
     oneshot,
 };
 
@@ -418,7 +418,7 @@ fn get_events(
 
 fn create_event_tap<'a>(
     client_state: Arc<Mutex<InputCaptureState>>,
-    notify_tx: Sender<ProducerEvent>,
+    notify_tx: UnboundedSender<ProducerEvent>,
     event_tx: Sender<(Position, CaptureEvent)>,
 ) -> Result<CGEventTap<'a>, MacosCaptureCreationError> {
     // Shared slot for the tap's mach port pointer. Stored as `usize`
@@ -495,8 +495,9 @@ fn create_event_tap<'a>(
                 let _ = CGDisplay::show_cursor(&CGDisplay::main());
                 state.current_pos = None;
             }
+            drop(state);
             notify_tx
-                .blocking_send(ProducerEvent::EventTapDisabled)
+                .send(ProducerEvent::EventTapDisabled)
                 .unwrap_or_else(|e| {
                     log::error!("Failed to send notification: {e}");
                 });
@@ -534,17 +535,21 @@ fn create_event_tap<'a>(
                     .start_capture(cg_ev, new_pos)
                     .unwrap_or_else(|e| log::warn!("{e}"));
                 res_events.push(CaptureEvent::Begin);
-                notify_tx
-                    .blocking_send(ProducerEvent::Grab(new_pos))
-                    .expect("Failed to send notification");
+                if let Err(e) = notify_tx.send(ProducerEvent::Grab(new_pos)) {
+                    log::error!("Failed to send Grab notification: {e}");
+                }
             }
         }
 
+        // Release state mutex before sending events and never block inside the CGEventTap
+        // callback: blocking on a bounded channel while holding `client_state` deadlocks
+        // with `_tap_task` (which awaits `client_state`) and triggers TapDisabledByTimeout.
+        drop(state);
+
         if let Some(pos) = capture_position {
             res_events.iter().for_each(|e| {
-                // error must be ignored, since the event channel
-                // may already be closed when the InputCapture instance is dropped.
-                let _ = event_tx.blocking_send((pos, *e));
+                // Non-blocking try_send prevents circular deadlock if the capture consumer stalls.
+                let _ = event_tx.try_send((pos, *e));
             });
             // Returning Drop should stop the event from being processed
             // but core fundation still returns the event
@@ -586,7 +591,7 @@ fn create_event_tap<'a>(
 fn event_tap_thread(
     client_state: Arc<Mutex<InputCaptureState>>,
     event_tx: Sender<(Position, CaptureEvent)>,
-    notify_tx: Sender<ProducerEvent>,
+    notify_tx: UnboundedSender<ProducerEvent>,
     ready: std::sync::mpsc::Sender<Result<CFRunLoop, MacosCaptureCreationError>>,
     exit: oneshot::Sender<()>,
 ) {
@@ -628,7 +633,7 @@ fn event_tap_thread(
         // Reclaim the leaked sender Box so we don't leak a tokio
         // channel sender on every capture create/destroy cycle.
         drop(Box::from_raw(
-            display_user_info as *mut Sender<ProducerEvent>,
+            display_user_info as *mut UnboundedSender<ProducerEvent>,
         ));
     }
 
@@ -649,20 +654,20 @@ extern "C" fn display_reconfiguration_callback(_display: u32, flags: u32, user_i
     if user_info.is_null() {
         return;
     }
-    // SAFETY: user_info is a Box::into_raw of Sender<ProducerEvent>
+    // SAFETY: user_info is a Box::into_raw of UnboundedSender<ProducerEvent>
     // owned by `event_tap_thread`. It's valid for the lifetime of
     // that thread; the registration is removed before the box is
     // freed. The callback only fires while the run loop is running
     // on that thread, so we know the box is live here.
-    let sender = unsafe { &*(user_info as *const Sender<ProducerEvent>) };
-    if let Err(e) = sender.blocking_send(ProducerEvent::DisplayReconfigured) {
+    let sender = unsafe { &*(user_info as *const UnboundedSender<ProducerEvent>) };
+    if let Err(e) = sender.send(ProducerEvent::DisplayReconfigured) {
         log::warn!("failed to notify display reconfiguration: {e}");
     }
 }
 
 pub struct MacOSInputCapture {
     event_rx: Receiver<(Position, CaptureEvent)>,
-    notify_tx: Sender<ProducerEvent>,
+    notify_tx: UnboundedSender<ProducerEvent>,
     run_loop: CFRunLoop,
 }
 
@@ -671,8 +676,8 @@ impl MacOSInputCapture {
         request_macos_capture_permissions()?;
 
         let state = Arc::new(Mutex::new(InputCaptureState::new()?));
-        let (event_tx, event_rx) = mpsc::channel(32);
-        let (notify_tx, mut notify_rx) = mpsc::channel(32);
+        let (event_tx, event_rx) = mpsc::channel(1024);
+        let (notify_tx, mut notify_rx) = mpsc::unbounded_channel();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let (tap_exit_tx, mut tap_exit_rx) = oneshot::channel();
 
@@ -764,31 +769,20 @@ impl Drop for MacOSInputCapture {
 #[async_trait]
 impl Capture for MacOSInputCapture {
     async fn create(&mut self, pos: Position) -> Result<(), CaptureError> {
-        let notify_tx = self.notify_tx.clone();
-        tokio::task::spawn_local(async move {
-            log::debug!("creating capture, {pos}");
-            let _ = notify_tx.send(ProducerEvent::Create(pos)).await;
-            log::debug!("done !");
-        });
+        log::debug!("creating capture, {pos}");
+        let _ = self.notify_tx.send(ProducerEvent::Create(pos));
         Ok(())
     }
 
     async fn destroy(&mut self, pos: Position) -> Result<(), CaptureError> {
-        let notify_tx = self.notify_tx.clone();
-        tokio::task::spawn_local(async move {
-            log::debug!("destroying capture {pos}");
-            let _ = notify_tx.send(ProducerEvent::Destroy(pos)).await;
-            log::debug!("done !");
-        });
+        log::debug!("destroying capture {pos}");
+        let _ = self.notify_tx.send(ProducerEvent::Destroy(pos));
         Ok(())
     }
 
     async fn release(&mut self) -> Result<(), CaptureError> {
-        let notify_tx = self.notify_tx.clone();
-        tokio::task::spawn_local(async move {
-            log::debug!("notifying Release");
-            let _ = notify_tx.send(ProducerEvent::Release).await;
-        });
+        log::debug!("notifying Release");
+        let _ = self.notify_tx.send(ProducerEvent::Release);
         Ok(())
     }
 
