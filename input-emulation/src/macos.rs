@@ -400,6 +400,37 @@ fn nearest_display(
         .map(|(display, _)| display)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn clamp_point_to_bounds(
+    current_x: CGFloat,
+    current_y: CGFloat,
+    new_x: CGFloat,
+    new_y: CGFloat,
+    min_x: CGFloat,
+    min_y: CGFloat,
+    max_x: CGFloat,
+    max_y: CGFloat,
+) -> (CGFloat, CGFloat) {
+    let hi_x = max_x - 1.;
+    let hi_y = max_y - 1.;
+    // When a display disconnects or switches inputs mid-session, CoreGraphics can briefly
+    // report 0x0 bounds (min = 0.0, max = 0.0 -> max - 1.0 = -1.0), which panics f64::clamp.
+    if !min_x.is_finite()
+        || !hi_x.is_finite()
+        || !min_y.is_finite()
+        || !hi_y.is_finite()
+        || hi_x < min_x
+        || hi_y < min_y
+    {
+        log::warn!(
+            "ignoring invalid display bounds ({min_x}, {min_y})..({max_x}, {max_y}) while clamping"
+        );
+        return (current_x, current_y);
+    }
+
+    (new_x.clamp(min_x, hi_x), new_y.clamp(min_y, hi_y))
+}
+
 fn clamp_to_screen_space(
     current_x: CGFloat,
     current_y: CGFloat,
@@ -427,17 +458,10 @@ fn clamp_to_screen_space(
     let new_y = current_y + dy;
 
     let final_display = get_display_at_point(new_x, new_y).unwrap_or(current_display);
-    let bounds = get_display_bounds(final_display);
-    // the display may have been removed in the meantime; clamp panics if min > max
-    if is_empty(bounds) {
-        log::warn!("display {final_display} has no valid bounds");
-        return (current_x, current_y);
-    }
-    let (min_x, min_y, max_x, max_y) = bounds;
+    let (min_x, min_y, max_x, max_y) = get_display_bounds(final_display);
 
-    (
-        new_x.clamp(min_x, max_x - 1.),
-        new_y.clamp(min_y, max_y - 1.),
+    clamp_point_to_bounds(
+        current_x, current_y, new_x, new_y, min_x, min_y, max_x, max_y,
     )
 }
 
@@ -810,7 +834,7 @@ bitflags! {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_arrow_key, is_function_key};
+    use super::*;
 
     #[test]
     fn function_keys_are_recognized() {
@@ -824,8 +848,6 @@ mod tests {
         }
         assert!(is_arrow_key(0x7B) && !is_arrow_key(0x69));
     }
-
-    use super::{is_empty, nearest_display};
 
     const LEFT: (u32, (f64, f64, f64, f64)) = (1, (0., 0., 1920., 1080.));
     const RIGHT: (u32, (f64, f64, f64, f64)) = (2, (1920., 0., 3840., 1080.));
@@ -868,5 +890,31 @@ mod tests {
         let below_right = (3, (1920., 1080., 3840., 2160.));
         assert_eq!(nearest_display(-50., -50., [below_right, LEFT]), Some(1));
         assert_eq!(nearest_display(4000., 2500., [LEFT, below_right]), Some(3));
+    }
+
+    #[test]
+    fn clamp_point_within_valid_bounds() {
+        assert_eq!(
+            clamp_point_to_bounds(100.0, 200.0, 250.0, 300.0, 0.0, 0.0, 1920.0, 1080.0),
+            (250.0, 300.0)
+        );
+        assert_eq!(
+            clamp_point_to_bounds(100.0, 200.0, 5000.0, -10.0, 0.0, 0.0, 1920.0, 1080.0),
+            (1919.0, 0.0)
+        );
+    }
+
+    #[test]
+    fn clamp_point_handles_empty_or_invalid_bounds_without_panic() {
+        // CoreGraphics can report 0x0 bounds transiently when an external display disconnects.
+        assert_eq!(
+            clamp_point_to_bounds(50.0, 60.0, 55.0, 65.0, 0.0, 0.0, 0.0, 0.0),
+            (50.0, 60.0)
+        );
+        // Non-finite bounds should also fall back to the current cursor coordinates.
+        assert_eq!(
+            clamp_point_to_bounds(50.0, 60.0, 55.0, 65.0, 0.0, 0.0, CGFloat::NAN, 1080.0),
+            (50.0, 60.0)
+        );
     }
 }
