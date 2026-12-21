@@ -432,15 +432,16 @@ async fn do_capture_session(
                     };
 
                     // find client corresponding to barrier
-                    let pos = match pos_for_barrier_id.get(&barrier_id) {
-                        Some(id) => *id,
+                    let (barrier_id, pos) = match pos_for_barrier_id.get(&barrier_id) {
+                        Some(pos) => (barrier_id, *pos),
                         None => {
                             log::warn!("INVALID BARRIER ID: Id {barrier_id} does not exist!");
                             let id = find_corresponding_client(&barriers, activated.cursor_position().expect("no cursor position reported by compositor"));
                             let pos = *pos_for_barrier_id.get(&id).expect("invalid barrier id");
-                            pos
+                            (id, pos)
                         },
                     };
+                    let barrier = barriers.iter().copied().find(|b| b.barrier_id == barrier_id);
                     current_pos.replace(Some(pos));
 
                     // client entered => send event
@@ -460,7 +461,7 @@ async fn do_capture_session(
                         },
                     }
 
-                    release_capture(input_capture, session, activated, pos).await?;
+                    release_capture(input_capture, session, activated, pos, barrier).await?;
 
                 }
                 _ = notify_release.notified() => { /* capture release -> we are not capturing anyway, so ignore */
@@ -504,6 +505,7 @@ async fn release_capture(
     session: &Session<InputCapture>,
     activated: Activated,
     current_pos: Position,
+    barrier: Option<ICBarrier>,
 ) -> Result<(), CaptureError> {
     if let Some(activation_id) = activated.activation_id() {
         log::debug!("releasing input capture {activation_id}");
@@ -512,20 +514,52 @@ async fn release_capture(
         .cursor_position()
         .expect("compositor did not report cursor position!");
     log::debug!("client entered @ ({x}, {y})");
-    let (dx, dy) = match current_pos {
-        // offset cursor position to not enter again immediately
-        Position::Left => (1., 0.),
-        Position::Right => (-1., 0.),
-        Position::Top => (0., 1.),
-        Position::Bottom => (0., -1.),
-    };
-    // release 1px to the right of the entered zone
-    let cursor_position = (x as f64 + dx, y as f64 + dy);
+    let cursor_position = release_position(
+        (x as f64, y as f64),
+        current_pos,
+        barrier.map(|b| b.position),
+    );
+    log::debug!("releasing cursor @ {cursor_position:?}");
     let release_options = ReleaseOptions::default()
         .set_activation_id(activated.activation_id())
         .set_cursor_position(Some(cursor_position));
     input_capture.release(session, release_options).await?;
     Ok(())
+}
+
+/// Where to put the cursor when the capture is released.
+///
+/// The cursor must end up strictly inside the screen, one pixel away from the
+/// barrier line. Hyprland counts a motion that merely *starts* on a barrier as
+/// crossing it (the segment test is inclusive), and it clamps a release
+/// position that lies outside the screen onto the edge, which for a left or
+/// top barrier is the barrier line itself. Releasing at "activation position +
+/// 1px" therefore left the cursor on the barrier whenever the activating
+/// motion was faster than one pixel, and the next motion in any direction
+/// captured the pointer again: the cursor bounced straight back to the remote
+/// device right after returning from it.
+fn release_position(
+    (x, y): (f64, f64),
+    pos: Position,
+    barrier: Option<(i32, i32, i32, i32)>,
+) -> (f64, f64) {
+    let Some((x1, y1, x2, y2)) = barrier else {
+        // no barrier known: offset the activation position
+        return match pos {
+            Position::Left => (x + 1., y),
+            Position::Right => (x - 1., y),
+            Position::Top => (x, y + 1.),
+            Position::Bottom => (x, y - 1.),
+        };
+    };
+    let (x1, y1, x2, y2) = (x1 as f64, y1 as f64, x2 as f64, y2 as f64);
+    let clamp = |v: f64, a: f64, b: f64| v.clamp(a.min(b), a.max(b));
+    match pos {
+        Position::Left => (x1 + 1., clamp(y, y1, y2)),
+        Position::Right => (x1 - 1., clamp(y, y1, y2)),
+        Position::Top => (clamp(x, x1, x2), y1 + 1.),
+        Position::Bottom => (clamp(x, x1, x2), y1 - 1.),
+    }
 }
 
 fn find_corresponding_client(barriers: &[ICBarrier], pos: (f32, f32)) -> BarrierID {
@@ -665,5 +699,62 @@ impl Stream for LibeiInputCapture {
             },
             Poll::Pending => self.event_rx.poll_recv(cx).map(|e| e.map(Result::Ok)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 1920x1080 output at the origin, barriers as `pos_to_barrier` builds them
+    const LEFT: (i32, i32, i32, i32) = (0, 0, 0, 1079);
+    const RIGHT: (i32, i32, i32, i32) = (1920, 0, 1920, 1079);
+    const TOP: (i32, i32, i32, i32) = (0, 0, 1919, 0);
+    const BOTTOM: (i32, i32, i32, i32) = (0, 1080, 1919, 1080);
+
+    #[test]
+    fn release_is_one_pixel_inside_the_barrier() {
+        // a fast motion activates the barrier well past the edge
+        assert_eq!(
+            release_position((-7.5, 500.), Position::Left, Some(LEFT)),
+            (1., 500.)
+        );
+        assert_eq!(
+            release_position((1931., 20.), Position::Right, Some(RIGHT)),
+            (1919., 20.)
+        );
+        assert_eq!(
+            release_position((300., -4.), Position::Top, Some(TOP)),
+            (300., 1.)
+        );
+        assert_eq!(
+            release_position((300., 1090.), Position::Bottom, Some(BOTTOM)),
+            (300., 1079.)
+        );
+    }
+
+    #[test]
+    fn release_never_lands_on_the_barrier_line() {
+        for x in [-40., -1.5, -1., -0.2, 0.] {
+            let (rx, _) = release_position((x, 10.), Position::Left, Some(LEFT));
+            assert!(rx > LEFT.0 as f64, "x={x} released on the barrier");
+        }
+    }
+
+    #[test]
+    fn release_clamps_along_the_barrier() {
+        assert_eq!(
+            release_position((-3., 2000.), Position::Left, Some(LEFT)),
+            (1., 1079.)
+        );
+        assert_eq!(
+            release_position((-50., 1090.), Position::Bottom, Some(BOTTOM)),
+            (0., 1079.)
+        );
+    }
+
+    #[test]
+    fn release_without_barrier_offsets_activation() {
+        assert_eq!(release_position((0., 10.), Position::Left, None), (1., 10.));
     }
 }
