@@ -45,7 +45,7 @@ pub struct Service {
     /// dns resolver
     resolver: DnsResolver,
     /// frontend listener
-    frontend_listener: AsyncFrontendListener,
+    frontend_listener: Option<AsyncFrontendListener>,
     /// authorized public key sha256 fingerprints
     authorized_keys: Arc<RwLock<HashMap<String, String>>>,
     /// (outgoing) client information
@@ -88,12 +88,21 @@ impl Service {
         let public_key_fingerprint = crypto::certificate_fingerprint(&cert);
 
         // create frontend communication adapter, exit if already running
-        let frontend_listener = AsyncFrontendListener::new().await?;
+        let frontend_listener = if config.has_fixed_pairing() {
+            None
+        } else {
+            Some(AsyncFrontendListener::new().await?)
+        };
 
         let authorized_keys = Arc::new(RwLock::new(config.authorized_fingerprints()));
         // listener + connection
-        let listener =
-            LanMouseListener::new(config.port(), cert.clone(), authorized_keys.clone()).await?;
+        let listener = LanMouseListener::new(
+            config.port(),
+            cert.clone(),
+            authorized_keys.clone(),
+            frontend_listener.is_some(),
+        )
+        .await?;
         let conn = LanMouseConnection::new(cert.clone(), client_manager.clone());
 
         // input capture + emulation
@@ -142,7 +151,12 @@ impl Service {
 
         loop {
             tokio::select! {
-                request = self.frontend_listener.next() => self.handle_frontend_request(request),
+                request = async {
+                    match &mut self.frontend_listener {
+                        Some(listener) => listener.next().await,
+                        None => std::future::pending().await,
+                    }
+                } => self.handle_frontend_request(request),
                 _ = self.frontend_event_pending.notified() => self.handle_frontend_pending().await,
                 event = self.emulation.event() => self.handle_emulation_event(event),
                 event = self.capture.event() => self.handle_capture_event(event),
@@ -268,8 +282,10 @@ impl Service {
     }
 
     async fn handle_frontend_pending(&mut self) {
-        while let Some(event) = self.pending_frontend_events.pop_front() {
-            self.frontend_listener.broadcast(event).await;
+        if let Some(listener) = &mut self.frontend_listener {
+            while let Some(event) = self.pending_frontend_events.pop_front() {
+                listener.broadcast(event).await;
+            }
         }
     }
 
@@ -458,6 +474,9 @@ impl Service {
     }
 
     fn notify_frontend(&mut self, event: FrontendEvent) {
+        if self.frontend_listener.is_none() {
+            return;
+        }
         self.pending_frontend_events.push_back(event);
         self.frontend_event_pending.notify_one();
     }

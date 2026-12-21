@@ -11,11 +11,17 @@ members = [
 
 [package]
 name = "lan-mouse"
+default-run = "lan-mouse"
 description = "Software KVM Switch / mouse & keyboard sharing software for Local Area Networks"
 version = "0.11.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/feschber/lan-mouse"
+
+[[bin]]
+name = "lan-mouse-session"
+path = "src/bin/lan-mouse-session.rs"
+required-features = ["fixed-windows-pairing"]
 
 [profile.release]
 codegen-units = 1
@@ -71,7 +77,14 @@ notify = "8.2.0"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.148"
 
+[dev-dependencies]
+tempfile = "3"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.61.3", optional = true, features = ["Win32_System_Com", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
 [features]
+fixed-windows-pairing = ["dep:windows"]
 default = [
     "gtk",
     "layer_shell_capture",
