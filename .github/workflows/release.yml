@@ -124,34 +124,71 @@ jobs:
         path: lan-mouse-windows-x86_64.zip
 
   macos-release-build:
-    runs-on: macos-15-intel
+    # Homebrew no longer ships x86_64 bottles, so cross-compile on Apple
+    # Silicon against conda-forge's prebuilt osx-64 GTK stack instead.
+    runs-on: macos-15
+    env:
+      TARGET: x86_64-apple-darwin
+      BUNDLE: target/x86_64-apple-darwin/release/bundle/osx
     steps:
     - uses: actions/checkout@v6
-    - name: install dependencies
+    - name: Install host tools
+      # arm64 tools for icon generation, pkg-config and schema compilation
+      run: brew install imagemagick librsvg pkgconf
+    - name: Install Rosetta
+      # x86_64 post-link scripts in conda packages and the smoke test need it
+      run: softwareupdate --install-rosetta --agree-to-license
+    - name: Install x86_64 GTK from conda-forge
       run: |
-        brew install --cask inkscape
-        brew install gtk4 libadwaita imagemagick librsvg
+        mkdir -p "$RUNNER_TEMP/micromamba"
+        curl -Ls https://micro.mamba.pm/api/micromamba/osx-arm64/latest \
+          | tar -xj -C "$RUNNER_TEMP/micromamba" bin/micromamba
+        GTK_PREFIX="$RUNNER_TEMP/gtk-x86_64"
+        "$RUNNER_TEMP/micromamba/bin/micromamba" create --yes \
+          --root-prefix "$RUNNER_TEMP/micromamba" --prefix "$GTK_PREFIX" \
+          --platform osx-64 --channel conda-forge --override-channels \
+          gtk4 libadwaita librsvg
+        echo "GTK_PREFIX=$GTK_PREFIX" >> "$GITHUB_ENV"
+        # Only look at the x86_64 .pc files, never Homebrew's arm64 ones.
+        echo "PKG_CONFIG_LIBDIR=$GTK_PREFIX/lib/pkgconfig:$GTK_PREFIX/share/pkgconfig" >> "$GITHUB_ENV"
+        echo "PKG_CONFIG_ALLOW_CROSS=1" >> "$GITHUB_ENV"
     - name: Release Build
       run: |
-        cargo build --release
-        cp target/release/lan-mouse lan-mouse-macos-intel
+        rustup target add "$TARGET"
+        cargo build --release --target "$TARGET"
+        cp "target/$TARGET/release/lan-mouse" lan-mouse-macos-intel
     - name: Make icns
       run: scripts/makeicns.sh
     - name: Install cargo bundle
       run: cargo install cargo-bundle
     - name: Bundle
       run: |
-        cargo bundle --release
-        scripts/copy-macos-dylib.sh "target/release/bundle/osx/Lan Mouse.app/Contents/MacOS/lan-mouse"
+        cargo bundle --release --target "$TARGET"
+        scripts/copy-macos-dylib.sh -b "$GTK_PREFIX" "$BUNDLE/Lan Mouse.app/Contents/MacOS/lan-mouse"
+    - name: Check bundle
+      run: |
+        # No library may still point into the conda prefix.
+        app="$BUNDLE/Lan Mouse.app"
+        if find "$app/Contents/MacOS" "$app/Contents/Frameworks" -type f \
+            | xargs -I{} otool -L {} | grep -F "$GTK_PREFIX"; then
+          echo "bundle still references $GTK_PREFIX" >&2
+          exit 1
+        fi
+        lipo -archs "$app/Contents/MacOS/lan-mouse" | grep -qx x86_64
+        # dyld loads every linked library at startup, so this also checks
+        # the bundled libraries resolve (under Rosetta).
+        mv "$GTK_PREFIX" "$GTK_PREFIX.hidden"
+        arch -x86_64 "$app/Contents/MacOS/lan-mouse" --version
+        mv "$GTK_PREFIX.hidden" "$GTK_PREFIX"
     - name: Zip bundle
       run: |
-        cd target/release/bundle/osx
+        cd "$BUNDLE"
         zip -r "lan-mouse-macos-intel.zip" "Lan Mouse.app"
     - name: Upload build artifact
       uses: actions/upload-artifact@v6
       with:
         name: lan-mouse-macos-intel
-        path: target/release/bundle/osx/lan-mouse-macos-intel.zip
+        path: target/x86_64-apple-darwin/release/bundle/osx/lan-mouse-macos-intel.zip
 
   macos-arm64-release-build:
     runs-on: macos-15

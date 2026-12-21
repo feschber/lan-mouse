@@ -31,8 +31,10 @@ jobs:
         os:
           - ubuntu-latest
           - windows-latest
+          # macos-15-intel is omitted: Homebrew no longer ships x86_64 bottles,
+          # so gtk4/libadwaita build from source for hours. x86_64-darwin is
+          # still built via Nix in cachix.yml.
           - macos-latest
-          - macos-15-intel
         job:
           - build
           - check
