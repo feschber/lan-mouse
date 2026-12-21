@@ -126,7 +126,7 @@ jobs:
   macos-release-build:
     # Homebrew no longer ships x86_64 bottles, so cross-compile on Apple
     # Silicon against conda-forge's prebuilt osx-64 GTK stack instead.
-    runs-on: macos-15
+    runs-on: macos-latest
     env:
       TARGET: x86_64-apple-darwin
       BUNDLE: target/x86_64-apple-darwin/release/bundle/osx
@@ -191,7 +191,7 @@ jobs:
         path: target/x86_64-apple-darwin/release/bundle/osx/lan-mouse-macos-intel.zip
 
   macos-arm64-release-build:
-    runs-on: macos-15
+    runs-on: macos-latest
     steps:
     - uses: actions/checkout@v6
     - name: install dependencies
