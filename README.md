@@ -378,6 +378,10 @@ systemctl --user enable --now lan-mouse.service
 To automatically load clients on startup, the file `$XDG_CONFIG_HOME/lan-mouse/config.toml` is parsed.
 `$XDG_CONFIG_HOME` defaults to `~/.config/`.
 
+On Windows, the configuration file is `%LOCALAPPDATA%\lan-mouse\config.toml`.
+Set `windows_invert_vertical_scroll = true` at the top level to reverse incoming
+vertical scroll events on Windows. The default is `false`.
+
 To create this file you can copy the following example config:
 
 ### Example config
@@ -394,6 +398,9 @@ release_bind = [ "KeyA", "KeyS", "KeyD", "KeyF" ]
 
 # optional port (defaults to 4242)
 port = 4242
+
+# reverse incoming vertical scrolling on Windows (defaults to false)
+# windows_invert_vertical_scroll = true
 
 # list of authorized tls certificate fingerprints that
 # are accepted for incoming traffic
