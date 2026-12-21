@@ -219,14 +219,12 @@ The `pre-commit` script runs `cargo fmt --all` (and fails if files were modified
 
 ```sh
 # Install dependencies
-brew install libadwaita pkg-config imagemagick
+brew install libadwaita pkg-config
 cargo install cargo-bundle
-# Create the macOS icon file
-scripts/makeicns.sh
-# Create the .app bundle
-cargo bundle
-# Copy all dynamic libraries into the bundle, and update the bundle to find them there
-scripts/copy-macos-dylib.sh
+# Create the .app bundle: renders the icon, runs `cargo bundle`, then copies
+# all dynamic libraries into the bundle and updates it to find them there.
+# Pass --release for a release build.
+cargo xtask bundle-macos
 ```
 </details>
 
