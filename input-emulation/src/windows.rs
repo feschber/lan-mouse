@@ -8,6 +8,7 @@ use async_trait::async_trait;
 use std::ops::BitOrAssign;
 use std::time::Duration;
 use tokio::task::AbortHandle;
+use windows::Win32::Foundation::POINT;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE,
     MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
@@ -17,9 +18,35 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT_0, KEYEVENTF_EXTENDEDKEY, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, SendInput,
 };
-use windows::Win32::UI::WindowsAndMessaging::{XBUTTON1, XBUTTON2};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetCursorPos, GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN, SetCursorPos, XBUTTON1, XBUTTON2,
+};
 
-use super::{Emulation, EmulationHandle};
+use super::{Edge, Emulation, EmulationHandle, denormalize, normalize};
+
+/// Bounding box (x, y, width, height) of all monitors.
+fn virtual_screen() -> (i32, i32, i32, i32) {
+    unsafe {
+        (
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        )
+    }
+}
+
+pub(crate) fn cursor_cross_axis(vertical_edge: bool) -> Option<u16> {
+    let mut p = POINT::default();
+    unsafe { GetCursorPos(&mut p) }.ok()?;
+    let (x0, y0, w, h) = virtual_screen();
+    Some(if vertical_edge {
+        normalize(p.y - y0, h)
+    } else {
+        normalize(p.x - x0, w)
+    })
+}
 
 const DEFAULT_REPEAT_DELAY: Duration = Duration::from_millis(500);
 const DEFAULT_REPEAT_INTERVAL: Duration = Duration::from_millis(32);
@@ -80,6 +107,20 @@ impl Emulation for WindowsEmulation {
     async fn destroy(&mut self, _handle: EmulationHandle) {}
 
     async fn terminate(&mut self) {}
+
+    async fn warp_cursor(&mut self, edge: Edge, cross_axis: u16, _: EmulationHandle) {
+        let (x0, y0, w, h) = virtual_screen();
+        let along = |start: i32, len: i32| start + denormalize(cross_axis, len);
+        let (x, y) = match edge {
+            Edge::Left => (x0, along(y0, h)),
+            Edge::Right => (x0 + w - 1, along(y0, h)),
+            Edge::Top => (along(x0, w), y0),
+            Edge::Bottom => (along(x0, w), y0 + h - 1),
+        };
+        unsafe {
+            let _ = SetCursorPos(x, y);
+        }
+    }
 }
 
 impl WindowsEmulation {
