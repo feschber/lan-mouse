@@ -1,0 +1,143 @@
+//! Build and packaging tasks, run with `cargo xtask <command>`.
+
+#[cfg(target_os = "macos")]
+mod dylibs;
+mod icon;
+
+use std::{
+    env,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+use anyhow::{Context, Result, bail};
+use clap::{Parser, Subcommand};
+
+/// Where `[package.metadata.bundle]` in Cargo.toml expects the icon. This is
+/// relative to the workspace root, not to the cargo target directory.
+const ICNS: &str = "target/icon.icns";
+const SVG: &str = "lan-mouse-gtk/resources/de.feschber.LanMouse.svg";
+const APP_NAME: &str = "Lan Mouse.app";
+const EXECUTABLE: &str = "lan-mouse";
+
+#[derive(Parser)]
+#[command(about = "Lan Mouse build and packaging tasks")]
+struct Cli {
+    #[command(subcommand)]
+    command: Task,
+}
+
+#[derive(Subcommand)]
+enum Task {
+    /// Build the macOS app bundle: render the icon, run `cargo bundle`, then
+    /// copy the libraries it links to into the bundle and sign it.
+    BundleMacos {
+        /// Build in release mode.
+        #[arg(long)]
+        release: bool,
+        /// Target triple to build for.
+        #[arg(long)]
+        target: Option<String>,
+        /// Prefix the GTK libraries are installed under [default: `brew --prefix`].
+        #[arg(long)]
+        prefix: Option<PathBuf>,
+    },
+    /// Render the macOS icon (.icns) and, next to it, the menu bar template
+    /// image (menubar-template.png) from the app SVG.
+    Icon {
+        /// The SVG to render [default: the Lan Mouse icon].
+        #[arg(long)]
+        svg: Option<PathBuf>,
+        /// The .icns file to write [default: target/icon.icns].
+        #[arg(long)]
+        icns: Option<PathBuf>,
+    },
+    /// Copy the libraries an app bundle links to from a prefix (Homebrew by
+    /// default) into the bundle, point the bundle at them and sign it.
+    Dylibs {
+        /// Prefix the libraries are installed under [default: `brew --prefix`].
+        #[arg(long)]
+        prefix: Option<PathBuf>,
+        /// The main executable in the app bundle
+        /// [default: target/debug/bundle/osx/Lan Mouse.app/Contents/MacOS/lan-mouse].
+        exec_path: Option<PathBuf>,
+    },
+}
+
+fn main() -> Result<()> {
+    let root = workspace_root();
+    match Cli::parse().command {
+        Task::BundleMacos {
+            release,
+            target,
+            prefix,
+        } => {
+            icon::make(&root.join(SVG), &root.join(ICNS))?;
+            cargo_bundle(&root, release, target.as_deref())?;
+            let exec_path = bundle_executable(&root, release, target.as_deref());
+            bundle_dylibs(&exec_path, prefix.as_deref())
+        }
+        Task::Icon { svg, icns } => icon::make(
+            &svg.unwrap_or_else(|| root.join(SVG)),
+            &icns.unwrap_or_else(|| root.join(ICNS)),
+        ),
+        Task::Dylibs { prefix, exec_path } => {
+            let exec_path = exec_path.unwrap_or_else(|| bundle_executable(&root, false, None));
+            bundle_dylibs(&exec_path, prefix.as_deref())
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn bundle_dylibs(exec_path: &Path, prefix: Option<&Path>) -> Result<()> {
+    dylibs::bundle(exec_path, prefix)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn bundle_dylibs(_exec_path: &Path, _prefix: Option<&Path>) -> Result<()> {
+    bail!("bundling libraries needs the Xcode command line tools and only runs on macOS")
+}
+
+fn workspace_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("xtask lives in the workspace root")
+        .to_path_buf()
+}
+
+fn cargo_bundle(root: &Path, release: bool, target: Option<&str>) -> Result<()> {
+    let mut cmd = Command::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+    cmd.current_dir(root).arg("bundle");
+    if release {
+        cmd.arg("--release");
+    }
+    if let Some(target) = target {
+        cmd.args(["--target", target]);
+    }
+    run(&mut cmd).context("cargo bundle failed (install it with `cargo install cargo-bundle`)")
+}
+
+/// The main executable of the bundle `cargo bundle` creates.
+fn bundle_executable(root: &Path, release: bool, target: Option<&str>) -> PathBuf {
+    let mut dir = env::var_os("CARGO_TARGET_DIR")
+        .map(|dir| root.join(dir))
+        .unwrap_or_else(|| root.join("target"));
+    if let Some(target) = target {
+        dir.push(target);
+    }
+    dir.push(if release { "release" } else { "debug" });
+    dir.join("bundle/osx")
+        .join(APP_NAME)
+        .join("Contents/MacOS")
+        .join(EXECUTABLE)
+}
+
+/// Runs `cmd`, failing if it does not exit successfully.
+fn run(cmd: &mut Command) -> Result<()> {
+    let program = cmd.get_program().to_string_lossy().into_owned();
+    let status = cmd.status().with_context(|| format!("running {program}"))?;
+    if !status.success() {
+        bail!("{program} failed: {status}");
+    }
+    Ok(())
+}

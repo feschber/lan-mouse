@@ -1,0 +1,16 @@
+[package]
+name = "xtask"
+description = "Build and packaging tasks for Lan Mouse"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+publish = false
+
+[dependencies]
+anyhow = "1.0"
+clap = { version = "4.4.11", features = ["derive"] }
+resvg = { version = "0.51", default-features = false }
+
+# Only the macOS library bundling reads Mach-O files.
+[target.'cfg(target_os = "macos")'.dependencies]
+goblin = { version = "0.10", default-features = false, features = ["std", "mach64", "mach32"] }
