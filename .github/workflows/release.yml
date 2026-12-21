@@ -144,10 +144,12 @@ jobs:
         curl -Ls https://micro.mamba.pm/api/micromamba/osx-arm64/latest \
           | tar -xj -C "$RUNNER_TEMP/micromamba" bin/micromamba
         GTK_PREFIX="$RUNNER_TEMP/gtk-x86_64"
+        # zlib and expat only add zlib.pc / expat.pc (libzlib and libexpat
+        # ship just the dylibs); gio-2.0, cairo and fontconfig require them.
         "$RUNNER_TEMP/micromamba/bin/micromamba" create --yes \
           --root-prefix "$RUNNER_TEMP/micromamba" --prefix "$GTK_PREFIX" \
           --platform osx-64 --channel conda-forge --override-channels \
-          gtk4 libadwaita librsvg
+          gtk4 libadwaita librsvg zlib expat
         echo "GTK_PREFIX=$GTK_PREFIX" >> "$GITHUB_ENV"
         # Only look at the x86_64 .pc files, never Homebrew's arm64 ones.
         echo "PKG_CONFIG_LIBDIR=$GTK_PREFIX/lib/pkgconfig:$GTK_PREFIX/share/pkgconfig" >> "$GITHUB_ENV"
