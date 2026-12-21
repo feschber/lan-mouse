@@ -133,8 +133,9 @@ jobs:
     steps:
     - uses: actions/checkout@v6
     - name: Install host tools
-      # arm64 tools for icon generation, pkg-config and schema compilation
-      run: brew install imagemagick librsvg pkgconf
+      # arm64 tools for icon generation, pkg-config and schema compilation,
+      # plus glib for build scripts that link gio on the host
+      run: brew install imagemagick librsvg pkgconf glib
     - name: Install Rosetta
       # x86_64 post-link scripts in conda packages and the smoke test need it
       run: softwareupdate --install-rosetta --agree-to-license
@@ -146,13 +147,16 @@ jobs:
         GTK_PREFIX="$RUNNER_TEMP/gtk-x86_64"
         # zlib and expat only add zlib.pc / expat.pc (libzlib and libexpat
         # ship just the dylibs); gio-2.0, cairo and fontconfig require them.
+        # libintl-devel adds the unversioned libintl.dylib for glib's -lintl.
         "$RUNNER_TEMP/micromamba/bin/micromamba" create --yes \
           --root-prefix "$RUNNER_TEMP/micromamba" --prefix "$GTK_PREFIX" \
           --platform osx-64 --channel conda-forge --override-channels \
-          gtk4 libadwaita librsvg zlib expat
+          gtk4 libadwaita librsvg zlib expat libintl-devel
         echo "GTK_PREFIX=$GTK_PREFIX" >> "$GITHUB_ENV"
-        # Only look at the x86_64 .pc files, never Homebrew's arm64 ones.
-        echo "PKG_CONFIG_LIBDIR=$GTK_PREFIX/lib/pkgconfig:$GTK_PREFIX/share/pkgconfig" >> "$GITHUB_ENV"
+        # Target builds only look at the x86_64 .pc files, never Homebrew's
+        # arm64 ones. Host builds (glib-build-tools pulls in gio for
+        # lan-mouse-gtk's build script) must keep using Homebrew's arm64 glib.
+        echo "TARGET_PKG_CONFIG_LIBDIR=$GTK_PREFIX/lib/pkgconfig:$GTK_PREFIX/share/pkgconfig" >> "$GITHUB_ENV"
         echo "PKG_CONFIG_ALLOW_CROSS=1" >> "$GITHUB_ENV"
     - name: Release Build
       run: |
