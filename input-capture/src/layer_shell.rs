@@ -8,6 +8,7 @@ use std::{
     os::fd::{AsFd, RawFd},
     pin::Pin,
     task::{Context, Poll, ready},
+    time::{Duration, Instant},
 };
 use tokio::io::unix::AsyncFd;
 
@@ -20,6 +21,10 @@ use std::{
 
 use wayland_protocols::{
     wp::{
+        cursor_shape::v1::client::{
+            wp_cursor_shape_device_v1::{Shape, WpCursorShapeDeviceV1},
+            wp_cursor_shape_manager_v1::WpCursorShapeManagerV1,
+        },
         keyboard_shortcuts_inhibit::zv1::client::{
             zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1,
             zwp_keyboard_shortcuts_inhibitor_v1::ZwpKeyboardShortcutsInhibitorV1,
@@ -70,11 +75,48 @@ use super::{
     error::{LayerShellCaptureCreationError, WaylandBindError},
 };
 
+/// The pointer is over a capture strip.
+///
+/// Kept after the capture is released (the remote device entered this one):
+/// the pointer then usually still sits on the strip, since that is where it
+/// left. As it never leaves the surface, pushing further against the edge does
+/// not produce a new `Enter`, so a relative motion towards the edge has to
+/// trigger the capture instead. Otherwise the pointer can not get back to the
+/// remote device (and, hidden on the strip, it is nowhere to be seen).
+///
+/// Relative motion is used rather than `wl_pointer.motion`: at the screen edge
+/// the position no longer changes, and the compositor sends a motion at the
+/// unchanged position when the pointer lock goes away, which must not count
+/// as a push.
+struct Hover {
+    surface: WlSurface,
+    serial: u32,
+    pos: Position,
+    /// when a push against the edge last started a capture
+    last_capture: Option<Instant>,
+}
+
+/// minimum time between two captures started by motion on the strip: when the
+/// capture is released right away (remote device unreachable), every further
+/// motion would grab and release the pointer again
+const STRIP_RECAPTURE_INTERVAL: Duration = Duration::from_millis(300);
+
+/// whether a relative motion pushes against the screen edge at `pos`
+fn pushes_against_edge(pos: Position, dx: f64, dy: f64) -> bool {
+    match pos {
+        Position::Left => dx < 0.,
+        Position::Right => dx > 0.,
+        Position::Top => dy < 0.,
+        Position::Bottom => dy > 0.,
+    }
+}
+
 struct Globals {
     compositor: wl_compositor::WlCompositor,
     pointer_constraints: ZwpPointerConstraintsV1,
     relative_pointer_manager: ZwpRelativePointerManagerV1,
     shortcut_inhibit_manager: Option<ZwpKeyboardShortcutsInhibitManagerV1>,
+    cursor_shape_manager: Option<WpCursorShapeManagerV1>,
     seat: wl_seat::WlSeat,
     shm: wl_shm::WlShm,
     layer_shell: ZwlrLayerShellV1,
@@ -84,6 +126,7 @@ struct Globals {
 #[derive(Clone, Debug)]
 struct Output {
     wl_output: WlOutput,
+    xdg_output: ZxdgOutputV1,
     global: Global,
     info: Option<OutputInfo>,
     pending_info: OutputInfo,
@@ -121,6 +164,7 @@ struct State {
     shortcut_inhibitor: Option<ZwpKeyboardShortcutsInhibitorV1>,
     active_windows: Vec<Arc<Window>>,
     focused: Option<Arc<Window>>,
+    hover: Option<Hover>,
     global_list: GlobalList,
     globals: Globals,
     read_guard: Option<ReadEventsGuard>,
@@ -128,6 +172,10 @@ struct State {
     pending_events: VecDeque<(Position, CaptureEvent)>,
     outputs: Vec<Output>,
     scroll_discrete_pending: bool,
+    /// Last wl_pointer.enter coordinates, used to deposit the cursor
+    /// just inside the screen when the lock is released.
+    last_surface_x: f64,
+    last_surface_y: f64,
 }
 
 struct Inner {
@@ -309,6 +357,9 @@ impl LayerShellInputCapture {
                 to the client");
         }
         let shortcut_inhibit_manager = shortcut_inhibit_manager.ok();
+        // optional as well: only used to show the cursor again after a release
+        let cursor_shape_manager: Option<WpCursorShapeManagerV1> =
+            global_list.bind(&qh, 1..=1, ()).ok();
 
         let mut state = State {
             active_positions: Default::default(),
@@ -323,6 +374,7 @@ impl LayerShellInputCapture {
                 pointer_constraints,
                 relative_pointer_manager,
                 shortcut_inhibit_manager,
+                cursor_shape_manager,
                 xdg_output_manager,
             },
             pointer_lock: None,
@@ -330,11 +382,14 @@ impl LayerShellInputCapture {
             shortcut_inhibitor: None,
             active_windows: Vec::new(),
             focused: None,
+            hover: None,
             qh,
             read_guard: None,
             pending_events: VecDeque::new(),
             outputs: vec![],
             scroll_discrete_pending: false,
+            last_surface_x: 0.0,
+            last_surface_y: 0.0,
         };
 
         for global in state.global_list.contents().clone_list() {
@@ -377,11 +432,11 @@ impl LayerShellInputCapture {
 
 impl State {
     fn update_output_info(&mut self, name: u32) {
-        let output = self
-            .outputs
-            .iter_mut()
-            .find(|o| o.global.name == name)
-            .expect("output not found");
+        // the output may already have been removed while its events were queued
+        let Some(output) = self.outputs.iter_mut().find(|o| o.global.name == name) else {
+            log::debug!("ignoring info update for removed output {name}");
+            return;
+        };
         if output.has_xdg_info {
             output.info.replace(output.pending_info.clone());
             self.update_windows();
@@ -397,11 +452,13 @@ impl State {
                 &self.qh,
                 global.name,
             );
-            self.globals
-                .xdg_output_manager
-                .get_xdg_output(&wl_output, &self.qh, global.name);
+            let xdg_output =
+                self.globals
+                    .xdg_output_manager
+                    .get_xdg_output(&wl_output, &self.qh, global.name);
             self.outputs.push(Output {
                 wl_output,
+                xdg_output,
                 global,
                 info: None,
                 has_xdg_info: false,
@@ -414,6 +471,7 @@ impl State {
         self.outputs.retain(|o| {
             if o.global.name == name {
                 log::debug!("{o} (global {:?}) removed", o.global);
+                o.xdg_output.destroy();
                 o.wl_output.release();
                 false
             } else {
@@ -440,17 +498,21 @@ impl State {
             .set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
         window.surface.commit();
 
-        // lock pointer
-        if self.pointer_lock.is_none() {
-            self.pointer_lock = Some(self.globals.pointer_constraints.lock_pointer(
-                surface,
-                pointer,
-                None,
-                Lifetime::Persistent,
-                qh,
-                (),
-            ));
+        // lock pointer. A lock left over from an earlier grab is replaced: the
+        // compositor may have deactivated it in the meantime (Hyprland does
+        // so once the virtual pointer it was locking goes away), and an
+        // inactive lock does not hold the pointer.
+        if let Some(stale) = self.pointer_lock.take() {
+            stale.destroy();
         }
+        self.pointer_lock = Some(self.globals.pointer_constraints.lock_pointer(
+            surface,
+            pointer,
+            None,
+            Lifetime::Persistent,
+            qh,
+            (),
+        ));
 
         // request relative input
         if self.rel_pointer.is_none() {
@@ -477,9 +539,27 @@ impl State {
     fn ungrab(&mut self) {
         // get focused client
         let window = match self.focused.as_ref() {
-            Some(focused) => focused,
+            Some(focused) => focused.clone(),
             None => return,
         };
+
+        // Deposit the pointer just inside the screen so it is not left
+        // sitting on the 1px barrier. Otherwise the next push against
+        // the same edge does not generate a new wl_pointer.enter until
+        // the pointer first leaves the surface. The hint is
+        // double-buffered and must be committed before the lock is
+        // destroyed.
+        if let Some(pointer_lock) = &self.pointer_lock {
+            const INSET: f64 = 40.0;
+            let (hx, hy) = match window.pos {
+                Position::Top => (self.last_surface_x, INSET),
+                Position::Bottom => (self.last_surface_x, -INSET),
+                Position::Left => (INSET, self.last_surface_y),
+                Position::Right => (-INSET, self.last_surface_y),
+            };
+            pointer_lock.set_cursor_position_hint(hx, hy);
+            window.surface.commit();
+        }
 
         // ungrab surface
         window
@@ -493,10 +573,10 @@ impl State {
             self.pointer_lock = None;
         }
 
-        // destroy relative input
-        if let Some(rel_pointer) = &self.rel_pointer {
-            rel_pointer.destroy();
-            self.rel_pointer = None;
+        // relative input stays while the pointer is on the strip: it tells
+        // when the pointer is pushed against the edge again (see `Hover`)
+        if self.hover.is_none() {
+            self.destroy_relative_pointer();
         }
 
         // destroy shortcut inhibitor
@@ -504,6 +584,50 @@ impl State {
             shortcut_inhibitor.destroy();
             self.shortcut_inhibitor = None;
         }
+
+        // the pointer is still on the strip, where `grab` hid the cursor:
+        // show it again, nothing else would until it leaves the strip
+        if let (Some(hover), Some(pointer), Some(manager)) = (
+            &self.hover,
+            &self.pointer,
+            &self.globals.cursor_shape_manager,
+        ) {
+            let device = manager.get_pointer(pointer, &self.qh, ());
+            device.set_shape(hover.serial, Shape::Default);
+            device.destroy();
+        }
+    }
+
+    fn destroy_relative_pointer(&mut self) {
+        if let Some(rel_pointer) = self.rel_pointer.take() {
+            rel_pointer.destroy();
+        }
+    }
+
+    /// a relative motion while the pointer rests on the strip, not grabbed
+    fn hover_motion(&mut self, dx: f64, dy: f64) {
+        let Some(hover) = self.hover.as_mut() else {
+            return;
+        };
+        let recently = hover
+            .last_capture
+            .is_some_and(|t| t.elapsed() < STRIP_RECAPTURE_INTERVAL);
+        if recently || !pushes_against_edge(hover.pos, dx, dy) {
+            return;
+        }
+        hover.last_capture = Some(Instant::now());
+        let (surface, serial, pos) = (hover.surface.clone(), hover.serial, hover.pos);
+        let Some(window) = self.active_windows.iter().find(|w| w.surface == surface) else {
+            return;
+        };
+        let Some(pointer) = self.pointer.clone() else {
+            return;
+        };
+        log::debug!("pointer pushed against the edge @ {pos}: capturing");
+        self.focused = Some(window.clone());
+        let qh = self.qh.clone();
+        self.grab(&surface, &pointer, serial, &qh);
+        self.pending_events.push_back((pos, CaptureEvent::Begin));
     }
 
     fn add_client(&mut self, pos: Position) {
@@ -721,12 +845,20 @@ impl Dispatch<WlPointer, ()> for State {
             wl_pointer::Event::Enter {
                 serial,
                 surface,
-                surface_x: _,
-                surface_y: _,
+                surface_x,
+                surface_y,
             } => {
+                app.last_surface_x = surface_x;
+                app.last_surface_y = surface_y;
                 // get client corresponding to the focused surface
                 {
                     if let Some(window) = app.active_windows.iter().find(|w| w.surface == surface) {
+                        app.hover = Some(Hover {
+                            surface: surface.clone(),
+                            serial,
+                            pos: window.pos,
+                            last_capture: None,
+                        });
                         app.focused = Some(window.clone());
                         app.grab(&surface, pointer, serial, qh);
                     } else {
@@ -742,6 +874,8 @@ impl Dispatch<WlPointer, ()> for State {
                 app.pending_events.push_back((pos, CaptureEvent::Begin));
             }
             wl_pointer::Event::Leave { .. } => {
+                app.hover = None;
+                app.destroy_relative_pointer();
                 /* There are rare cases, where when a window is opened in
                  * just the wrong moment, the pointer is released, while
                  * still grabbed.
@@ -878,6 +1012,10 @@ impl Dispatch<ZwpRelativePointerV1, ()> for State {
             ..
         } = event
         {
+            if app.pointer_lock.is_none() {
+                app.hover_motion(dx, dy);
+                return;
+            }
             if let Some(window) = &app.focused {
                 let time = ((((utime_hi as u64) << 32) | utime_lo as u64) / 1000) as u32;
                 app.pending_events.push_back((
@@ -954,11 +1092,11 @@ impl Dispatch<ZxdgOutputV1, u32> for State {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        let output = state
-            .outputs
-            .iter_mut()
-            .find(|o| o.global.name == *name)
-            .expect("output");
+        // events can still arrive for an output whose global was just removed
+        let Some(output) = state.outputs.iter_mut().find(|o| o.global.name == *name) else {
+            log::debug!("ignoring xdg_output event for removed output {name}");
+            return;
+        };
 
         log::debug!("xdg_output {name} - {event:?}");
         match event {
@@ -1019,3 +1157,22 @@ delegate_noop!(State: ignore wl_buffer::WlBuffer);
 delegate_noop!(State: ignore WlSurface);
 delegate_noop!(State: ignore ZwpKeyboardShortcutsInhibitorV1);
 delegate_noop!(State: ignore ZwpLockedPointerV1);
+delegate_noop!(State: WpCursorShapeManagerV1);
+delegate_noop!(State: ignore WpCursorShapeDeviceV1);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_motion_towards_the_edge_pushes() {
+        assert!(pushes_against_edge(Position::Right, 0.5, 0.));
+        assert!(!pushes_against_edge(Position::Right, -0.5, 0.));
+        assert!(!pushes_against_edge(Position::Right, 0., 3.));
+        assert!(pushes_against_edge(Position::Left, -1., 2.));
+        assert!(!pushes_against_edge(Position::Left, 1., 0.));
+        assert!(pushes_against_edge(Position::Top, 0., -1.));
+        assert!(pushes_against_edge(Position::Bottom, 0., 1.));
+        assert!(!pushes_against_edge(Position::Bottom, 4., 0.));
+    }
+}

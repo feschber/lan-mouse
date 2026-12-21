@@ -1,5 +1,6 @@
 use std::{
     cell::{Cell, RefCell},
+    collections::VecDeque,
     rc::Rc,
     time::{Duration, Instant},
 };
@@ -88,7 +89,9 @@ impl Capture {
             event_tx,
             request_rx,
             release_bind: Rc::new(RefCell::new(release_bind)),
+            released_at: None,
             state: Default::default(),
+            pending_input: Default::default(),
         };
         let task = spawn_local(capture_task.run());
         Self {
@@ -171,9 +174,22 @@ struct CaptureTask {
     conn: LanMouseConnection,
     event_tx: Sender<ICaptureEvent>,
     release_bind: Rc<RefCell<Vec<scancode::Linux>>>,
+    released_at: Option<Instant>,
     request_rx: Receiver<CaptureRequest>,
     state: State,
+    /// input captured while waiting for the peer to acknowledge `Enter`,
+    /// sent as soon as the `Ack` arrives
+    pending_input: VecDeque<Event>,
 }
+
+/// After control is handed over, the cursor rests on the edge it just
+/// crossed, so any jitter would hit the barrier and bounce control straight
+/// back. Barrier hits within this time after a release are ignored.
+const HANDOVER_GRACE: Duration = Duration::from_millis(300);
+
+/// upper bound for [`CaptureTask::pending_input`]: a few seconds of mouse
+/// motion at 1000 Hz would be far more than a sane round trip
+const MAX_PENDING_INPUT: usize = 2048;
 
 impl CaptureTask {
     fn add_capture(&mut self, handle: CaptureHandle, pos: Position, capture_type: CaptureType) {
@@ -207,7 +223,7 @@ impl CaptureTask {
     }
 
     async fn run(mut self) {
-        loop {
+        'run: loop {
             if let Err(e) = self.do_capture().await {
                 log::warn!("input capture exited: {e}");
             }
@@ -222,10 +238,11 @@ impl CaptureTask {
                             self.release_bind.borrow_mut().clone_from(&bind);
                         }
                     },
-                    _ = self.cancellation_token.cancelled() => return,
+                    _ = self.cancellation_token.cancelled() => break 'run,
                 }
             }
         }
+        self.conn.terminate().await;
     }
 
     async fn do_capture(&mut self) -> Result<(), InputCaptureError> {
@@ -289,8 +306,11 @@ impl CaptureTask {
                     match event {
                         // connection acknowlegded => set state to Sending
                         ProtoEvent::Ack(_) => {
-                            log::info!("client {handle} acknowledged the connection!");
-                            self.state = State::Sending;
+                            if self.state == State::WaitingForAck {
+                                log::info!("client {handle} acknowledged the connection!");
+                                self.state = State::Sending;
+                                self.flush_pending_input(capture, handle).await?;
+                            }
                         }
                         // client disconnected
                         ProtoEvent::Leave(_) => {
@@ -344,6 +364,15 @@ impl CaptureTask {
             return self.release_capture(capture).await;
         }
 
+        if Some(handle) != self.active_client
+            && self
+                .released_at
+                .is_some_and(|t| t.elapsed() < HANDOVER_GRACE)
+        {
+            log::debug!("releasing capture: within handover grace period");
+            return capture.release().await;
+        }
+
         if event == CaptureEvent::Begin {
             self.event_tx
                 .send(ICaptureEvent::CaptureBegin(handle))
@@ -365,6 +394,7 @@ impl CaptureTask {
         // activated a new client
         if event == CaptureEvent::Begin && Some(handle) != self.active_client {
             self.state = State::WaitingForAck;
+            self.pending_input.clear();
             self.active_client.replace(handle);
             self.event_tx
                 .send(ICaptureEvent::ClientEntered(handle))
@@ -376,8 +406,17 @@ impl CaptureTask {
         let event = match event {
             CaptureEvent::Begin => ProtoEvent::Enter(opposite_pos),
             CaptureEvent::Input(e) => match self.state {
-                // connection not acknowledged, repeat `Enter` event
-                State::WaitingForAck => ProtoEvent::Enter(opposite_pos),
+                // connection not acknowledged: repeat the `Enter` event and keep
+                // the input for when the `Ack` arrives. Dropping it made the
+                // cursor stall for a whole round trip (tens of ms on Wi-Fi)
+                // right after crossing, and lost clicks and keys typed then.
+                State::WaitingForAck => {
+                    if self.pending_input.len() == MAX_PENDING_INPUT {
+                        self.pending_input.pop_front();
+                    }
+                    self.pending_input.push_back(e);
+                    ProtoEvent::Enter(opposite_pos)
+                }
                 State::Sending => ProtoEvent::Input(e),
             },
         };
@@ -394,7 +433,31 @@ impl CaptureTask {
         Ok(())
     }
 
+    /// send the input held back while waiting for the `Ack`
+    async fn flush_pending_input(
+        &mut self,
+        capture: &mut InputCapture,
+        handle: CaptureHandle,
+    ) -> Result<(), CaptureError> {
+        if !self.pending_input.is_empty() {
+            log::debug!(
+                "sending {} events captured before the ack",
+                self.pending_input.len()
+            );
+        }
+        while let Some(e) = self.pending_input.pop_front() {
+            if let Err(e) = self.conn.send(ProtoEvent::Input(e), handle).await {
+                log::warn!("releasing capture: {e}");
+                return self.release_capture(capture).await;
+            }
+        }
+        Ok(())
+    }
+
     async fn release_capture(&mut self, capture: &mut InputCapture) -> Result<(), CaptureError> {
+        self.released_at = Some(Instant::now());
+
+        self.pending_input.clear();
         // If we have an active client, notify them we're leaving
         if let Some(handle) = self.active_client.take() {
             // Surface the leave to the service layer so it can fire
@@ -413,7 +476,7 @@ impl CaptureTask {
             // flips to passthrough and never reach the peer. The peer
             // then runs every subsequent keystroke through those held
             // mods until its watchdog times out (1+ s) or our Leave
-            // arrives — and Leave can be lost over UDP/DTLS.
+            // arrives РІР‚вЂќ and Leave can be lost over UDP/DTLS.
             for key in capture.take_pressed_keys() {
                 let key_up = ProtoEvent::Input(Event::Keyboard(KeyboardEvent::Key {
                     time: 0,

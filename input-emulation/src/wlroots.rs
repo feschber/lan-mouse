@@ -38,7 +38,7 @@ use super::error::WaylandBindError;
 struct State {
     keymap: Option<(u32, OwnedFd, u32)>,
     /// shared by all clients, so the keymap fd is sent once instead of once per client
-    keyboard: Option<Vk>,
+    keyboard: Option<VirtualKeyboard>,
     input_for_client: HashMap<EmulationHandle, VirtualInput>,
     seat: wl_seat::WlSeat,
     qh: QueueHandle<Self>,
@@ -108,6 +108,10 @@ impl State {
                     panic!("no keymap");
                 };
                 keyboard.keymap(*format, fd.as_fd(), *size);
+                let keyboard = VirtualKeyboard {
+                    keyboard,
+                    sent_modifiers: Arc::new(Mutex::new(Modifiers::default())),
+                };
                 self.keyboard = Some(keyboard.clone());
                 keyboard
             }
@@ -185,9 +189,56 @@ impl Emulation for WlrootsEmulation {
     }
 }
 
+/// modifier state as sent with `zwp_virtual_keyboard_v1.modifiers`
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Modifiers {
+    depressed: u32,
+    latched: u32,
+    locked: u32,
+    group: u32,
+}
+
+/// The virtual keyboard shared by all clients, with the modifier state last
+/// sent through it (a new virtual keyboard has none).
+#[derive(Clone)]
+struct VirtualKeyboard {
+    keyboard: Vk,
+    sent_modifiers: Arc<Mutex<Modifiers>>,
+}
+
+impl VirtualKeyboard {
+    fn key(&self, time: u32, key: u32, state: u32) {
+        self.keyboard.key(time, key, state);
+    }
+
+    /// Sends the modifier state, unless it is the one sent last.
+    ///
+    /// Hyprland makes a keyboard that reports modifiers the active keyboard
+    /// even when they did not change, and switching the active keyboard
+    /// replaces the keyboard of an input capture session. A session doing so
+    /// mid capture stops getting keys until the next capture (and a peer
+    /// releasing its capture always resets the modifiers here, right when the
+    /// local capture begins).
+    fn modifiers(&self, modifiers: Modifiers) {
+        if let Ok(mut sent) = self.sent_modifiers.lock() {
+            if *sent == modifiers {
+                return;
+            }
+            *sent = modifiers;
+        }
+        let Modifiers {
+            depressed,
+            latched,
+            locked,
+            group,
+        } = modifiers;
+        self.keyboard.modifiers(depressed, latched, locked, group);
+    }
+}
+
 struct VirtualInput {
     pointer: Vp,
-    keyboard: Vk,
+    keyboard: VirtualKeyboard,
     modifiers: Arc<Mutex<XMods>>,
 }
 
@@ -230,12 +281,12 @@ impl VirtualInput {
                     if let Ok(mut mods) = self.modifiers.lock() {
                         if mods.update_by_key_event(key, state) {
                             log::trace!("Key triggers modifier change: {mods:?}");
-                            self.keyboard.modifiers(
-                                mods.mask_pressed().bits(),
-                                0,
-                                mods.mask_locks().bits(),
-                                0,
-                            );
+                            self.keyboard.modifiers(Modifiers {
+                                depressed: mods.mask_pressed().bits(),
+                                latched: 0,
+                                locked: mods.mask_locks().bits(),
+                                group: 0,
+                            });
                         }
                     }
                 }
@@ -249,8 +300,12 @@ impl VirtualInput {
                     if let Ok(mut mods) = self.modifiers.lock() {
                         mods.update_by_mods_event(e);
                     }
-                    self.keyboard
-                        .modifiers(mods_depressed, mods_latched, mods_locked, group);
+                    self.keyboard.modifiers(Modifiers {
+                        depressed: mods_depressed,
+                        latched: mods_latched,
+                        locked: mods_locked,
+                        group,
+                    });
                 }
             },
         }

@@ -2,7 +2,7 @@ use crate::config::local_commit;
 use crate::listen::{LanMouseListener, ListenEvent, ListenerCreationError};
 use futures::StreamExt;
 use input_emulation::{EmulationHandle, InputEmulation, InputEmulationError};
-use input_event::Event;
+use input_event::{Event, PointerEvent};
 use lan_mouse_proto::{Position, ProtoEvent};
 use local_channel::mpsc::{Receiver, Sender, channel};
 use std::{
@@ -151,9 +151,25 @@ impl ListenTask {
                             ProtoEvent::Enter(pos) => {
                                 if let Some(fingerprint) = self.listener.get_certificate_fingerprint(addr).await {
                                     log::info!("releasing capture: {addr} entered this device");
+                                    // Record Entered *before* ReleaseNotify so the
+                                    // return-barrier grace period starts before
+                                    // ungrab can re-emit wl_pointer.enter.
+                                    self.event_tx.send(EmulationEvent::Entered{addr, pos: to_ipc_pos(pos), fingerprint}).expect("channel closed");
                                     self.event_tx.send(EmulationEvent::ReleaseNotify).expect("channel closed");
                                     self.listener.reply(addr, ProtoEvent::Ack(0)).await;
-                                    self.event_tx.send(EmulationEvent::Entered{addr, pos: to_ipc_pos(pos), fingerprint}).expect("channel closed");
+                                    // Nudge the pointer inward off the 1px return
+                                    // barrier so a later jitter does not bounce
+                                    // the peer after the grace period.
+                                    let (dx, dy) = match pos {
+                                        Position::Bottom => (0.0, -32.0),
+                                        Position::Top => (0.0, 32.0),
+                                        Position::Left => (32.0, 0.0),
+                                        Position::Right => (-32.0, 0.0),
+                                    };
+                                    self.emulation_proxy.consume(
+                                        Event::Pointer(PointerEvent::Motion { time: 0, dx, dy }),
+                                        addr,
+                                    );
                                 }
                             }
                             ProtoEvent::Leave(_) => {
@@ -162,25 +178,21 @@ impl ListenTask {
                             }
                             ProtoEvent::Input(event) => self.emulation_proxy.consume(event, addr),
                             ProtoEvent::Ping => self.listener.reply(addr, ProtoEvent::Pong(self.emulation_proxy.emulation_active.get())).await,
-                            // Peer's version handshake. Echo our own
-                            // commit back so the peer's connect-side
-                            // receive_loop populates its `peer_commit`,
-                            // AND publish a PeerHello upward so our
-                            // service can populate ours from the listen
-                            // side too — the connect side is the primary
-                            // path, but if the outbound direction is
-                            // broken (one-way setup, NAT, peer's TCP
-                            // listener down) the version display would
-                            // otherwise silently say "unknown" while
-                            // the peer is in fact happily talking to us.
+                            // Peer's version handshake reply (or proactive Hello
+                            // from an older main build). We already sent our own
+                            // Hello on Accept, so record the peer's commit without
+                            // echoing again.
                             ProtoEvent::Hello { commit } => {
-                                self.listener.reply(addr, ProtoEvent::Hello { commit: local_commit() }).await;
                                 self.event_tx.send(EmulationEvent::PeerHello { addr, commit }).expect("channel closed");
                             }
                             _ => {}
                         }
                     }
                     Some(ListenEvent::Accept { addr, fingerprint }) => {
+                        // Initiate the version handshake from the listen side: v0.11.0
+                        // connect-side receive_loop silently skips unknown EventType::Hello,
+                        // whereas v0.11.0 listeners would drop the connection (#559).
+                        self.listener.reply(addr, ProtoEvent::Hello { commit: local_commit() }).await;
                         self.event_tx.send(EmulationEvent::Connected { addr, fingerprint }).expect("channel closed");
                     }
                     Some(ListenEvent::Rejected { fingerprint }) => {

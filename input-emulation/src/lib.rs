@@ -4,7 +4,7 @@ use std::{
     fmt::Display,
 };
 
-use input_event::{Event, KeyboardEvent};
+use input_event::{Event, KeyboardEvent, PointerEvent};
 
 pub use self::error::{EmulationCreationError, EmulationError, InputEmulationError};
 
@@ -72,7 +72,61 @@ impl Display for Backend {
 pub struct InputEmulation {
     emulation: Box<dyn Emulation>,
     handles: HashSet<EmulationHandle>,
-    pressed_keys: HashMap<EmulationHandle, HashSet<u32>>,
+    pressed: HashMap<EmulationHandle, Pressed>,
+}
+
+/// Keys and pointer buttons a peer currently holds down on this device.
+///
+/// Everything recorded here is released when the peer leaves, so input
+/// pressed remotely cannot stay held after control returns to the peer.
+#[derive(Default)]
+struct Pressed {
+    keys: HashSet<u32>,
+    buttons: HashSet<u32>,
+}
+
+impl Pressed {
+    /// Records a key or button transition and returns whether it changes the
+    /// held state, filtering duplicate presses and releases. Other events pass.
+    fn record(&mut self, event: &Event) -> bool {
+        let (held, code, pressed) = match *event {
+            Event::Keyboard(KeyboardEvent::Key { key, state, .. }) => {
+                (&mut self.keys, key, state != 0)
+            }
+            Event::Pointer(PointerEvent::Button { button, state, .. }) => {
+                (&mut self.buttons, button, state != 0)
+            }
+            _ => return true,
+        };
+        if pressed {
+            held.insert(code)
+        } else {
+            held.remove(&code)
+        }
+    }
+
+    /// Release events for everything held.
+    fn into_releases(self) -> impl Iterator<Item = Event> {
+        let keys = self.keys.into_iter().map(|key| {
+            if let Ok(key) = input_event::scancode::Linux::try_from(key) {
+                log::warn!("releasing stuck key: {key:?}");
+            }
+            Event::Keyboard(KeyboardEvent::Key {
+                time: 0,
+                key,
+                state: 0,
+            })
+        });
+        let buttons = self.buttons.into_iter().map(|button| {
+            log::warn!("releasing stuck button: {button:#x}");
+            Event::Pointer(PointerEvent::Button {
+                time: 0,
+                button,
+                state: 0,
+            })
+        });
+        keys.chain(buttons)
+    }
 }
 
 impl InputEmulation {
@@ -95,7 +149,7 @@ impl InputEmulation {
         Ok(Self {
             emulation,
             handles: HashSet::new(),
-            pressed_keys: HashMap::new(),
+            pressed: HashMap::new(),
         })
     }
 
@@ -141,21 +195,20 @@ impl InputEmulation {
         event: Event,
         handle: EmulationHandle,
     ) -> Result<(), EmulationError> {
-        match event {
-            Event::Keyboard(KeyboardEvent::Key { key, state, .. }) => {
-                // prevent double pressed / released keys
-                if self.update_pressed_keys(handle, key, state) {
-                    self.emulation.consume(event, handle).await?;
-                }
-                Ok(())
-            }
-            _ => self.emulation.consume(event, handle).await,
+        // Every handle is created before it receives input.
+        let forward = self
+            .pressed
+            .get_mut(&handle)
+            .is_some_and(|pressed| pressed.record(&event));
+        if forward {
+            self.emulation.consume(event, handle).await?;
         }
+        Ok(())
     }
 
     pub async fn create(&mut self, handle: EmulationHandle) -> bool {
         if self.handles.insert(handle) {
-            self.pressed_keys.insert(handle, HashSet::new());
+            self.pressed.insert(handle, Pressed::default());
             self.emulation.create(handle).await;
             true
         } else {
@@ -164,9 +217,9 @@ impl InputEmulation {
     }
 
     pub async fn destroy(&mut self, handle: EmulationHandle) {
-        let _ = self.release_keys(handle).await;
+        let _ = self.release_pressed(handle).await;
         if self.handles.remove(&handle) {
-            self.pressed_keys.remove(&handle);
+            self.pressed.remove(&handle);
             self.emulation.destroy(handle).await
         }
     }
@@ -178,19 +231,11 @@ impl InputEmulation {
         self.emulation.terminate().await
     }
 
-    pub async fn release_keys(&mut self, handle: EmulationHandle) -> Result<(), EmulationError> {
-        if let Some(keys) = self.pressed_keys.get_mut(&handle) {
-            let keys = keys.drain().collect::<Vec<_>>();
-            for key in keys {
-                let event = Event::Keyboard(KeyboardEvent::Key {
-                    time: 0,
-                    key,
-                    state: 0,
-                });
+    /// Releases every key and pointer button the peer still holds down.
+    async fn release_pressed(&mut self, handle: EmulationHandle) -> Result<(), EmulationError> {
+        if let Some(pressed) = self.pressed.get_mut(&handle) {
+            for event in std::mem::take(pressed).into_releases() {
                 self.emulation.consume(event, handle).await?;
-                if let Ok(key) = input_event::scancode::Linux::try_from(key) {
-                    log::warn!("releasing stuck key: {key:?}");
-                }
             }
         }
 
@@ -205,25 +250,9 @@ impl InputEmulation {
     }
 
     pub fn has_pressed_keys(&self, handle: EmulationHandle) -> bool {
-        self.pressed_keys
+        self.pressed
             .get(&handle)
-            .is_some_and(|p| !p.is_empty())
-    }
-
-    /// update the pressed_keys for the given handle
-    /// returns whether the event should be processed
-    fn update_pressed_keys(&mut self, handle: EmulationHandle, key: u32, state: u8) -> bool {
-        let Some(pressed_keys) = self.pressed_keys.get_mut(&handle) else {
-            return false;
-        };
-
-        if state == 0 {
-            // currently pressed => can release
-            pressed_keys.remove(&key)
-        } else {
-            // currently not pressed => can press
-            pressed_keys.insert(key)
-        }
+            .is_some_and(|p| !p.keys.is_empty())
     }
 }
 
@@ -237,4 +266,78 @@ trait Emulation: Send {
     async fn create(&mut self, handle: EmulationHandle);
     async fn destroy(&mut self, handle: EmulationHandle);
     async fn terminate(&mut self);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use input_event::BTN_LEFT;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Default)]
+    struct Recorder(Arc<Mutex<Vec<Event>>>);
+
+    #[async_trait]
+    impl Emulation for Recorder {
+        async fn consume(
+            &mut self,
+            event: Event,
+            _: EmulationHandle,
+        ) -> Result<(), EmulationError> {
+            self.0.lock().unwrap().push(event);
+            Ok(())
+        }
+        async fn create(&mut self, _: EmulationHandle) {}
+        async fn destroy(&mut self, _: EmulationHandle) {}
+        async fn terminate(&mut self) {}
+    }
+
+    fn button(state: u32) -> Event {
+        Event::Pointer(PointerEvent::Button {
+            time: 0,
+            button: BTN_LEFT,
+            state,
+        })
+    }
+
+    fn emulation() -> (InputEmulation, Arc<Mutex<Vec<Event>>>) {
+        let recorder = Recorder::default();
+        let events = recorder.0.clone();
+        let emulation = InputEmulation {
+            emulation: Box::new(recorder),
+            handles: HashSet::new(),
+            pressed: HashMap::new(),
+        };
+        (emulation, events)
+    }
+
+    fn buttons(events: &Mutex<Vec<Event>>) -> Vec<Event> {
+        events
+            .lock()
+            .unwrap()
+            .iter()
+            .copied()
+            .filter(|e| matches!(e, Event::Pointer(PointerEvent::Button { .. })))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn held_button_is_released_when_the_peer_leaves() {
+        let (mut emulation, events) = emulation();
+        emulation.create(0).await;
+        emulation.consume(button(1), 0).await.unwrap();
+        emulation.destroy(0).await;
+        assert_eq!(buttons(&events), [button(1), button(0)]);
+    }
+
+    #[tokio::test]
+    async fn released_button_is_not_released_again() {
+        let (mut emulation, events) = emulation();
+        emulation.create(0).await;
+        emulation.consume(button(1), 0).await.unwrap();
+        emulation.consume(button(0), 0).await.unwrap();
+        emulation.consume(button(0), 0).await.unwrap();
+        emulation.destroy(0).await;
+        assert_eq!(buttons(&events), [button(1), button(0)]);
+    }
 }
