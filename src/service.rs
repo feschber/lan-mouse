@@ -214,6 +214,12 @@ impl Service {
             self.activate_client(handle);
         }
 
+        #[cfg(windows)]
+        let close_requested = crate::close_request::listen()?;
+        // other systems send signals
+        #[cfg(not(windows))]
+        let close_requested = CancellationToken::new();
+
         loop {
             tokio::select! {
                 request = self.frontend_listener.next() => self.handle_frontend_request(request),
@@ -223,6 +229,10 @@ impl Service {
                 event = self.resolver.event() => self.handle_resolver_event(event),
                 _ = self.config.changed() => self.handle_config_change(),
                 r = signal::ctrl_c() => break r.expect("failed to wait for CTRL+C"),
+                _ = close_requested.cancelled() => {
+                    log::info!("asked to exit by the system");
+                    break;
+                }
             }
         }
 
