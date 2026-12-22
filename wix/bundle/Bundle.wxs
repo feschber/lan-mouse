@@ -2,6 +2,11 @@
     xmlns:bal="http://wixtoolset.org/schemas/v4/wxs/bal"
     xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
 
+    <!-- Must be at least as new as the MSVC toolset Lan Mouse and GTK are built with,
+         which `cargo xtask bundle-windows` checks. When changing it, also update
+         Hash, Size and DownloadUrl of the payload below. -->
+    <?define VcRedistVersion = "14.52.37025.0" ?>
+
     <Bundle
         Name="Lan Mouse"
         Version="$(LanMouseVersion)"
@@ -25,25 +30,24 @@
             Bitness="always64" />
 
         <Chain>
-            <!-- Must be at least as new as the MSVC toolset Lan Mouse and GTK are built with. -->
             <ExePackage
                 Id="VC_REDIST_X64"
-                DisplayName="Microsoft Visual C++ v14 Redistributable (x64) - 14.52.37025"
+                DisplayName="Microsoft Visual C++ v14 Redistributable (x64) - $(VcRedistVersion)"
                 PerMachine="yes"
                 Permanent="yes"
                 Protocol="burn"
                 InstallCondition="VersionNT64"
-                DetectCondition="VCRUNTIME_X64_VER &gt;= v14.52.37025.0"
+                DetectCondition="VCRUNTIME_X64_VER &gt;= v$(VcRedistVersion)"
                 InstallArguments="/install /quiet /norestart"
                 RepairArguments="/repair /quiet /norestart"
                 UninstallArguments="/uninstall /quiet /norestart">
                 <ExePackagePayload
                     Name="VC_redist.x64.exe"
-                    ProductName="Microsoft Visual C++ v14 Redistributable (x64) - 14.52.37025"
-                    Description="Microsoft Visual C++ v14 Redistributable (x64) - 14.52.37025"
+                    ProductName="Microsoft Visual C++ v14 Redistributable (x64) - $(VcRedistVersion)"
+                    Description="Microsoft Visual C++ v14 Redistributable (x64) - $(VcRedistVersion)"
                     Hash="F4CABA86CF681A2CA4F445F4EF6027FFC2F90E6DC31B97373A69C1141BE7BAFD1396A016418CCF7B433F61A7F43051D4123C62011F05B7BC931D02C9C2A94105"
                     Size="18863152"
-                    Version="14.52.37025.0"
+                    Version="$(VcRedistVersion)"
                     DownloadUrl="https://download.visualstudio.microsoft.com/download/pr/c5d455ba-0384-409f-a5c4-c8faba4b0205/7ACA0477C32519E54D888102ECF02495C8C05F83D61858A73BF75958DDC29835/VC_redist.x64.exe" />
             </ExePackage>
             <MsiPackage SourceFile="$(MsiFile)" Compressed="yes"/>

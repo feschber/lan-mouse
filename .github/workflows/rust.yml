@@ -98,7 +98,7 @@ jobs:
           name: lan-mouse-windows-installers
           path: |
             target/release/bundle/windows/en-US/LanMouse.msi
-            target/release/bundle/windows/Bundle.exe
+            target/release/bundle/windows/lan-mouse-setup-x86_64.exe
           if-no-files-found: error
 
       - name: cargo check
