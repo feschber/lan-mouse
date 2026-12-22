@@ -221,7 +221,7 @@ The `pre-commit` script runs `cargo fmt --all` (and fails if files were modified
 # Install dependencies
 brew install libadwaita pkg-config
 cargo install --locked cargo-bundle
-# Create the .app bundle: renders the icon, runs `cargo bundle`, then copies
+# Create the .app bundle: generates the icon, runs `cargo bundle`, then copies
 # all dynamic libraries into the bundle and updates it to find them there.
 # Pass --release for a release build.
 cargo xtask bundle-macos
