@@ -1,11 +1,11 @@
-//! Renders the macOS app icon (`.icns`) and the menu bar template image from
-//! the application SVG, without any external tools.
+//! Generates the macOS app icon and the menu bar template image from the
+//! application SVG, without any external tools.
 
 use std::{fs, path::Path};
 
 use anyhow::{Context, Result, anyhow};
 use resvg::{
-    tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, Transform},
+    tiny_skia::{Pixmap, Transform},
     usvg,
 };
 
@@ -22,38 +22,18 @@ const RADIUS: f32 = 185.0;
 /// Edge length of the menu bar template image (22pt @2x).
 const MENUBAR_SIZE: u32 = 44;
 
-/// The images that make up the `.icns` file: OSType and pixel size.
-const ICNS_ENTRIES: &[(&[u8; 4], u32)] = &[
-    (b"icp4", 16),
-    (b"ic11", 32),
-    (b"icp5", 32),
-    (b"ic12", 64),
-    (b"ic07", 128),
-    (b"ic13", 256),
-    (b"ic08", 256),
-    (b"ic14", 512),
-    (b"ic09", 512),
-    (b"ic10", 1024),
-];
+/// Writes the macOS icon to `out` and, next to it, `menubar-template.png`.
+/// cargo-bundle converts the icon to `.icns`.
+pub fn make(svg: &Path, out: &Path) -> Result<()> {
+    let source = fs::read_to_string(svg).with_context(|| format!("reading {}", svg.display()))?;
+    let tree = parse_svg(&source).with_context(|| format!("parsing {}", svg.display()))?;
 
-/// Writes `icns` and, next to it, `menubar-template.png`.
-pub fn make(svg: &Path, icns: &Path) -> Result<()> {
-    let tree = load_svg(svg)?;
-
-    let mut entries = Vec::with_capacity(ICNS_ENTRIES.len());
-    for &(kind, size) in ICNS_ENTRIES {
-        let png = render_icon(&tree, size)?
-            .encode_png()
-            .context("encoding icon PNG")?;
-        entries.push((kind, png));
-    }
-
-    let out_dir = icns.parent().unwrap_or(Path::new("."));
+    let out_dir = out.parent().unwrap_or(Path::new("."));
     fs::create_dir_all(out_dir).with_context(|| format!("creating {}", out_dir.display()))?;
 
-    fs::write(icns, encode_icns(&entries))
-        .with_context(|| format!("writing {}", icns.display()))?;
-    println!("Wrote {}", icns.display());
+    fs::write(out, macos_svg(&source, &tree)?)
+        .with_context(|| format!("writing {}", out.display()))?;
+    println!("Wrote {}", out.display());
 
     let menubar = out_dir.join("menubar-template.png");
     let png = render_menubar_template(&tree)?
@@ -65,59 +45,54 @@ pub fn make(svg: &Path, icns: &Path) -> Result<()> {
     Ok(())
 }
 
-fn load_svg(svg: &Path) -> Result<usvg::Tree> {
-    let data = fs::read(svg).with_context(|| format!("reading {}", svg.display()))?;
-    let options = usvg::Options {
-        resources_dir: svg.parent().map(Path::to_path_buf),
-        ..Default::default()
-    };
-    usvg::Tree::from_data(&data, &options, &Default::default())
-        .with_context(|| format!("parsing {}", svg.display()))
+fn parse_svg(source: &str) -> Result<usvg::Tree> {
+    Ok(usvg::Tree::from_str(
+        source,
+        &Default::default(),
+        &Default::default(),
+    )?)
 }
 
-fn new_pixmap(size: u32) -> Result<Pixmap> {
-    Pixmap::new(size, size).ok_or_else(|| anyhow!("invalid pixmap size {size}"))
-}
-
-/// Transform that fits the SVG into a `size` square at (`x`, `y`), keeping
-/// its aspect ratio and centering it.
-fn fit(tree: &usvg::Tree, x: f32, y: f32, size: f32) -> Transform {
+/// Scale and offsets that fit the SVG into a `size` square at (`origin`,
+/// `origin`), keeping its aspect ratio and centering it.
+fn fit(tree: &usvg::Tree, origin: f32, size: f32) -> (f32, f32, f32) {
     let svg = tree.size();
     let scale = (size / svg.width()).min(size / svg.height());
-    let dx = x + (size - svg.width() * scale) / 2.0;
-    let dy = y + (size - svg.height() * scale) / 2.0;
-    Transform::from_scale(scale, scale).post_translate(dx, dy)
+    let dx = origin + (size - svg.width() * scale) / 2.0;
+    let dy = origin + (size - svg.height() * scale) / 2.0;
+    (scale, dx, dy)
 }
 
-/// Renders the full icon at `size` pixels. Every size is rendered from the
-/// vector sources rather than downscaled from a master, so all sizes share
-/// the same squircle proportions.
-fn render_icon(tree: &usvg::Tree, size: u32) -> Result<Pixmap> {
-    let mut pixmap = new_pixmap(size)?;
-    let scale = Transform::from_scale(size as f32 / CANVAS, size as f32 / CANVAS);
+/// Embeds the artwork `source` (parsed as `tree`) in an SVG that puts it on
+/// the macOS icon background.
+fn macos_svg(source: &str, tree: &usvg::Tree) -> Result<String> {
+    // The XML declaration is only allowed at the start of a document.
+    let start = source.find("<svg").context("no <svg> element")?;
+    let artwork = source[start..].trim_end();
 
-    let offset = (CANVAS - SQUIRCLE) / 2.0;
-    let background = rounded_rect(offset, offset, SQUIRCLE, SQUIRCLE, RADIUS)?;
-    let mut paint = Paint::default();
-    paint.set_color_rgba8(0xff, 0xff, 0xff, 0xff);
-    paint.anti_alias = true;
-    pixmap.fill_path(&background, &paint, FillRule::Winding, scale, None);
-
-    let offset = (CANVAS - CONTENT) / 2.0;
-    let artwork = fit(tree, offset, offset, CONTENT).post_concat(scale);
-    resvg::render(tree, artwork, &mut pixmap.as_mut());
-
-    Ok(pixmap)
+    let inset = (CANVAS - SQUIRCLE) / 2.0;
+    let (scale, dx, dy) = fit(tree, (CANVAS - CONTENT) / 2.0, CONTENT);
+    Ok(format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="{CANVAS}" height="{CANVAS}">
+<rect x="{inset}" y="{inset}" width="{SQUIRCLE}" height="{SQUIRCLE}" rx="{RADIUS}" fill="#ffffff"/>
+<g transform="translate({dx} {dy}) scale({scale})">
+{artwork}
+</g>
+</svg>
+"##
+    ))
 }
 
 /// Renders the artwork as a black silhouette, keeping only its alpha.
 /// `NSStatusBarButton` tints template images to match the menu bar in light
 /// and dark mode.
 fn render_menubar_template(tree: &usvg::Tree) -> Result<Pixmap> {
-    let mut pixmap = new_pixmap(MENUBAR_SIZE)?;
+    let mut pixmap = Pixmap::new(MENUBAR_SIZE, MENUBAR_SIZE)
+        .ok_or_else(|| anyhow!("invalid pixmap size {MENUBAR_SIZE}"))?;
+    let (scale, dx, dy) = fit(tree, 0.0, MENUBAR_SIZE as f32);
     resvg::render(
         tree,
-        fit(tree, 0.0, 0.0, MENUBAR_SIZE as f32),
+        Transform::from_scale(scale, scale).post_translate(dx, dy),
         &mut pixmap.as_mut(),
     );
     // Pixels are premultiplied, so black with any alpha is still valid.
@@ -127,94 +102,40 @@ fn render_menubar_template(tree: &usvg::Tree) -> Result<Pixmap> {
     Ok(pixmap)
 }
 
-/// A rounded rectangle, with the corners approximated by cubic Béziers.
-fn rounded_rect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Result<resvg::tiny_skia::Path> {
-    // Control point distance for a quarter circle.
-    let k = r * 0.552_284_8;
-    let (right, bottom) = (x + w, y + h);
-
-    let mut pb = PathBuilder::new();
-    pb.move_to(x + r, y);
-    pb.line_to(right - r, y);
-    pb.cubic_to(right - r + k, y, right, y + r - k, right, y + r);
-    pb.line_to(right, bottom - r);
-    pb.cubic_to(
-        right,
-        bottom - r + k,
-        right - r + k,
-        bottom,
-        right - r,
-        bottom,
-    );
-    pb.line_to(x + r, bottom);
-    pb.cubic_to(x + r - k, bottom, x, bottom - r + k, x, bottom - r);
-    pb.line_to(x, y + r);
-    pb.cubic_to(x, y + r - k, x + r - k, y, x + r, y);
-    pb.close();
-
-    pb.finish()
-        .ok_or_else(|| anyhow!("invalid rounded rectangle"))
-}
-
-/// Encodes an `.icns` container: a header followed by (type, length, PNG)
-/// entries, all lengths big-endian and including their own 8-byte header.
-fn encode_icns(entries: &[(&[u8; 4], Vec<u8>)]) -> Vec<u8> {
-    let body_len: usize = entries.iter().map(|(_, png)| png.len() + 8).sum();
-    let mut out = Vec::with_capacity(body_len + 8);
-    out.extend_from_slice(b"icns");
-    out.extend_from_slice(&icns_len(body_len + 8));
-    for (kind, png) in entries {
-        out.extend_from_slice(*kind);
-        out.extend_from_slice(&icns_len(png.len() + 8));
-        out.extend_from_slice(png);
-    }
-    out
-}
-
-fn icns_len(len: usize) -> [u8; 4] {
-    u32::try_from(len)
-        .expect("icns entries are far smaller than 4 GiB")
-        .to_be_bytes()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    const APP_SVG: &str = include_str!("../../lan-mouse-gtk/resources/de.feschber.LanMouse.svg");
+
     #[test]
-    fn icns_layout() {
-        let icns = encode_icns(&[(b"icp4", vec![1, 2, 3]), (b"ic10", vec![4])]);
+    fn macos_icon() {
+        let svg = macos_svg(APP_SVG, &parse_svg(APP_SVG).unwrap()).unwrap();
+        let tree = parse_svg(&svg).unwrap();
         assert_eq!(
-            icns,
-            [
-                b"icns".as_slice(),
-                &[0, 0, 0, 28],
-                b"icp4",
-                &[0, 0, 0, 11],
-                &[1, 2, 3],
-                b"ic10",
-                &[0, 0, 0, 9],
-                &[4],
-            ]
-            .concat()
+            (tree.size().width(), tree.size().height()),
+            (CANVAS, CANVAS)
         );
-    }
 
-    #[test]
-    fn renders_app_svg() {
-        let svg = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../lan-mouse-gtk/resources/de.feschber.LanMouse.svg");
-        let tree = load_svg(&svg).unwrap();
-
-        let icon = render_icon(&tree, 1024).unwrap();
+        let mut icon = Pixmap::new(1024, 1024).unwrap();
+        resvg::render(&tree, Transform::identity(), &mut icon.as_mut());
         let alpha = |x: u32, y: u32| icon.pixel(x, y).unwrap().alpha();
         // Transparent padding outside the squircle, opaque background inside.
         assert_eq!(alpha(50, 512), 0);
         assert_eq!(alpha(120, 512), 255);
         // Rounded corner: the squircle's bounding box corner stays empty.
         assert_eq!(alpha(101, 101), 0);
+        // The artwork is drawn on top of the background.
+        assert!(
+            icon.pixels()
+                .iter()
+                .any(|p| p.alpha() == 255 && p.red() == 0)
+        );
+    }
 
-        let menubar = render_menubar_template(&tree).unwrap();
+    #[test]
+    fn menubar_template() {
+        let menubar = render_menubar_template(&parse_svg(APP_SVG).unwrap()).unwrap();
         assert!(menubar.pixels().iter().any(|p| p.alpha() > 0));
         assert!(
             menubar

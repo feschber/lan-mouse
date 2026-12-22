@@ -13,9 +13,11 @@ use std::{
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 
-/// Where `[package.metadata.bundle]` in Cargo.toml expects the icon. This is
-/// relative to the workspace root, not to the cargo target directory.
-const ICNS: &str = "target/icon.icns";
+/// Where `[package.metadata.bundle]` in Cargo.toml expects the macOS icon. This
+/// is relative to the workspace root, not to the cargo target directory.
+/// cargo-bundle uses the first SVG that exists, so it has to be listed before
+/// the app SVG, which the Linux packages fall back to.
+const MACOS_SVG: &str = "target/icon-macos.svg";
 const SVG: &str = "lan-mouse-gtk/resources/de.feschber.LanMouse.svg";
 const APP_NAME: &str = "Lan Mouse.app";
 const EXECUTABLE: &str = "lan-mouse";
@@ -29,7 +31,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Task {
-    /// Build the macOS app bundle: render the icon, run `cargo bundle`, then
+    /// Build the macOS app bundle: generate the icon, run `cargo bundle`, then
     /// copy the libraries it links to into the bundle and sign it.
     BundleMacos {
         /// Build in release mode.
@@ -42,15 +44,15 @@ enum Task {
         #[arg(long)]
         prefix: Option<PathBuf>,
     },
-    /// Render the macOS icon (.icns) and, next to it, the menu bar template
+    /// Generate the macOS icon (.svg) and, next to it, the menu bar template
     /// image (menubar-template.png) from the app SVG.
     Icon {
-        /// The SVG to render [default: the Lan Mouse icon].
+        /// The SVG to start from [default: the Lan Mouse icon].
         #[arg(long)]
         svg: Option<PathBuf>,
-        /// The .icns file to write [default: target/icon.icns].
+        /// The macOS icon to write [default: target/icon-macos.svg].
         #[arg(long)]
-        icns: Option<PathBuf>,
+        out: Option<PathBuf>,
     },
     /// Copy the libraries an app bundle links to from a prefix (Homebrew by
     /// default) into the bundle, point the bundle at them and sign it.
@@ -72,14 +74,14 @@ fn main() -> Result<()> {
             target,
             prefix,
         } => {
-            icon::make(&root.join(SVG), &root.join(ICNS))?;
+            icon::make(&root.join(SVG), &root.join(MACOS_SVG))?;
             cargo_bundle(&root, release, target.as_deref())?;
             let exec_path = bundle_executable(&root, release, target.as_deref());
             bundle_dylibs(&exec_path, prefix.as_deref())
         }
-        Task::Icon { svg, icns } => icon::make(
+        Task::Icon { svg, out } => icon::make(
             &svg.unwrap_or_else(|| root.join(SVG)),
-            &icns.unwrap_or_else(|| root.join(ICNS)),
+            &out.unwrap_or_else(|| root.join(MACOS_SVG)),
         ),
         Task::Dylibs { prefix, exec_path } => {
             let exec_path = exec_path.unwrap_or_else(|| bundle_executable(&root, false, None));
