@@ -8,9 +8,13 @@ publish = false
 
 [dependencies]
 anyhow = "1.0"
+cargo_metadata = "0.23"
 clap = { version = "4.4.11", features = ["derive"] }
 resvg = { version = "0.51", default-features = false }
 
 # Only the macOS library bundling reads Mach-O files.
 [target.'cfg(target_os = "macos")'.dependencies]
 goblin = { version = "0.10", default-features = false, features = ["std", "mach64", "mach32"] }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+tempfile = "3"
