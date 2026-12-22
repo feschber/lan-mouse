@@ -330,8 +330,12 @@ struct EmulationTask {
 
 impl EmulationTask {
     async fn run(mut self) {
-        if let Some(ref startup) = self.notify_startup {
-            startup.cancelled().await;
+        if let Some(startup) = self.notify_startup.clone() {
+            tokio::select! {
+                _ = startup.cancelled() => {}
+                // emulation is not active yet -> other requests are ignored
+                _ = wait_for_termination(&mut self.request_rx) => return,
+            }
         }
         loop {
             if let Err(e) = self.do_emulation().await {

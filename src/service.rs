@@ -300,10 +300,10 @@ impl Service {
     }
 
     fn update_window_identifier(&self, handle: Option<lan_mouse_ipc::WindowIdentifier>) {
-        if handle.is_some() {
-            *self.capture_window_id.lock().unwrap() = to_capture_window_id(handle.clone());
-            *self.emulation_window_id.lock().unwrap() = to_emulation_window_id(handle);
-        }
+        // `None` clears a previous identifier, e.g. when the frontend window was closed
+        // and its handle is no longer valid
+        *self.capture_window_id.lock().unwrap() = to_capture_window_id(handle.clone());
+        *self.emulation_window_id.lock().unwrap() = to_emulation_window_id(handle);
         // release capture / emulation even if no identifier is available
         if let Some(ref startup) = self.notify_window_id {
             startup.cancel();

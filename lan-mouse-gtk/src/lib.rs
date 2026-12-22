@@ -343,10 +343,12 @@ fn build_ui(app: &Application, service_spawned: bool) {
     // long as the window is mapped. `unmap` is emitted when the window is hidden as well as
     // when it is destroyed (`hide` is not emitted in the latter case).
     #[cfg(wayland_window_id)]
-    window.connect_unmap(move |_| {
+    window.connect_unmap(move |window| {
         // must only be called if the handle is actually exported
         if let Some(toplevel) = exported_toplevel.take() {
             toplevel.unexport_handle();
+            // the handle is invalid from now on -> make the service forget it
+            window.request(FrontendRequest::WindowIdentifier(None));
         }
     });
     // no window identifier available on this platform -> release the service right away

@@ -216,7 +216,10 @@ impl CaptureTask {
 
     async fn run(mut self) {
         if let Some(startup) = self.notify_startup.clone() {
-            startup.cancelled().await;
+            tokio::select! {
+                _ = startup.cancelled() => {}
+                _ = self.cancellation_token.cancelled() => return,
+            }
         }
         loop {
             if let Err(e) = self.do_capture().await {
