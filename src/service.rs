@@ -692,7 +692,14 @@ impl Service {
         let Some(cmd) = cmd else { return };
         tokio::task::spawn_local(async move {
             log::info!("spawning {kind} hook for client {handle}");
-            let mut child = match Command::new("sh").arg("-c").arg(cmd.as_str()).spawn() {
+            let mut command = Command::new("sh");
+            command.arg("-c").arg(cmd.as_str());
+            // without a console to share, the shell would open its own window
+            #[cfg(windows)]
+            if !crate::logging::has_stderr() {
+                command.creation_flags(windows::Win32::System::Threading::CREATE_NO_WINDOW.0);
+            }
+            let mut child = match command.spawn() {
                 Ok(c) => c,
                 Err(e) => {
                     log::warn!("could not execute {kind} hook for client {handle}: {e}");

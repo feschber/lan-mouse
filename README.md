@@ -366,6 +366,17 @@ lan-mouse daemon
 ```
 </details>
 
+<details>
+    <summary>Logs</summary>
+
+Lan Mouse logs to the terminal it is started from. On Windows, if it is not started from a terminal
+(e.g. from the start menu), the logs are written to `%LOCALAPPDATA%\lan-mouse\logs` instead:
+`gui.log` and `daemon.log`, and `gui.old.log` and `daemon.old.log` for the previous run.
+
+The log level is set with the environment variable `LAN_MOUSE_LOG_LEVEL`
+(`error`, `warn`, `info`, `debug` or `trace`).
+</details>
+
 ## Systemd Service
 
 In order to start lan-mouse with a graphical session automatically,

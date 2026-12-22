@@ -1,3 +1,6 @@
+// Without this, Windows opens a console window next to the GUI.
+#![cfg_attr(all(windows, feature = "gtk"), windows_subsystem = "windows")]
+
 use env_logger::Env;
 use input_capture::InputCaptureError;
 use input_emulation::InputEmulationError;
@@ -39,6 +42,9 @@ enum LanMouseError {
 fn main() {
     // init logging
     let env = Env::default().filter_or("LAN_MOUSE_LOG_LEVEL", "info");
+    #[cfg(windows)]
+    lan_mouse::logging::init(env);
+    #[cfg(not(windows))]
     env_logger::init_from_env(env);
 
     if let Err(e) = run() {

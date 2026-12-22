@@ -8,4 +8,6 @@ mod dns;
 mod emulation;
 pub mod emulation_test;
 mod listen;
+#[cfg(windows)]
+pub mod logging;
 pub mod service;
