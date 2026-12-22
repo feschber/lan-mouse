@@ -15,6 +15,9 @@ use tokio::net::UnixStream;
 #[cfg(windows)]
 use tokio::net::TcpStream;
 
+/// how long to wait for the service to receive all requests
+const FINISH_TIMEOUT: Duration = Duration::from_secs(5);
+
 pub struct AsyncFrontendEventReader {
     #[cfg(unix)]
     lines_stream: LinesStream<BufReader<ReadHalf<UnixStream>>>,
@@ -66,16 +69,41 @@ pub async fn connect_async(
     } else {
         wait_for_service().await?
     };
-    #[cfg(unix)]
-    let (rx, tx): (ReadHalf<UnixStream>, WriteHalf<UnixStream>) = tokio::io::split(stream);
-    #[cfg(windows)]
-    let (rx, tx): (ReadHalf<TcpStream>, WriteHalf<TcpStream>) = tokio::io::split(stream);
+    Ok(split(stream))
+}
+
+pub(crate) fn split(
+    #[cfg(unix)] stream: UnixStream,
+    #[cfg(windows)] stream: TcpStream,
+) -> (AsyncFrontendEventReader, AsyncFrontendRequestWriter) {
+    let (rx, tx) = tokio::io::split(stream);
     let buf_reader = BufReader::new(rx);
     let lines = buf_reader.lines();
     let lines_stream = LinesStream::new(lines);
     let reader = AsyncFrontendEventReader { lines_stream };
     let writer = AsyncFrontendRequestWriter { tx };
-    Ok((reader, writer))
+    (reader, writer)
+}
+
+/// Closes the connection after the service received all requests.
+///
+/// Just dropping it while there are unread events resets the connection on
+/// windows, which discards requests the service has not read yet.
+pub async fn finish(
+    mut reader: AsyncFrontendEventReader,
+    mut writer: AsyncFrontendRequestWriter,
+) -> Result<(), ConnectionError> {
+    writer.tx.shutdown().await?;
+    let closed = async {
+        while let Some(line) = reader.lines_stream.next().await {
+            line?;
+        }
+        Ok(())
+    };
+    tokio::select! {
+        r = closed => r,
+        _ = tokio::time::sleep(FINISH_TIMEOUT) => Err(ConnectionError::Timeout),
+    }
 }
 
 /// wait for the lan-mouse socket to come online
