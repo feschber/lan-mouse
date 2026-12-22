@@ -60,11 +60,15 @@ pub fn make_windows(svg: &Path, out: &Path, logo: &Path) -> Result<()> {
 
     let out_dir = out.parent().unwrap_or(Path::new("."));
     fs::create_dir_all(out_dir).with_context(|| format!("creating {}", out_dir.display()))?;
-    let file = fs::File::create(out).with_context(|| format!("creating {}", out.display()))?;
+    let mut icon = Vec::new();
     windows_icon(&tree)?
-        .write(file)
-        .with_context(|| format!("writing {}", out.display()))?;
-    println!("Wrote {}", out.display());
+        .write(&mut icon)
+        .context("encoding icon")?;
+    // Writing it unconditionally would rebuild the executable every time.
+    if fs::read(out).ok().as_ref() != Some(&icon) {
+        fs::write(out, icon).with_context(|| format!("writing {}", out.display()))?;
+        println!("Wrote {}", out.display());
+    }
 
     let png = render(&tree, SETUP_LOGO_SIZE)?
         .encode_png()

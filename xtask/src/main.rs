@@ -21,8 +21,9 @@ use clap::{Parser, Subcommand};
 /// the app SVG, which the Linux packages fall back to.
 const MACOS_SVG: &str = "target/icon-macos.svg";
 const SVG: &str = "lan-mouse-gtk/resources/de.feschber.LanMouse.svg";
-/// The icon of the Windows installers, relative to the workspace root.
-const WINDOWS_ICO: &str = "target/icon.ico";
+/// The icon of the Windows executable and installers, relative to the workspace
+/// root. It is checked in because build.rs embeds it in the executable.
+const WINDOWS_ICO: &str = "build-aux/lan-mouse.ico";
 /// The logo in the window of the Windows setup, relative to the workspace root.
 const WINDOWS_LOGO: &str = "target/setup-logo.png";
 const APP_NAME: &str = "Lan Mouse.app";
