@@ -3,7 +3,7 @@
 		<ComponentGroup Id="LanMouseComponents" Directory="INSTALLFOLDER" Subdirectory="bin">
 			<Component Guid="{ECB52D3E-28AD-4BEC-B9DF-E01CCAB356BE}">
 				<!-- the main binary -->
-				<File Source="..\..\target\release\lan-mouse.exe"/>
+				<File Source="$(LanMouseExe)"/>
 
 				<!-- visual c runtime dll -->
 				<!--<File Source="C:\windows\system32\VCRUNTIME140.dll"/>-->
@@ -16,7 +16,7 @@
 						  Description ="Mouse and Keyboard sharing Software"
 						  Target="[INSTALLFOLDER]bin\lan-mouse.exe"
 						  WorkingDirectory="INSTALLFOLDER">
-					<Icon Id="LanMouse" SourceFile=".\icon.ico"/>
+					<Icon Id="LanMouse" SourceFile="$(IconFile)"/>
 				</Shortcut>
 				<RemoveFolder Id="ApplicationProgramsFolder" On="uninstall"/>
 				<RegistryValue

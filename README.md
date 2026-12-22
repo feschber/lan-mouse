@@ -309,6 +309,14 @@ gvsbuild build gtk4 libadwaita librsvg adwaita-icon-theme
 
 To avoid building GTK from source, it is possible to disable
 the gtk frontend (see conditional compilation).
+
+To build the installers, install the [.NET SDK](https://dot.net/download) and run
+```sh
+# Builds Lan Mouse, the .msi and a setup .exe that also installs the Visual C++
+# runtime. Pass --gtk-dir if GTK is not in C:\gtk-build\gtk\x64\release.
+cargo xtask bundle-windows --release
+```
+The installers are written to `target\release\bundle\windows`.
 </details>
 
 ## Usage

@@ -1,12 +1,13 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
-    xmlns:bal="http://wixtoolset.org/schemas/v4/wxs/bal">
+    xmlns:bal="http://wixtoolset.org/schemas/v4/wxs/bal"
+    xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
 
     <Bundle
         Name="Lan Mouse"
-        Version="0.10.0"
+        Version="$(LanMouseVersion)"
         UpgradeCode="{39A9744D-9D6E-4CD3-A84F-9E034786A7B1}"
         Compressed="no"
-        SplashScreenSourceFile="icon.ico">
+        IconSourceFile="$(IconFile)">
 
         <BootstrapperApplication>
             <bal:WixStandardBootstrapperApplication
@@ -14,29 +15,38 @@
                 Theme="hyperlinkLicense" />
         </BootstrapperApplication>
 
+        <!-- set by the redistributable, e.g. to "v14.52.37025.00"; undefined if it is not installed -->
+        <util:RegistrySearch
+            Id="VcRuntimeX64Version"
+            Variable="VCRUNTIME_X64_VER"
+            Root="HKLM"
+            Key="SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\X64"
+            Value="Version"
+            Bitness="always64" />
+
         <Chain>
-            <!-- Visual C++ 2015-2022 Redistributable (x64) - 14.40.33810 -->
+            <!-- Must be at least as new as the MSVC toolset Lan Mouse and GTK are built with. -->
             <ExePackage
                 Id="VC_REDIST_X64"
-                DisplayName="Microsoft Visual C++ 2015-2022 Redistributable (x64) - 14.40.33810"
+                DisplayName="Microsoft Visual C++ v14 Redistributable (x64) - 14.52.37025"
                 PerMachine="yes"
                 Permanent="yes"
                 Protocol="burn"
-                InstallCondition="VersionNT64 AND (ARCH_NAME = &quot;AMD64&quot;)"
-                DetectCondition="(VCRUNTIME_X64_VER &gt;= VCRUNTIME_VER) AND VersionNT64 AND (ARCH_NAME = &quot;AMD64&quot;)"
+                InstallCondition="VersionNT64"
+                DetectCondition="VCRUNTIME_X64_VER &gt;= v14.52.37025.0"
                 InstallArguments="/install /quiet /norestart"
                 RepairArguments="/repair /quiet /norestart"
                 UninstallArguments="/uninstall /quiet /norestart">
                 <ExePackagePayload
                     Name="VC_redist.x64.exe"
-                    ProductName="Microsoft Visual C++ 2015-2022 Redistributable (x64) - 14.40.33810"
-                    Description="Microsoft Visual C++ 2015-2022 Redistributable (x64) - 14.40.33810"
-                    Hash="5935B69F5138AC3FBC33813C74DA853269BA079F910936AEFA95E230C6092B92F6225BFFB594E5DD35FF29BF260E4B35F91ADEDE90FDF5F062030D8666FD0104"
-                    Size="25397512"
-                    Version="14.40.33810.0"
-                    DownloadUrl="https://download.visualstudio.microsoft.com/download/pr/1754ea58-11a6-44ab-a262-696e194ce543/3642E3F95D50CC193E4B5A0B0FFBF7FE2C08801517758B4C8AEB7105A091208A/VC_redist.x64.exe" />
+                    ProductName="Microsoft Visual C++ v14 Redistributable (x64) - 14.52.37025"
+                    Description="Microsoft Visual C++ v14 Redistributable (x64) - 14.52.37025"
+                    Hash="F4CABA86CF681A2CA4F445F4EF6027FFC2F90E6DC31B97373A69C1141BE7BAFD1396A016418CCF7B433F61A7F43051D4123C62011F05B7BC931D02C9C2A94105"
+                    Size="18863152"
+                    Version="14.52.37025.0"
+                    DownloadUrl="https://download.visualstudio.microsoft.com/download/pr/c5d455ba-0384-409f-a5c4-c8faba4b0205/7ACA0477C32519E54D888102ECF02495C8C05F83D61858A73BF75958DDC29835/VC_redist.x64.exe" />
             </ExePackage>
-            <MsiPackage SourceFile="..\lan-mouse\bin\Debug\en-US\LanMouse.msi" Compressed="yes"/>
+            <MsiPackage SourceFile="$(MsiFile)" Compressed="yes"/>
         </Chain>
     </Bundle>
 </Wix>
