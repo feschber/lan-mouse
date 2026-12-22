@@ -6,7 +6,7 @@
 		<Platforms>x64</Platforms>
 		<InstallerPlatform>x64</InstallerPlatform>
 		<!-- these properties are passed by `cargo xtask bundle-windows` -->
-		<DefineConstants>$(DefineConstants);LanMouseVersion=$(LanMouseVersion);IconFile=$(IconFile);MsiFile=$(MsiFile)</DefineConstants>
+		<DefineConstants>$(DefineConstants);LanMouseVersion=$(LanMouseVersion);IconFile=$(IconFile);LogoFile=$(LogoFile);MsiFile=$(MsiFile)</DefineConstants>
 	</PropertyGroup>
 	<ItemGroup>
 		<PackageReference Include="WixToolset.Bal.wixext">

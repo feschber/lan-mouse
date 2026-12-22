@@ -23,6 +23,10 @@ const RADIUS: f32 = 185.0;
 /// Edge length of the menu bar template image (22pt @2x).
 const MENUBAR_SIZE: u32 = 44;
 
+/// Edge length of the logo in the window of the Windows setup, which shows it
+/// at 64px and scales it with the display.
+const SETUP_LOGO_SIZE: u32 = 256;
+
 /// Edge lengths of the images in the Windows icon.
 const ICO_SIZES: [u32; 7] = [16, 24, 32, 48, 64, 128, 256];
 
@@ -49,8 +53,8 @@ pub fn make(svg: &Path, out: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Writes the Windows icon to `out`.
-pub fn make_ico(svg: &Path, out: &Path) -> Result<()> {
+/// Writes the Windows icon to `out` and the logo of the setup to `logo`.
+pub fn make_windows(svg: &Path, out: &Path, logo: &Path) -> Result<()> {
     let source = fs::read_to_string(svg).with_context(|| format!("reading {}", svg.display()))?;
     let tree = parse_svg(&source).with_context(|| format!("parsing {}", svg.display()))?;
 
@@ -61,6 +65,12 @@ pub fn make_ico(svg: &Path, out: &Path) -> Result<()> {
         .write(file)
         .with_context(|| format!("writing {}", out.display()))?;
     println!("Wrote {}", out.display());
+
+    let png = render(&tree, SETUP_LOGO_SIZE)?
+        .encode_png()
+        .context("encoding setup logo")?;
+    fs::write(logo, png).with_context(|| format!("writing {}", logo.display()))?;
+    println!("Wrote {}", logo.display());
     Ok(())
 }
 

@@ -17,6 +17,7 @@
         <BootstrapperApplication>
             <bal:WixStandardBootstrapperApplication
                 LicenseUrl=""
+                LogoFile="$(LogoFile)"
                 Theme="hyperlinkLicense" />
         </BootstrapperApplication>
 

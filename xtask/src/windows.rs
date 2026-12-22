@@ -24,6 +24,8 @@ pub struct Installer<'a> {
     /// The application to install.
     pub exe: &'a Path,
     pub icon: &'a Path,
+    /// Shown in the window of the setup.
+    pub logo: &'a Path,
     /// Prefix the GTK libraries are installed under.
     pub gtk_dir: &'a Path,
     pub version: &'a Version,
@@ -56,7 +58,10 @@ impl Installer<'_> {
         )?;
         // WiX puts localized packages in a directory named after the culture.
         let msi = self.out_dir.join("en-US").join("LanMouse.msi");
-        self.dotnet_build("wix/bundle/Bundle.wixproj", &[("MsiFile", &msi)])?;
+        self.dotnet_build(
+            "wix/bundle/Bundle.wixproj",
+            &[("MsiFile", &msi), ("LogoFile", self.logo)],
+        )?;
 
         println!("Wrote {}", msi.display());
         println!("Wrote {}", self.out_dir.join(SETUP_EXE).display());
