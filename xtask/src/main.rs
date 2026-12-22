@@ -109,7 +109,9 @@ fn workspace_root() -> PathBuf {
 
 fn cargo_bundle(root: &Path, release: bool, target: Option<&str>) -> Result<()> {
     let mut cmd = Command::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
-    cmd.current_dir(root).arg("bundle");
+    // Only the .app: by default cargo-bundle also builds a .dmg, which would
+    // contain the app before its libraries are bundled.
+    cmd.current_dir(root).args(["bundle", "--format", "osx"]);
     if release {
         cmd.arg("--release");
     }
