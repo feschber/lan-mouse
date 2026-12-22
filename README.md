@@ -103,7 +103,9 @@ dnf install lan-mouse
 
 - Download the package for your Mac (Intel or ARM) from the releases page
 - Unzip it
-- Remove the quarantine with `xattr -rd com.apple.quarantine "Lan Mouse.app"`
+- Remove the quarantine with `xattr -rd com.apple.quarantine "Lan Mouse.app"`.
+  The app is not notarized by Apple, so macOS otherwise refuses to open it, saying that it could not be checked for malware.
+  Alternatively, try to open it once and then click "Open Anyway" in System Settings → Privacy & Security.
 - Launch the app
 - Use the menu bar item to open the settings window or quit Lan Mouse. Bundled macOS builds run as a menu bar app and do not keep a Dock icon visible.
 - Grant accessibility permissions in System Preferences
