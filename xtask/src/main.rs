@@ -114,7 +114,8 @@ fn cargo_bundle(root: &Path, release: bool, target: Option<&str>) -> Result<()> 
     if let Some(target) = target {
         cmd.args(["--target", target]);
     }
-    run(&mut cmd).context("cargo bundle failed (install it with `cargo install cargo-bundle`)")
+    run(&mut cmd)
+        .context("cargo bundle failed (install it with `cargo install --locked cargo-bundle`)")
 }
 
 /// The main executable of the bundle `cargo bundle` creates.
