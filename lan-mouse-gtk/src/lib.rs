@@ -66,13 +66,22 @@ pub fn run(local_commit: [u8; 8], service_spawned: bool) -> Result<(), GtkError>
         .expect("local_commit set once");
 
     #[cfg(windows)]
-    let ret = std::thread::Builder::new()
-        .stack_size(8 * 1024 * 1024) // https://gitlab.gnome.org/GNOME/gtk/-/commit/52dbb3f372b2c3ea339e879689c1de535ba2c2c3 -> caused crash on windows
-        .name("gtk".into())
-        .spawn(move || gtk_main(service_spawned))
-        .unwrap()
-        .join()
-        .unwrap();
+    let ret = {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024) // https://gitlab.gnome.org/GNOME/gtk/-/commit/52dbb3f372b2c3ea339e879689c1de535ba2c2c3 -> caused crash on windows
+            .name("gtk".into())
+            .spawn(move || {
+                let _ = tx.send(gtk_main(service_spawned));
+                // Must not return: GDK would destroy its OpenGL context while the
+                // thread exits, which deadlocks in some graphics drivers.
+                loop {
+                    std::thread::park();
+                }
+            })
+            .unwrap();
+        rx.recv().expect("gtk thread panicked")
+    };
     #[cfg(not(windows))]
     let ret = gtk_main(service_spawned);
 
