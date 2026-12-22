@@ -32,7 +32,9 @@ pub(crate) fn local_commit_str() -> String {
         .to_string()
 }
 
-use lan_mouse_ipc::FrontendEvent;
+#[cfg(wayland_window_id)]
+use lan_mouse_ipc::WindowIdentifier;
+use lan_mouse_ipc::{FrontendEvent, FrontendRequest};
 
 use adw::Application;
 use gtk::{IconTheme, gdk::Display, glib::clone, prelude::*};
@@ -40,6 +42,11 @@ use gtk::{gio, glib, prelude::ApplicationExt};
 
 use self::client_object::ClientObject;
 use self::key_object::KeyObject;
+
+#[cfg(wayland_window_id)]
+use gdk4_wayland::WaylandToplevel;
+#[cfg(wayland_window_id)]
+use std::{cell::RefCell, rc::Rc};
 
 use thiserror::Error;
 
@@ -49,7 +56,10 @@ pub enum GtkError {
     NonZeroExitCode(i32),
 }
 
-pub fn run(local_commit: [u8; 8]) -> Result<(), GtkError> {
+/// runs the gtk frontend.
+/// `service_spawned` indicates that the caller just spawned the service,
+/// which might not be listening yet.
+pub fn run(local_commit: [u8; 8], service_spawned: bool) -> Result<(), GtkError> {
     log::debug!("running gtk frontend");
     LOCAL_COMMIT
         .set(local_commit)
@@ -59,12 +69,12 @@ pub fn run(local_commit: [u8; 8]) -> Result<(), GtkError> {
     let ret = std::thread::Builder::new()
         .stack_size(8 * 1024 * 1024) // https://gitlab.gnome.org/GNOME/gtk/-/commit/52dbb3f372b2c3ea339e879689c1de535ba2c2c3 -> caused crash on windows
         .name("gtk".into())
-        .spawn(gtk_main)
+        .spawn(move || gtk_main(service_spawned))
         .unwrap()
         .join()
         .unwrap();
     #[cfg(not(windows))]
-    let ret = gtk_main();
+    let ret = gtk_main(service_spawned);
 
     match ret {
         glib::ExitCode::SUCCESS => Ok(()),
@@ -72,7 +82,7 @@ pub fn run(local_commit: [u8; 8]) -> Result<(), GtkError> {
     }
 }
 
-fn gtk_main() -> glib::ExitCode {
+fn gtk_main(service_spawned: bool) -> glib::ExitCode {
     #[cfg(target_os = "macos")]
     {
         configure_macos_bundle_environment();
@@ -91,7 +101,7 @@ fn gtk_main() -> glib::ExitCode {
         setup_actions(app);
         setup_menu(app);
     });
-    app.connect_activate(build_ui);
+    app.connect_activate(move |app| build_ui(app, service_spawned));
 
     let args: Vec<&'static str> = vec![];
     app.run_with_args(&args)
@@ -198,7 +208,7 @@ fn setup_menu(app: &adw::Application) {
     app.set_menubar(Some(&menu))
 }
 
-fn build_ui(app: &Application) {
+fn build_ui(app: &Application, service_spawned: bool) {
     // If a window already exists (re-activation), just present it
     if let Some(window) = app.windows().first() {
         window.present();
@@ -206,27 +216,32 @@ fn build_ui(app: &Application) {
     }
 
     log::debug!("connecting to lan-mouse-socket");
-    let (mut frontend_rx, frontend_tx) = match lan_mouse_ipc::try_connect() {
-        Ok(conn) => conn,
-        Err(e) => {
+    let conn = if service_spawned {
+        // the service was just spawned and may not be listening yet:
+        // wait for it instead of racing it with a second instance
+        lan_mouse_ipc::connect()
+    } else {
+        lan_mouse_ipc::try_connect().or_else(|e| {
             log::warn!("could not connect to daemon ({e}), spawning a new one");
             if let Err(spawn_err) = process::Command::new(
                 env::current_exe().expect("could not determine executable path"),
             )
             .args(env::args().skip(1))
+            .arg("--wait-for-window")
             .arg("daemon")
             .spawn()
             {
                 log::error!("failed to spawn daemon: {spawn_err}");
                 process::exit(1);
             }
-            match lan_mouse_ipc::connect() {
-                Ok(conn) => conn,
-                Err(e) => {
-                    log::error!("{e}");
-                    process::exit(1);
-                }
-            }
+            lan_mouse_ipc::connect()
+        })
+    };
+    let (mut frontend_rx, frontend_tx) = match conn {
+        Ok(conn) => conn,
+        Err(e) => {
+            log::error!("{e}");
+            process::exit(1);
         }
     };
     log::debug!("connected to lan-mouse-socket");
@@ -281,6 +296,64 @@ fn build_ui(app: &Application) {
             }
         });
     }
+
+    // export TopLevel handle and send it to the service so that it can put the InputCapture / RemoteDesktop
+    // windows on top of it using xdg-foreign.
+    // The service waits for this request before creating capture / emulation, so a
+    // request must be sent on every path (`None` if no handle can be provided).
+    #[cfg(wayland_window_id)]
+    let exported_toplevel: Rc<RefCell<Option<WaylandToplevel>>> = Default::default();
+    #[cfg(wayland_window_id)]
+    window.connect_show(clone!(
+        #[strong]
+        exported_toplevel,
+        move |window| {
+            // needs the surface so we have to present first!
+            let toplevel = window
+                .surface()
+                .filter(|s| s.display().backend().is_wayland())
+                .and_then(|s| s.downcast::<WaylandToplevel>().ok());
+            let Some(toplevel) = toplevel else {
+                window.request(FrontendRequest::WindowIdentifier(None));
+                return;
+            };
+            let window = window.clone();
+            let exported_toplevel = exported_toplevel.clone();
+            toplevel.export_handle(move |toplevel, handle| {
+                let id = match handle {
+                    // window was closed before the export completed
+                    Ok(_) if !window.is_mapped() => {
+                        toplevel.unexport_handle();
+                        None
+                    }
+                    Ok(handle) => {
+                        exported_toplevel.replace(Some(toplevel.clone()));
+                        Some(WindowIdentifier::Wayland(handle.to_string()))
+                    }
+                    Err(e) => {
+                        log::warn!("failed to export toplevel handle: {e}");
+                        None
+                    }
+                };
+                window.request(FrontendRequest::WindowIdentifier(id));
+            });
+        }
+    ));
+    // The handle has to stay exported while a dialog may be attached to it, i.e. for as
+    // long as the window is mapped. `unmap` is emitted when the window is hidden as well as
+    // when it is destroyed (`hide` is not emitted in the latter case).
+    #[cfg(wayland_window_id)]
+    window.connect_unmap(move |window| {
+        // must only be called if the handle is actually exported
+        if let Some(toplevel) = exported_toplevel.take() {
+            toplevel.unexport_handle();
+            // the handle is invalid from now on -> make the service forget it
+            window.request(FrontendRequest::WindowIdentifier(None));
+        }
+    });
+    // no window identifier available on this platform -> release the service right away
+    #[cfg(not(wayland_window_id))]
+    window.request(FrontendRequest::WindowIdentifier(None));
 
     glib::spawn_future_local(clone!(
         #[weak]

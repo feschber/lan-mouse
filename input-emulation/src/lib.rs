@@ -2,6 +2,7 @@ use async_trait::async_trait;
 use std::{
     collections::{HashMap, HashSet},
     fmt::Display,
+    sync::{Arc, Mutex},
 };
 
 use input_event::{Event, KeyboardEvent};
@@ -75,17 +76,31 @@ pub struct InputEmulation {
     pressed_keys: HashMap<EmulationHandle, HashSet<u32>>,
 }
 
+/// identifies the window that portal dialogs are attached to
+#[cfg(any(libei, rdp))]
+pub use ashpd::WindowIdentifierType as WindowIdentifier;
+
+/// no portal backend available -> there is never a window to attach to
+#[cfg(not(any(libei, rdp)))]
+#[derive(Clone, Debug)]
+pub enum WindowIdentifier {}
+
 impl InputEmulation {
-    async fn with_backend(backend: Backend) -> Result<InputEmulation, EmulationCreationError> {
+    async fn with_backend(
+        backend: Backend,
+        _window_identifier: Arc<Mutex<Option<WindowIdentifier>>>,
+    ) -> Result<InputEmulation, EmulationCreationError> {
         let emulation: Box<dyn Emulation> = match backend {
             #[cfg(wlroots)]
             Backend::Wlroots => Box::new(wlroots::WlrootsEmulation::new()?),
             #[cfg(libei)]
-            Backend::Libei => Box::new(libei::LibeiEmulation::new().await?),
+            Backend::Libei => Box::new(libei::LibeiEmulation::new(_window_identifier).await?),
             #[cfg(x11)]
             Backend::X11 => Box::new(x11::X11Emulation::new()?),
             #[cfg(rdp)]
-            Backend::Xdp => Box::new(xdg_desktop_portal::DesktopPortalEmulation::new().await?),
+            Backend::Xdp => {
+                Box::new(xdg_desktop_portal::DesktopPortalEmulation::new(_window_identifier).await?)
+            }
             #[cfg(windows)]
             Backend::Windows => Box::new(windows::WindowsEmulation::new()?),
             #[cfg(target_os = "macos")]
@@ -99,9 +114,12 @@ impl InputEmulation {
         })
     }
 
-    pub async fn new(backend: Option<Backend>) -> Result<InputEmulation, EmulationCreationError> {
+    pub async fn new(
+        backend: Option<Backend>,
+        window_identifier: Arc<Mutex<Option<WindowIdentifier>>>,
+    ) -> Result<InputEmulation, EmulationCreationError> {
         if let Some(backend) = backend {
-            let b = Self::with_backend(backend).await;
+            let b = Self::with_backend(backend, window_identifier).await;
             if b.is_ok() {
                 log::info!("using emulation backend: {backend}");
             }
@@ -123,7 +141,7 @@ impl InputEmulation {
             Backend::MacOs,
             Backend::Dummy,
         ] {
-            match Self::with_backend(backend).await {
+            match Self::with_backend(backend, window_identifier.clone()).await {
                 Ok(b) => {
                     log::info!("using emulation backend: {backend}");
                     return Ok(b);

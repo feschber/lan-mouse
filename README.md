@@ -103,7 +103,9 @@ dnf install lan-mouse
 
 - Download the package for your Mac (Intel or ARM) from the releases page
 - Unzip it
-- Remove the quarantine with `xattr -rd com.apple.quarantine "Lan Mouse.app"`
+- Remove the quarantine with `xattr -rd com.apple.quarantine "Lan Mouse.app"`.
+  The app is not notarized by Apple, so macOS otherwise refuses to open it, saying that it could not be checked for malware.
+  Alternatively, try to open it once and then click "Open Anyway" in System Settings → Privacy & Security.
 - Launch the app
 - Use the menu bar item to open the settings window or quit Lan Mouse. Bundled macOS builds run as a menu bar app and do not keep a Dock icon visible.
 - Grant accessibility permissions in System Preferences
@@ -219,14 +221,12 @@ The `pre-commit` script runs `cargo fmt --all` (and fails if files were modified
 
 ```sh
 # Install dependencies
-brew install libadwaita pkg-config imagemagick
-cargo install cargo-bundle
-# Create the macOS icon file
-scripts/makeicns.sh
-# Create the .app bundle
-cargo bundle
-# Copy all dynamic libraries into the bundle, and update the bundle to find them there
-scripts/copy-macos-dylib.sh
+brew install libadwaita pkg-config
+cargo install --locked cargo-bundle
+# Create the .app bundle: generates the icon, runs `cargo bundle`, then copies
+# all dynamic libraries into the bundle and updates it to find them there.
+# Pass --release for a release build.
+cargo xtask bundle-macos
 ```
 </details>
 

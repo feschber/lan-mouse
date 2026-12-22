@@ -32,7 +32,6 @@ jobs:
           - ubuntu-latest
           - windows-latest
           - macos-latest
-          - macos-15-intel
         job:
           - build
           - check
@@ -47,7 +46,7 @@ jobs:
           sudo apt-get install libx11-dev libxtst-dev libadwaita-1-dev libgtk-4-dev
       - name: Install macOS dependencies
         if: runner.os == 'macOS'
-        run: brew install gtk4 libadwaita imagemagick
+        run: brew install gtk4 libadwaita
       - name: Record macOS native lib versions for cache key
         if: runner.os == 'macOS'
         run: |
