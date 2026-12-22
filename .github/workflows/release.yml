@@ -31,7 +31,7 @@ jobs:
         cargo build --release
         cp target/release/lan-mouse lan-mouse-linux-x86_64
     - name: Install cargo bundle
-      run: cargo install cargo-bundle
+      run: cargo install --locked cargo-bundle
     - name: Bundle
       run: |
         cargo bundle --release
@@ -58,7 +58,7 @@ jobs:
         cargo build --release
         cp target/release/lan-mouse lan-mouse-linux-arm64
     - name: Install cargo bundle
-      run: cargo install cargo-bundle
+      run: cargo install --locked cargo-bundle
     - name: Bundle
       run: |
         cargo bundle --release
@@ -164,7 +164,7 @@ jobs:
         cargo build --release --target "$TARGET"
         cp "target/$TARGET/release/lan-mouse" lan-mouse-macos-intel
     - name: Install cargo bundle
-      run: cargo install cargo-bundle
+      run: cargo install --locked cargo-bundle
     - name: Bundle
       run: cargo xtask bundle-macos --release --target "$TARGET" --prefix "$GTK_PREFIX"
     - name: Check bundle
@@ -205,7 +205,7 @@ jobs:
         cargo build --release
         cp target/release/lan-mouse lan-mouse-macos-arm64
     - name: Install cargo bundle
-      run: cargo install cargo-bundle
+      run: cargo install --locked cargo-bundle
     - name: Bundle
       run: cargo xtask bundle-macos --release
     - name: Zip bundle
