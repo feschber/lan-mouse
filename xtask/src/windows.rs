@@ -17,6 +17,8 @@ use crate::run;
 
 /// `OutputName` in Bundle.wixproj.
 const SETUP_EXE: &str = "lan-mouse-setup-x86_64.exe";
+/// The application without a console window, for the start menu.
+const WINDOWED_EXE: &str = "lan-mousew.exe";
 const BUNDLE_WXS: &str = "wix/bundle/Bundle.wxs";
 
 pub struct Installer<'a> {
@@ -52,9 +54,16 @@ impl Installer<'_> {
 
         self.check_vc_redist(&gtk_dir)?;
 
+        let windowed_exe = self.exe.with_file_name(WINDOWED_EXE);
+        make_windowed(self.exe, &windowed_exe)?;
+
         self.dotnet_build(
             "wix/lan-mouse/LanMouse.wixproj",
-            &[("LanMouseExe", self.exe), ("GtkDir", &gtk_dir)],
+            &[
+                ("LanMouseExe", self.exe),
+                ("LanMouseWindowedExe", &windowed_exe),
+                ("GtkDir", &gtk_dir),
+            ],
         )?;
         // WiX puts localized packages in a directory named after the culture.
         let msi = self.out_dir.join("en-US").join("LanMouse.msi");
@@ -145,15 +154,43 @@ fn vc_redist_version(wxs: &str) -> Option<(u8, u8)> {
     Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
 }
 
-/// The linker version in the optional header of a PE file, which is the version
-/// of the MSVC toolset.
-fn linker_version(pe: &[u8]) -> Option<(u8, u8)> {
+/// Offset of the optional header of a PE file.
+fn optional_header(pe: &[u8]) -> Option<usize> {
     let offset = u32::from_le_bytes(pe.get(0x3c..0x40)?.try_into().ok()?) as usize;
-    let header = pe.get(offset..)?;
-    // signature (4 bytes), file header (20 bytes), magic (2 bytes)
-    header
+    // signature (4 bytes), file header (20 bytes)
+    pe.get(offset..)?
         .starts_with(b"PE\0\0")
-        .then_some((*header.get(26)?, *header.get(27)?))
+        .then_some(offset + 24)
+}
+
+/// The linker version of a PE file, which is the version of the MSVC toolset.
+fn linker_version(pe: &[u8]) -> Option<(u8, u8)> {
+    let header = pe.get(optional_header(pe)?..)?;
+    Some((*header.get(2)?, *header.get(3)?))
+}
+
+/// Copies the console application `exe` to `out` as a windows application, for
+/// which Windows does not open a console. Shells do not wait for these, so the
+/// command line needs the console application.
+fn make_windowed(exe: &Path, out: &Path) -> Result<()> {
+    let mut data = fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
+    set_windowed(&mut data)
+        .with_context(|| format!("{} is not a console application", exe.display()))?;
+    fs::write(out, data).with_context(|| format!("writing {}", out.display()))
+}
+
+/// Changes the subsystem of a PE file from console to windows.
+fn set_windowed(pe: &mut [u8]) -> Option<()> {
+    const WINDOWS_GUI: [u8; 2] = 2u16.to_le_bytes();
+    const WINDOWS_CUI: [u8; 2] = 3u16.to_le_bytes();
+
+    let offset = optional_header(pe)? + 68;
+    let subsystem = pe.get_mut(offset..offset + 2)?;
+    if subsystem != WINDOWS_CUI {
+        return None;
+    }
+    subsystem.copy_from_slice(&WINDOWS_GUI);
+    Some(())
 }
 
 /// Where gvsbuild installs GTK by default.
@@ -186,5 +223,18 @@ mod tests {
         pe[0x40 + 27] = 52;
         assert_eq!(linker_version(&pe), Some((14, 52)));
         assert_eq!(linker_version(&[0; 0x60]), None);
+    }
+
+    #[test]
+    fn windowed_only_changes_subsystem() {
+        let mut pe = vec![0; 0xa0];
+        pe[0x3c] = 0x40;
+        pe[0x40..0x44].copy_from_slice(b"PE\0\0");
+        pe[0x40 + 92] = 3;
+        let mut expected = pe.clone();
+        expected[0x40 + 92] = 2;
+        assert!(set_windowed(&mut pe).is_some());
+        assert_eq!(pe, expected);
+        assert!(set_windowed(&mut pe).is_none());
     }
 }
