@@ -26,6 +26,7 @@ panic = "abort"
 
 [build-dependencies]
 shadow-rs = "1.2.0"
+winresource = "0.1.34"
 
 [dependencies]
 input-event = { path = "input-event", version = "0.4.0" }
