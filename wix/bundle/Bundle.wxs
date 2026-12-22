@@ -30,7 +30,8 @@
             Value="Version"
             Bitness="always64" />
 
-        <Chain>
+        <!-- not worth it for an application, failed installs are rolled back anyway -->
+        <Chain DisableSystemRestore="yes">
             <ExePackage
                 Id="VC_REDIST_X64"
                 DisplayName="Microsoft Visual C++ v14 Redistributable (x64) - $(VcRedistVersion)"
