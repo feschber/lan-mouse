@@ -5,6 +5,7 @@
 
 use std::{
     ffi::OsString,
+    fs,
     path::{self, Path, PathBuf},
     process::Command,
 };
@@ -13,6 +14,10 @@ use anyhow::{Context, Result, bail};
 use cargo_metadata::semver::Version;
 
 use crate::run;
+
+/// `OutputName` in Bundle.wixproj.
+const SETUP_EXE: &str = "lan-mouse-setup-x86_64.exe";
+const BUNDLE_WXS: &str = "wix/bundle/Bundle.wxs";
 
 pub struct Installer<'a> {
     pub root: &'a Path,
@@ -43,6 +48,8 @@ impl Installer<'_> {
             }
         }
 
+        self.check_vc_redist(&gtk_dir)?;
+
         self.dotnet_build(
             "wix/lan-mouse/LanMouse.wixproj",
             &[("LanMouseExe", self.exe), ("GtkDir", &gtk_dir)],
@@ -52,7 +59,42 @@ impl Installer<'_> {
         self.dotnet_build("wix/bundle/Bundle.wixproj", &[("MsiFile", &msi)])?;
 
         println!("Wrote {}", msi.display());
-        println!("Wrote {}", self.out_dir.join("Bundle.exe").display());
+        println!("Wrote {}", self.out_dir.join(SETUP_EXE).display());
+        Ok(())
+    }
+
+    /// Binaries need a Visual C++ runtime that is at least as new as the toolset
+    /// they are built with, so the one the bundle installs must not be older.
+    fn check_vc_redist(&self, gtk_dir: &Path) -> Result<()> {
+        let wxs = self.root.join(BUNDLE_WXS);
+        let wxs = fs::read_to_string(&wxs).with_context(|| format!("reading {}", wxs.display()))?;
+        let redist = vc_redist_version(&wxs)
+            .with_context(|| format!("no VcRedistVersion in {BUNDLE_WXS}"))?;
+
+        let mut binaries = vec![self.exe.to_path_buf()];
+        for entry in fs::read_dir(gtk_dir.join("bin"))? {
+            let path = entry?.path();
+            if path.extension().is_some_and(|ext| ext == "dll") {
+                binaries.push(path);
+            }
+        }
+        for binary in binaries {
+            let data =
+                fs::read(&binary).with_context(|| format!("reading {}", binary.display()))?;
+            let linker = linker_version(&data)
+                .with_context(|| format!("{} is not a PE file", binary.display()))?;
+            if linker > redist {
+                bail!(
+                    "{} is built with MSVC {}.{}, but the setup installs the Visual C++ \
+                     runtime {}.{}: update VcRedistVersion in {BUNDLE_WXS}",
+                    binary.display(),
+                    linker.0,
+                    linker.1,
+                    redist.0,
+                    redist.1
+                );
+            }
+        }
         Ok(())
     }
 
@@ -91,6 +133,24 @@ fn msi_version(version: &Version) -> String {
     format!("{}.{}.{}", version.major, version.minor, version.patch)
 }
 
+/// Major and minor version of the Visual C++ runtime the bundle installs.
+fn vc_redist_version(wxs: &str) -> Option<(u8, u8)> {
+    let (_, version) = wxs.split_once("<?define VcRedistVersion = \"")?;
+    let mut parts = version.split('.');
+    Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
+}
+
+/// The linker version in the optional header of a PE file, which is the version
+/// of the MSVC toolset.
+fn linker_version(pe: &[u8]) -> Option<(u8, u8)> {
+    let offset = u32::from_le_bytes(pe.get(0x3c..0x40)?.try_into().ok()?) as usize;
+    let header = pe.get(offset..)?;
+    // signature (4 bytes), file header (20 bytes), magic (2 bytes)
+    header
+        .starts_with(b"PE\0\0")
+        .then_some((*header.get(26)?, *header.get(27)?))
+}
+
 /// Where gvsbuild installs GTK by default.
 pub fn default_gtk_dir() -> PathBuf {
     PathBuf::from(r"C:\gtk-build\gtk\x64\release")
@@ -104,5 +164,22 @@ mod tests {
     fn msi_version_is_numeric() {
         let version = Version::parse("0.11.0-rc.1+abc").unwrap();
         assert_eq!(msi_version(&version), "0.11.0");
+    }
+
+    #[test]
+    fn vc_redist_version_is_defined() {
+        let wxs = include_str!("../../wix/bundle/Bundle.wxs");
+        assert!(vc_redist_version(wxs).is_some_and(|(major, _)| major == 14));
+    }
+
+    #[test]
+    fn linker_version_of_pe() {
+        let mut pe = vec![0; 0x60];
+        pe[0x3c] = 0x40;
+        pe[0x40..0x44].copy_from_slice(b"PE\0\0");
+        pe[0x40 + 26] = 14;
+        pe[0x40 + 27] = 52;
+        assert_eq!(linker_version(&pe), Some((14, 52)));
+        assert_eq!(linker_version(&[0; 0x60]), None);
     }
 }

@@ -1,6 +1,7 @@
 <Project Sdk="WixToolset.Sdk/5.0.0">
 	<PropertyGroup>
 		<OutputType>Bundle</OutputType>
+		<OutputName>lan-mouse-setup-x86_64</OutputName>
 		<TargetExt>.exe</TargetExt>
 		<Platforms>x64</Platforms>
 		<InstallerPlatform>x64</InstallerPlatform>
