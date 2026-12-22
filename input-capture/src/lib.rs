@@ -130,23 +130,14 @@ pub struct InputCapture {
     pending: VecDeque<(CaptureHandle, CaptureEvent)>,
 }
 
-#[derive(Clone, Debug)]
-pub enum WindowIdentifier {
-    Wayland(String),
-    X11(u32),
-}
-
+/// identifies the window that portal dialogs are attached to
 #[cfg(libei)]
-impl From<WindowIdentifier> for ashpd::WindowIdentifier {
-    fn from(val: WindowIdentifier) -> Self {
-        match val {
-            WindowIdentifier::Wayland(handle) => {
-                ashpd::WindowIdentifier::from_xdg_foreign_exported(handle)
-            }
-            WindowIdentifier::X11(xid) => ashpd::WindowIdentifier::from_xid(xid.into()),
-        }
-    }
-}
+pub use ashpd::WindowIdentifierType as WindowIdentifier;
+
+/// no portal backend available -> there is never a window to attach to
+#[cfg(not(libei))]
+#[derive(Clone, Debug)]
+pub enum WindowIdentifier {}
 
 impl InputCapture {
     /// create a new client with the given id

@@ -45,6 +45,8 @@ use self::key_object::KeyObject;
 
 #[cfg(wayland_window_id)]
 use gdk4_wayland::WaylandToplevel;
+#[cfg(wayland_window_id)]
+use std::{cell::RefCell, rc::Rc};
 
 use thiserror::Error;
 
@@ -300,27 +302,52 @@ fn build_ui(app: &Application, service_spawned: bool) {
     // The service waits for this request before creating capture / emulation, so a
     // request must be sent on every path (`None` if no handle can be provided).
     #[cfg(wayland_window_id)]
-    window.connect_show(|window| {
-        // needs the surface so we have to present first!
-        let toplevel = window
-            .surface()
-            .filter(|s| s.display().backend().is_wayland())
-            .and_then(|s| s.downcast::<WaylandToplevel>().ok());
-        let Some(toplevel) = toplevel else {
-            window.request(FrontendRequest::WindowIdentifier(None));
-            return;
-        };
-        let window = window.clone();
-        toplevel.export_handle(move |_toplevel, handle| {
-            let id = match handle {
-                Ok(handle) => Some(WindowIdentifier::Wayland(handle.to_string())),
-                Err(e) => {
-                    log::warn!("failed to export toplevel handle: {e}");
-                    None
-                }
+    let exported_toplevel: Rc<RefCell<Option<WaylandToplevel>>> = Default::default();
+    #[cfg(wayland_window_id)]
+    window.connect_show(clone!(
+        #[strong]
+        exported_toplevel,
+        move |window| {
+            // needs the surface so we have to present first!
+            let toplevel = window
+                .surface()
+                .filter(|s| s.display().backend().is_wayland())
+                .and_then(|s| s.downcast::<WaylandToplevel>().ok());
+            let Some(toplevel) = toplevel else {
+                window.request(FrontendRequest::WindowIdentifier(None));
+                return;
             };
-            window.request(FrontendRequest::WindowIdentifier(id));
-        });
+            let window = window.clone();
+            let exported_toplevel = exported_toplevel.clone();
+            toplevel.export_handle(move |toplevel, handle| {
+                let id = match handle {
+                    // window was closed before the export completed
+                    Ok(_) if !window.is_mapped() => {
+                        toplevel.unexport_handle();
+                        None
+                    }
+                    Ok(handle) => {
+                        exported_toplevel.replace(Some(toplevel.clone()));
+                        Some(WindowIdentifier::Wayland(handle.to_string()))
+                    }
+                    Err(e) => {
+                        log::warn!("failed to export toplevel handle: {e}");
+                        None
+                    }
+                };
+                window.request(FrontendRequest::WindowIdentifier(id));
+            });
+        }
+    ));
+    // The handle has to stay exported while a dialog may be attached to it, i.e. for as
+    // long as the window is mapped. `unmap` is emitted when the window is hidden as well as
+    // when it is destroyed (`hide` is not emitted in the latter case).
+    #[cfg(wayland_window_id)]
+    window.connect_unmap(move |_| {
+        // must only be called if the handle is actually exported
+        if let Some(toplevel) = exported_toplevel.take() {
+            toplevel.unexport_handle();
+        }
     });
     // no window identifier available on this platform -> release the service right away
     #[cfg(not(wayland_window_id))]

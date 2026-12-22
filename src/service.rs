@@ -87,26 +87,38 @@ struct Incoming {
 /// before starting input capture / emulation without one
 const WINDOW_ID_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// `None` if there is no portal backend that could make use of the identifier
 fn to_emulation_window_id(
-    handle: lan_mouse_ipc::WindowIdentifier,
-) -> input_emulation::WindowIdentifier {
-    match handle {
+    handle: Option<lan_mouse_ipc::WindowIdentifier>,
+) -> Option<input_emulation::WindowIdentifier> {
+    #[cfg(any(libei_emulation, rdp_emulation))]
+    return handle.map(|handle| match handle {
         lan_mouse_ipc::WindowIdentifier::Wayland(handle) => {
             input_emulation::WindowIdentifier::Wayland(handle)
         }
-        lan_mouse_ipc::WindowIdentifier::X11(xid) => input_emulation::WindowIdentifier::X11(xid),
-    }
+        lan_mouse_ipc::WindowIdentifier::X11(xid) => {
+            input_emulation::WindowIdentifier::X11(xid.into())
+        }
+    });
+    #[cfg(not(any(libei_emulation, rdp_emulation)))]
+    handle.and(None)
 }
 
+/// `None` if there is no portal backend that could make use of the identifier
 fn to_capture_window_id(
-    handle: lan_mouse_ipc::WindowIdentifier,
-) -> input_capture::WindowIdentifier {
-    match handle {
+    handle: Option<lan_mouse_ipc::WindowIdentifier>,
+) -> Option<input_capture::WindowIdentifier> {
+    #[cfg(libei_capture)]
+    return handle.map(|handle| match handle {
         lan_mouse_ipc::WindowIdentifier::Wayland(handle) => {
             input_capture::WindowIdentifier::Wayland(handle)
         }
-        lan_mouse_ipc::WindowIdentifier::X11(xid) => input_capture::WindowIdentifier::X11(xid),
-    }
+        lan_mouse_ipc::WindowIdentifier::X11(xid) => {
+            input_capture::WindowIdentifier::X11(xid.into())
+        }
+    });
+    #[cfg(not(libei_capture))]
+    handle.and(None)
 }
 
 impl Service {
@@ -288,15 +300,9 @@ impl Service {
     }
 
     fn update_window_identifier(&self, handle: Option<lan_mouse_ipc::WindowIdentifier>) {
-        if let Some(handle) = handle {
-            self.capture_window_id
-                .lock()
-                .unwrap()
-                .replace(to_capture_window_id(handle.clone()));
-            self.emulation_window_id
-                .lock()
-                .unwrap()
-                .replace(to_emulation_window_id(handle));
+        if handle.is_some() {
+            *self.capture_window_id.lock().unwrap() = to_capture_window_id(handle.clone());
+            *self.emulation_window_id.lock().unwrap() = to_emulation_window_id(handle);
         }
         // release capture / emulation even if no identifier is available
         if let Some(ref startup) = self.notify_window_id {
