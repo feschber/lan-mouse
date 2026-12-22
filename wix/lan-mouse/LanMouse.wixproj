@@ -1,6 +1,8 @@
 ﻿<Project Sdk="WixToolset.Sdk/5.0.2">
 	<PropertyGroup>
 		<InstallerPlatform>x64</InstallerPlatform>
+		<!-- these properties and GtkDir are passed by `cargo xtask bundle-windows` -->
+		<DefineConstants>$(DefineConstants);LanMouseVersion=$(LanMouseVersion);IconFile=$(IconFile);LanMouseExe=$(LanMouseExe)</DefineConstants>
 	</PropertyGroup>
 	<ItemGroup>
 		<PackageReference Include="WixToolset.Heat">
@@ -8,27 +10,27 @@
 		</PackageReference>
 	</ItemGroup>
 	<ItemGroup>
-		<HarvestDirectory Include="C:\gtk-build\gtk\x64\release\bin">
+		<HarvestDirectory Include="$(GtkDir)\bin">
 			<ComponentGroupName>GTKBIN</ComponentGroupName>
 			<DirectoryRefId>INSTALLFOLDER</DirectoryRefId>
 			<SuppressRegistry>true</SuppressRegistry>
 		</HarvestDirectory>
-		<BindPath Include="C:\gtk-build\gtk\x64\release\bin" />
+		<BindPath Include="$(GtkDir)\bin" />
 	</ItemGroup>
 	<ItemGroup>
-		<HarvestDirectory Include="C:\gtk-build\gtk\x64\release\share\icons">
+		<HarvestDirectory Include="$(GtkDir)\share\icons">
 			<ComponentGroupName>GTKICONS</ComponentGroupName>
 			<DirectoryRefId>SHARE</DirectoryRefId>
 			<SuppressRegistry>true</SuppressRegistry>
 		</HarvestDirectory>
-		<BindPath Include="C:\gtk-build\gtk\x64\release\share\icons" />
+		<BindPath Include="$(GtkDir)\share\icons" />
 	</ItemGroup>
 	<ItemGroup>
-		<HarvestDirectory Include="C:\gtk-build\gtk\x64\release\lib\gdk-pixbuf-2.0">
+		<HarvestDirectory Include="$(GtkDir)\lib\gdk-pixbuf-2.0">
 			<ComponentGroupName>GTKLIBS</ComponentGroupName>
 			<DirectoryRefId>LIB</DirectoryRefId>
 			<SuppressRegistry>true</SuppressRegistry>
 		</HarvestDirectory>
-		<BindPath Include="C:\gtk-build\gtk\x64\release\lib\gdk-pixbuf-2.0" />
+		<BindPath Include="$(GtkDir)\lib\gdk-pixbuf-2.0" />
 	</ItemGroup>
 </Project>
