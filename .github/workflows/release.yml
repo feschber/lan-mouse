@@ -197,9 +197,7 @@ jobs:
     steps:
     - uses: actions/checkout@v6
     - name: install dependencies
-      run: |
-        brew install --cask inkscape
-        brew install gtk4 libadwaita librsvg
+      run: brew install gtk4 libadwaita librsvg
     - name: Release Build
       run: |
         cargo build --release
