@@ -8,9 +8,6 @@
 		<DefineConstants>$(DefineConstants);LanMouseVersion=$(LanMouseVersion);IconFile=$(IconFile);MsiFile=$(MsiFile)</DefineConstants>
 	</PropertyGroup>
 	<ItemGroup>
-		<PackageReference Include="WixToolset.Heat">
-		  <Version>5.0.2</Version>
-		</PackageReference>
 		<PackageReference Include="WixToolset.Bal.wixext">
 		  <Version>5.0.2</Version>
 		</PackageReference>

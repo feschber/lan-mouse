@@ -5,12 +5,11 @@
 
 use std::{
     ffi::OsString,
-    fs,
-    path::{Path, PathBuf},
+    path::{self, Path, PathBuf},
     process::Command,
 };
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use cargo_metadata::semver::Version;
 
 use crate::run;
@@ -30,17 +29,23 @@ pub struct Installer<'a> {
 impl Installer<'_> {
     /// Builds the MSI, then the bundle that contains it.
     pub fn build(&self) -> Result<()> {
-        // WiX would harvest nothing or fail with a less obvious error.
-        fs::metadata(self.gtk_dir.join("bin")).with_context(|| {
-            format!(
-                "no GTK installation in {} (set it with --gtk-dir)",
-                self.gtk_dir.display()
-            )
-        })?;
+        // WiX would resolve a relative path from the directory of the .wxs file.
+        let gtk_dir = path::absolute(self.gtk_dir)?;
+        // WiX only warns if one of these is missing.
+        for dir in ["bin", "share/icons", "lib/gdk-pixbuf-2.0"] {
+            let dir = gtk_dir.join(dir);
+            if !dir.is_dir() {
+                bail!(
+                    "{} not found (GTK and adwaita-icon-theme have to be installed, \
+                     set the location with --gtk-dir)",
+                    dir.display()
+                );
+            }
+        }
 
         self.dotnet_build(
             "wix/lan-mouse/LanMouse.wixproj",
-            &[("LanMouseExe", self.exe), ("GtkDir", self.gtk_dir)],
+            &[("LanMouseExe", self.exe), ("GtkDir", &gtk_dir)],
         )?;
         // WiX puts localized packages in a directory named after the culture.
         let msi = self.out_dir.join("en-US").join("LanMouse.msi");

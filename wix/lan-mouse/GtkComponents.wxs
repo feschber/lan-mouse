@@ -1,0 +1,19 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+	<Fragment>
+		<!-- GTK's bin directory also contains debug symbols and developer tools -->
+		<ComponentGroup Id="GTKBIN" Directory="INSTALLFOLDER" Subdirectory="bin">
+			<Files Include="$(GtkDir)\bin\*.dll"/>
+			<!-- started by GLib: the D-Bus session bus and the helpers for spawning processes -->
+			<Files Include="$(GtkDir)\bin\gdbus.exe"/>
+			<Files Include="$(GtkDir)\bin\gspawn-win64-helper*.exe"/>
+		</ComponentGroup>
+		<ComponentGroup Id="GTKICONS" Directory="SHARE" Subdirectory="icons">
+			<Files Include="$(GtkDir)\share\icons\**"/>
+		</ComponentGroup>
+		<ComponentGroup Id="GTKLIBS" Directory="LIB" Subdirectory="gdk-pixbuf-2.0">
+			<Files Include="$(GtkDir)\lib\gdk-pixbuf-2.0\**">
+				<Exclude Files="$(GtkDir)\lib\gdk-pixbuf-2.0\**\*.pdb"/>
+			</Files>
+		</ComponentGroup>
+	</Fragment>
+</Wix>
