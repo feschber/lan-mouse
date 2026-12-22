@@ -89,6 +89,9 @@ fn gtk_main(service_spawned: bool) -> glib::ExitCode {
         install_macos_gtk_log_filter();
     }
 
+    #[cfg(windows)]
+    forward_glib_logs();
+
     gio::resources_register_include!("lan-mouse.gresource").expect("Failed to register resources.");
 
     let app = Application::builder()
@@ -105,6 +108,30 @@ fn gtk_main(service_spawned: bool) -> glib::ExitCode {
 
     let args: Vec<&'static str> = vec![];
     app.run_with_args(&args)
+}
+
+/// GLib writes to the stderr of the C runtime, which does not exist in an
+/// application without a console.
+#[cfg(windows)]
+fn forward_glib_logs() {
+    glib::log_set_writer_func(|level, fields| {
+        let field = |key| {
+            fields
+                .iter()
+                .find(|f| f.key() == key)
+                .and_then(|f| f.value_str())
+        };
+        let level = match level {
+            glib::LogLevel::Error | glib::LogLevel::Critical => log::Level::Error,
+            glib::LogLevel::Warning => log::Level::Warn,
+            glib::LogLevel::Message => log::Level::Info,
+            // GLib hides these by default
+            glib::LogLevel::Info | glib::LogLevel::Debug => log::Level::Trace,
+        };
+        let domain = field("GLIB_DOMAIN").unwrap_or("GLib");
+        log::log!(target: domain, level, "{}", field("MESSAGE").unwrap_or_default());
+        glib::LogWriterOutput::Handled
+    });
 }
 
 #[cfg(target_os = "macos")]
