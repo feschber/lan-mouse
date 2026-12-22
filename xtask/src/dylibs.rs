@@ -19,7 +19,10 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use goblin::mach::{Mach, SingleArch};
+use goblin::mach::{
+    Mach, SingleArch,
+    load_command::{CommandVariant, PLATFORM_MACOS},
+};
 
 use crate::run;
 
@@ -89,6 +92,8 @@ pub fn bundle(exec_path: &Path, prefix: Option<&Path>) -> Result<()> {
     let mut nested_code = Vec::new();
     collect_files(&frameworks, &mut nested_code)?;
     check_references(&exec_path, &nested_code, &frameworks)?;
+    // The signature covers Info.plist, so this has to come before signing.
+    set_minimum_system_version(&exec_path, &nested_code, &bundle_path.join("Contents"))?;
 
     // Nested code has to be signed inside-out: sign the bundled libraries
     // first, then the bundle itself (`codesign --deep` is deprecated).
@@ -151,6 +156,36 @@ fn check_references(exec_path: &Path, nested_code: &[PathBuf], frameworks: &Path
         );
     }
     Ok(())
+}
+
+/// Sets `LSMinimumSystemVersion` to the newest macOS version any binary in the
+/// bundle requires. Homebrew builds its libraries for the macOS version they
+/// are installed on, so this is usually newer than what the executable itself
+/// needs. Without it, older systems try to launch the app and dyld fails.
+fn set_minimum_system_version(
+    exec_path: &Path,
+    nested_code: &[PathBuf],
+    contents: &Path,
+) -> Result<()> {
+    let mut min_macos = None;
+    for bin in nested_code.iter().map(PathBuf::as_path).chain([exec_path]) {
+        min_macos = min_macos.max(macho_info(bin)?.min_macos);
+    }
+    let version = format_version(min_macos.context("no binary states a minimum macOS version")?);
+    println!("Setting the minimum macOS version to {version}");
+    run(Command::new("plutil")
+        .args(["-replace", "LSMinimumSystemVersion", "-string", &version])
+        .arg(contents.join("Info.plist")))
+}
+
+/// Formats a Mach-O version, encoded in nibbles as `xxxx.yy.zz`.
+fn format_version(version: u32) -> String {
+    let (major, minor, patch) = (version >> 16, (version >> 8) & 0xff, version & 0xff);
+    if patch == 0 {
+        format!("{major}.{minor}")
+    } else {
+        format!("{major}.{minor}.{patch}")
+    }
 }
 
 fn brew_prefix() -> Result<PathBuf> {
@@ -530,10 +565,12 @@ struct MachInfo {
     libs: Ordered,
     /// `LC_RPATH` entries.
     rpaths: Ordered,
+    /// The oldest macOS version the binary supports, in Mach-O encoding.
+    min_macos: Option<u32>,
 }
 
 /// Reads the load commands of `bin`. For a universal binary, the commands of
-/// all architectures are merged.
+/// all architectures are merged, keeping the newest minimum macOS version.
 fn macho_info(bin: &Path) -> Result<MachInfo> {
     let data = fs::read(bin).with_context(|| format!("reading {}", bin.display()))?;
     let mach = Mach::parse(&data).with_context(|| format!("parsing {}", bin.display()))?;
@@ -546,6 +583,15 @@ fn macho_info(bin: &Path) -> Result<MachInfo> {
         }
         for rpath in &macho.rpaths {
             info.rpaths.push(rpath);
+        }
+        for command in &macho.load_commands {
+            let version = match command.command {
+                CommandVariant::BuildVersion(c) if c.platform == PLATFORM_MACOS => c.minos,
+                // Used instead by binaries targeting macOS 10.13 or older.
+                CommandVariant::VersionMinMacosx(c) => c.version,
+                _ => continue,
+            };
+            info.min_macos = info.min_macos.max(Some(version));
         }
     };
     match &mach {
@@ -726,6 +772,56 @@ mod tests {
         let error = bundle(&exe, Some(&fixture.path("prefix"))).unwrap_err();
         assert!(error.to_string().contains("not inside an app bundle"));
         assert!(!fixture.path("Contents").exists());
+    }
+
+    #[test]
+    fn sets_minimum_system_version() {
+        let fixture = Fixture::new();
+        let build = |out: &str, code: &str, version: &str, args: &[&str], libs: &[&str]| {
+            let min = format!("-mmacosx-version-min={version}");
+            fixture.clang(out, code, &[&[min.as_str()], args].concat(), libs);
+        };
+        let (f, g) = ("prefix/lib/libf.dylib", "prefix/lib/libg.dylib");
+        let (f_path, g_path) = (fixture.path(f), fixture.path(g));
+        let dylib = |path| ["-dynamiclib", "-install_name", path];
+        // Only the library reached through another one needs the newest version.
+        build(
+            f,
+            "int f(void) { return 0; }",
+            "12.3",
+            &dylib(f_path.to_str().unwrap()),
+            &[],
+        );
+        build(
+            g,
+            "int f(void); int g(void) { return f(); }",
+            "11.0",
+            &dylib(g_path.to_str().unwrap()),
+            &[f],
+        );
+        build(
+            "A.app/Contents/MacOS/app",
+            "int g(void); int main() { return g(); }",
+            "11.0",
+            &[],
+            &[g],
+        );
+        fixture.bundle().unwrap();
+
+        let output = Command::new("plutil")
+            .args(["-extract", "LSMinimumSystemVersion", "raw"])
+            .arg(fixture.path("A.app/Contents/Info.plist"))
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "12.3");
+        fixture.assert_standalone();
+    }
+
+    #[test]
+    fn formats_versions() {
+        assert_eq!(format_version(0x000a_0d00), "10.13");
+        assert_eq!(format_version(0x000b_0001), "11.0.1");
+        assert_eq!(format_version(0x001a_0000), "26.0");
     }
 
     #[test]
