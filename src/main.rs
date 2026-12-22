@@ -1,6 +1,3 @@
-// Without this, Windows opens a console window next to the GUI.
-#![cfg_attr(all(windows, feature = "gtk"), windows_subsystem = "windows")]
-
 use env_logger::Env;
 use input_capture::InputCaptureError;
 use input_emulation::InputEmulationError;

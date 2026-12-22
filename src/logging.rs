@@ -1,5 +1,6 @@
-//! Logging on Windows, where the GUI build is not a console application: it is
-//! started without a console and without standard handles.
+//! Logging on Windows, where `lan-mousew.exe` (see `cargo xtask bundle-windows`)
+//! is not a console application: it is started without a console and without
+//! standard handles.
 
 use std::{
     fs::{self, File, OpenOptions},
