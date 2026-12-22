@@ -23,6 +23,8 @@ const MACOS_SVG: &str = "target/icon-macos.svg";
 const SVG: &str = "lan-mouse-gtk/resources/de.feschber.LanMouse.svg";
 /// The icon of the Windows installers, relative to the workspace root.
 const WINDOWS_ICO: &str = "target/icon.ico";
+/// The logo in the window of the Windows setup, relative to the workspace root.
+const WINDOWS_LOGO: &str = "target/setup-logo.png";
 const APP_NAME: &str = "Lan Mouse.app";
 const EXECUTABLE: &str = "lan-mouse";
 
@@ -131,7 +133,8 @@ fn bundle_dylibs(_exec_path: &Path, _prefix: Option<&Path>) -> Result<()> {
 
 fn bundle_windows(root: &Path, release: bool, gtk_dir: Option<PathBuf>) -> Result<()> {
     let icon = root.join(WINDOWS_ICO);
-    icon::make_ico(&root.join(SVG), &icon)?;
+    let logo = root.join(WINDOWS_LOGO);
+    icon::make_windows(&root.join(SVG), &icon, &logo)?;
     cargo_build(root, release)?;
 
     let profile_dir = target_dir(root)?.join(if release { "release" } else { "debug" });
@@ -139,6 +142,7 @@ fn bundle_windows(root: &Path, release: bool, gtk_dir: Option<PathBuf>) -> Resul
         root,
         exe: &profile_dir.join("lan-mouse.exe"),
         icon: &icon,
+        logo: &logo,
         gtk_dir: &gtk_dir.unwrap_or_else(windows::default_gtk_dir),
         version: &app_version(root)?,
         release,
