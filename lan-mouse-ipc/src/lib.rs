@@ -266,6 +266,18 @@ pub enum FrontendRequest {
     UpdateLeaveHook(u64, Option<String>),
     /// save config file
     SaveConfiguration,
+    /// window identifier used to present input-capture / remote-desktop prompts.
+    /// The frontend always sends this once on startup (`None` if no handle is
+    /// available on this platform) so a service started with `--wait-for-window`
+    /// does not block forever. `None` also clears a previously sent identifier,
+    /// e.g. once the window was closed and its handle became invalid.
+    WindowIdentifier(Option<WindowIdentifier>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WindowIdentifier {
+    Wayland(String),
+    X11(u32),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
