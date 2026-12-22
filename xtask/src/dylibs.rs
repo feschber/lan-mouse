@@ -41,12 +41,7 @@ pub fn bundle(exec_path: &Path, prefix: Option<&Path>) -> Result<()> {
     let exec_path = fs::canonicalize(exec_path)
         .with_context(|| format!("executable {} not found", exec_path.display()))?;
     let exec_dir = exec_path.parent().context("executable has no parent")?;
-    // <bundle>/Contents/MacOS/<exec>
-    let bundle_path = exec_dir
-        .parent()
-        .and_then(Path::parent)
-        .context("executable is not inside an app bundle")?
-        .to_path_buf();
+    let bundle_path = bundle_root(&exec_path)?;
     let frameworks = bundle_path.join("Contents/Frameworks");
     fs::create_dir_all(&frameworks)?;
 
@@ -91,14 +86,16 @@ pub fn bundle(exec_path: &Path, prefix: Option<&Path>) -> Result<()> {
         install_name_tool(&["-add_rpath", FRAMEWORKS_RPATH], &exec_path)?;
     }
 
+    let mut nested_code = Vec::new();
+    collect_files(&frameworks, &mut nested_code)?;
+    check_references(&exec_path, &nested_code, &frameworks)?;
+
     // Nested code has to be signed inside-out: sign the bundled libraries
     // first, then the bundle itself (`codesign --deep` is deprecated).
     // Everything under Frameworks was copied there by bundle_lib, so every
     // file is Mach-O nested code and needs a signature -- matching on *.dylib
     // would leave a differently named library (e.g. a .so) unsigned and the
     // bundle seal invalid.
-    let mut nested_code = Vec::new();
-    collect_files(&frameworks, &mut nested_code)?;
     if !nested_code.is_empty() {
         run(Command::new("codesign")
             .args(["--force", "--sign", "-"])
@@ -106,9 +103,53 @@ pub fn bundle(exec_path: &Path, prefix: Option<&Path>) -> Result<()> {
     }
     run(Command::new("codesign")
         .args(["--force", "--sign", "-"])
-        .arg(&bundle_path))?;
+        .arg(bundle_path))?;
 
     println!("Done!");
+    Ok(())
+}
+
+/// The app bundle containing `exec_path`, which has to be
+/// `<name>.app/Contents/MacOS/<exec>`. Anything else is rejected, so that
+/// passing e.g. `target/debug/lan-mouse` does not write to an unrelated
+/// directory.
+fn bundle_root(exec_path: &Path) -> Result<&Path> {
+    exec_path
+        .parent()
+        .filter(|dir| dir.ends_with("Contents/MacOS"))
+        .and_then(|dir| dir.parent()?.parent())
+        .filter(|root| root.extension().is_some_and(|ext| ext == "app"))
+        .with_context(|| {
+            format!(
+                "{} is not inside an app bundle (<name>.app/Contents/MacOS/)",
+                exec_path.display()
+            )
+        })
+}
+
+/// Fails unless everything the bundle's binaries link to is part of macOS or
+/// of the bundle. This catches libraries that come from outside the prefix.
+fn check_references(exec_path: &Path, nested_code: &[PathBuf], frameworks: &Path) -> Result<()> {
+    let mut outside = Vec::new();
+    for bin in nested_code.iter().map(PathBuf::as_path).chain([exec_path]) {
+        for lib in macho_info(bin)?.libs.iter() {
+            let available = match lib.strip_prefix("@rpath/") {
+                Some(name) => frameworks.join(name).is_file(),
+                // System libraries only exist in the dyld shared cache, so
+                // they cannot be looked up on disk.
+                None => lib.starts_with("/usr/lib/") || lib.starts_with("/System/"),
+            };
+            if !available {
+                outside.push(format!("  {lib} (referenced by {})", bin.display()));
+            }
+        }
+    }
+    if !outside.is_empty() {
+        bail!(
+            "the bundle links to libraries it does not contain:\n{}",
+            outside.join("\n")
+        );
+    }
     Ok(())
 }
 
@@ -132,8 +173,9 @@ struct Bundler {
     /// `@executable_path`.
     exec_dir: PathBuf,
     /// Which library each bundled file name came from, as (identity, source
-    /// path), to detect two different libraries sharing a name.
-    bundled_from: HashMap<String, (PathBuf, PathBuf)>,
+    /// path), to detect two different libraries sharing a name. `None` for a
+    /// copy left over from an earlier run, whose origin is not known.
+    bundled_from: HashMap<String, Option<(PathBuf, PathBuf)>>,
     /// References that could not be found on this machine.
     unresolved: Vec<String>,
 }
@@ -204,17 +246,19 @@ impl Bundler {
                 continue;
             }
 
-            // An @rpath reference can stay as it is -- it resolves to the
-            // Frameworks directory through the RPATHs in the load chain.
+            // An @rpath/<base_name> reference can stay as it is -- it resolves
+            // to the Frameworks directory through the RPATHs in the load
+            // chain. Frameworks is flat, so one with subdirectories cannot.
             // @loader_path and @executable_path are relative to the loading
             // binary and to the executable, which is wrong once the library
             // has been moved into Frameworks, so rewrite those to @rpath.
-            if !reference.starts_with("@rpath/") {
+            let bundled_reference = format!("@rpath/{base_name}");
+            if *reference != bundled_reference {
                 println!(
-                    "Updating {} to reference @rpath/{base_name}...",
+                    "Updating {} to reference {bundled_reference}...",
                     bin.display()
                 );
-                install_name_tool(&["-change", reference, &format!("@rpath/{base_name}")], bin)?;
+                install_name_tool(&["-change", reference, &bundled_reference], bin)?;
             }
         }
 
@@ -261,13 +305,21 @@ impl Bundler {
             .find(|candidate| candidate.exists())
     }
 
-    /// Copies a library into Frameworks unless it is already there, gives it
+    /// Copies a library into Frameworks unless this run already did, gives it
     /// an install name of `@rpath/<base_name>` and recursively processes its
     /// own dependencies. Returns `false` (after warning) if `source` does not
     /// exist.
+    ///
+    /// A copy left over from an earlier run may only be half processed if that
+    /// run was interrupted, so it is replaced, or processed again in place if
+    /// `source` is the copy itself.
     fn bundle_lib(&mut self, base_name: &str, source: &Path) -> Result<bool> {
         // A reference the bundle already satisfies resolves to the copy itself.
         if source.starts_with(&self.frameworks) {
+            if !self.bundled_from.contains_key(base_name) {
+                self.bundled_from.insert(base_name.to_string(), None);
+                self.process_copy(base_name, source, &self.frameworks.clone())?;
+            }
             return Ok(true);
         }
         if !source.exists() {
@@ -283,7 +335,7 @@ impl Bundler {
         // <prefix>/opt/foo/lib/libfoo.dylib both point into the Cellar -- is
         // recognised as one library rather than as a collision.
         let identity = fs::canonicalize(source)?;
-        if let Some((previous, previous_source)) = self.bundled_from.get(base_name) {
+        if let Some(Some((previous, previous_source))) = self.bundled_from.get(base_name) {
             // Frameworks is flat, so a file name identifies a library. Two
             // different libraries sharing one name cannot both be bundled,
             // and the second binary's reference would be pointed at the first
@@ -300,14 +352,16 @@ impl Bundler {
             // Same library, already bundled.
             return Ok(true);
         }
-        self.bundled_from
-            .insert(base_name.to_string(), (identity, source.to_path_buf()));
+        self.bundled_from.insert(
+            base_name.to_string(),
+            Some((identity, source.to_path_buf())),
+        );
 
         let dest = self.frameworks.join(base_name);
-        // Left over from an earlier run: its references were fixed then, so
-        // there is nothing to copy or walk.
+        // Remove rather than overwrite: macOS caches code signatures per file
+        // and may kill a process loading one that was changed in place.
         if dest.exists() {
-            return Ok(true);
+            fs::remove_file(&dest)?;
         }
 
         println!("Copying {} -> {}", source.display(), dest.display());
@@ -316,29 +370,36 @@ impl Bundler {
         // Writable, so that `xattr -rd ... Lan\ Mouse.app` works.
         fs::set_permissions(&dest, fs::Permissions::from_mode(0o644))?;
 
+        // Pass the directory it came from so that @loader_path references can
+        // still be resolved against it.
+        let origin_dir = source.parent().unwrap_or(Path::new("/"));
+        self.process_copy(base_name, &dest, origin_dir)?;
+        Ok(true)
+    }
+
+    /// Makes `dest`, a library in Frameworks that came from `origin_dir`,
+    /// independent of the prefix. Processing a finished copy again is harmless.
+    fn process_copy(&mut self, base_name: &str, dest: &Path, origin_dir: &Path) -> Result<()> {
         println!(
             "Updating {} to have install_name of @rpath/{base_name}...",
             dest.display()
         );
-        install_name_tool(&["-id", &format!("@rpath/{base_name}")], &dest)?;
+        install_name_tool(&["-id", &format!("@rpath/{base_name}")], dest)?;
 
-        // Pass the directory it came from so that @loader_path references can
-        // still be resolved against it.
-        let origin_dir = source.parent().unwrap_or(Path::new("/"));
-        self.fix_references(&dest, origin_dir)?;
+        self.fix_references(dest, origin_dir)?;
 
         // Only now that its references have been resolved is it safe to drop
         // the build machine's prefix paths.
-        self.strip_prefix_rpaths(&dest)?;
+        self.strip_prefix_rpaths(dest)?;
 
         // Let the bundled libraries find each other directly, so they resolve
         // even when loaded outside the main executable's load chain (e.g. via
         // dlopen).
-        if !macho_info(&dest)?.rpaths.contains("@loader_path/.") {
-            install_name_tool(&["-add_rpath", "@loader_path/."], &dest)?;
+        if !macho_info(dest)?.rpaths.contains("@loader_path/.") {
+            install_name_tool(&["-add_rpath", "@loader_path/."], dest)?;
         }
 
-        Ok(true)
+        Ok(())
     }
 
     /// Removes `LC_RPATH` entries pointing into the prefix.
@@ -500,4 +561,209 @@ fn macho_info(bin: &Path) -> Result<MachInfo> {
         }
     }
     Ok(info)
+}
+
+/// These build small binaries with `clang`, which comes with the same command
+/// line tools as `install_name_tool`.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A directory with a library prefix, `libg` -> `libf` installed in it and
+    /// an app bundle whose executable links to `libg`.
+    struct Fixture {
+        dir: tempfile::TempDir,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let fixture = Self {
+                dir: tempfile::tempdir().unwrap(),
+            };
+            fs::create_dir_all(fixture.path("prefix/lib")).unwrap();
+            fs::create_dir_all(fixture.path("A.app/Contents/MacOS")).unwrap();
+            fs::write(
+                fixture.path("A.app/Contents/Info.plist"),
+                r#"<?xml version="1.0"?><plist version="1.0"><dict>
+                <key>CFBundleExecutable</key><string>app</string>
+                <key>CFBundleIdentifier</key><string>com.example.app</string>
+                <key>CFBundlePackageType</key><string>APPL</string>
+                </dict></plist>"#,
+            )
+            .unwrap();
+            fixture.lib("prefix/lib/libf.dylib", "int f(void) { return 0; }", &[]);
+            fixture.lib(
+                "prefix/lib/libg.dylib",
+                "int f(void); int g(void) { return f(); }",
+                &["prefix/lib/libf.dylib"],
+            );
+            fixture.exe(
+                "int g(void); int main() { return g(); }",
+                "prefix/lib/libg.dylib",
+            );
+            fixture
+        }
+
+        fn path(&self, path: &str) -> PathBuf {
+            // The temp dir is behind a symlink, which `bundle` resolves.
+            self.dir.path().canonicalize().unwrap().join(path)
+        }
+
+        fn clang(&self, out: &str, code: &str, args: &[&str], libs: &[&str]) {
+            let source = self.path("source.c");
+            fs::write(&source, code).unwrap();
+            run(Command::new("clang")
+                .arg("-Wl,-headerpad_max_install_names")
+                .args(args)
+                .arg(source)
+                .args(libs.iter().map(|lib| self.path(lib)))
+                .arg("-o")
+                .arg(self.path(out)))
+            .unwrap();
+        }
+
+        fn lib(&self, out: &str, code: &str, libs: &[&str]) {
+            let install_name = self.path(out);
+            let args = [
+                "-dynamiclib",
+                "-install_name",
+                install_name.to_str().unwrap(),
+            ];
+            self.clang(out, code, &args, libs);
+        }
+
+        fn exe(&self, code: &str, lib: &str) {
+            self.clang("A.app/Contents/MacOS/app", code, &[], &[lib]);
+        }
+
+        fn bundle(&self) -> Result<()> {
+            bundle(
+                &self.path("A.app/Contents/MacOS/app"),
+                Some(&self.path("prefix")),
+            )
+        }
+
+        /// Asserts that the app runs without the prefix.
+        fn assert_standalone(&self) {
+            fs::rename(self.path("prefix"), self.path("hidden")).unwrap();
+            run(&mut Command::new(self.path("A.app/Contents/MacOS/app"))).unwrap();
+            run(Command::new("codesign")
+                .args(["--verify", "--deep", "--strict"])
+                .arg(self.path("A.app")))
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn bundles_transitive_libraries() {
+        let fixture = Fixture::new();
+        fixture.bundle().unwrap();
+        fixture.assert_standalone();
+    }
+
+    #[test]
+    fn bundling_twice_is_harmless() {
+        let fixture = Fixture::new();
+        fixture.bundle().unwrap();
+        fixture.bundle().unwrap();
+        fixture.assert_standalone();
+    }
+
+    /// An earlier run was interrupted after copying `libg`.
+    fn leave_unprocessed_copy(fixture: &Fixture) {
+        let frameworks = fixture.path("A.app/Contents/Frameworks");
+        fs::create_dir_all(&frameworks).unwrap();
+        fs::copy(
+            fixture.path("prefix/lib/libg.dylib"),
+            frameworks.join("libg.dylib"),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn repairs_unprocessed_copy() {
+        let fixture = Fixture::new();
+        leave_unprocessed_copy(&fixture);
+        fixture.bundle().unwrap();
+        fixture.assert_standalone();
+    }
+
+    /// Like above, but the executable already refers to the copy.
+    #[test]
+    fn repairs_unprocessed_copy_in_place() {
+        let fixture = Fixture::new();
+        leave_unprocessed_copy(&fixture);
+        let old = fixture.path("prefix/lib/libg.dylib");
+        install_name_tool(
+            &["-change", old.to_str().unwrap(), "@rpath/libg.dylib"],
+            &fixture.path("A.app/Contents/MacOS/app"),
+        )
+        .unwrap();
+        fixture.bundle().unwrap();
+        fixture.assert_standalone();
+    }
+
+    #[test]
+    fn rejects_library_outside_prefix() {
+        let fixture = Fixture::new();
+        fs::create_dir(fixture.path("other")).unwrap();
+        fixture.lib("other/libh.dylib", "int h(void) { return 0; }", &[]);
+        fixture.exe(
+            "int h(void); int main() { return h(); }",
+            "other/libh.dylib",
+        );
+        let error = fixture.bundle().unwrap_err().to_string();
+        assert!(error.contains("other/libh.dylib"), "{error}");
+    }
+
+    #[test]
+    fn rejects_executable_outside_bundle() {
+        let fixture = Fixture::new();
+        fs::create_dir_all(fixture.path("target/debug")).unwrap();
+        let exe = fixture.path("target/debug/app");
+        fs::copy(fixture.path("A.app/Contents/MacOS/app"), &exe).unwrap();
+
+        let error = bundle(&exe, Some(&fixture.path("prefix"))).unwrap_err();
+        assert!(error.to_string().contains("not inside an app bundle"));
+        assert!(!fixture.path("Contents").exists());
+    }
+
+    #[test]
+    fn resolves_placeholders() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |path: &str| dir.path().join(path);
+        for file in ["origin/a", "exec/b", "abs/c", "prefix/lib/d"] {
+            fs::create_dir_all(path(file).parent().unwrap()).unwrap();
+            fs::write(path(file), "").unwrap();
+        }
+        let bundler = Bundler {
+            prefix: path("prefix").to_str().unwrap().to_string(),
+            frameworks: path("Frameworks"),
+            exec_dir: path("exec"),
+            bundled_from: HashMap::new(),
+            unresolved: Vec::new(),
+        };
+        let mut rpaths = Ordered::default();
+        for rpath in ["@loader_path", "@executable_path/."] {
+            rpaths.push(rpath);
+        }
+        rpaths.push(path("abs").to_str().unwrap());
+
+        for (reference, expected) in [
+            ("@loader_path/a", Some("origin/a")),
+            ("@executable_path/b", Some("exec/b")),
+            ("@rpath/a", Some("origin/a")),
+            ("@rpath/b", Some("exec/b")),
+            ("@rpath/c", Some("abs/c")),
+            // Falls back to the prefix's lib directory.
+            ("@rpath/d", Some("prefix/lib/d")),
+            ("@loader_path/missing", None),
+        ] {
+            assert_eq!(
+                bundler.resolve_ref(reference, &path("origin"), &rpaths),
+                expected.map(path),
+                "{reference}"
+            );
+        }
+    }
 }

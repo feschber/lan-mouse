@@ -11,6 +11,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
+use cargo_metadata::MetadataCommand;
 use clap::{Parser, Subcommand};
 
 /// Where `[package.metadata.bundle]` in Cargo.toml expects the macOS icon. This
@@ -74,9 +75,13 @@ fn main() -> Result<()> {
             target,
             prefix,
         } => {
+            // Fail before building anything.
+            if !cfg!(target_os = "macos") {
+                bail!("bundle-macos only runs on macOS");
+            }
             icon::make(&root.join(SVG), &root.join(MACOS_SVG))?;
             cargo_bundle(&root, release, target.as_deref())?;
-            let exec_path = bundle_executable(&root, release, target.as_deref());
+            let exec_path = bundle_executable(&root, release, target.as_deref())?;
             bundle_dylibs(&exec_path, prefix.as_deref())
         }
         Task::Icon { svg, out } => icon::make(
@@ -84,7 +89,10 @@ fn main() -> Result<()> {
             &out.unwrap_or_else(|| root.join(MACOS_SVG)),
         ),
         Task::Dylibs { prefix, exec_path } => {
-            let exec_path = exec_path.unwrap_or_else(|| bundle_executable(&root, false, None));
+            let exec_path = match exec_path {
+                Some(exec_path) => exec_path,
+                None => bundle_executable(&root, false, None)?,
+            };
             bundle_dylibs(&exec_path, prefix.as_deref())
         }
     }
@@ -107,6 +115,17 @@ fn workspace_root() -> PathBuf {
         .to_path_buf()
 }
 
+/// The target directory, which the environment or a Cargo config can change.
+/// cargo-bundle determines it the same way.
+fn target_dir(root: &Path) -> Result<PathBuf> {
+    let metadata = MetadataCommand::new()
+        .current_dir(root)
+        .no_deps()
+        .exec()
+        .context("reading cargo metadata")?;
+    Ok(metadata.target_directory.into())
+}
+
 fn cargo_bundle(root: &Path, release: bool, target: Option<&str>) -> Result<()> {
     let mut cmd = Command::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
     // Only the .app: by default cargo-bundle also builds a .dmg, which would
@@ -123,18 +142,17 @@ fn cargo_bundle(root: &Path, release: bool, target: Option<&str>) -> Result<()> 
 }
 
 /// The main executable of the bundle `cargo bundle` creates.
-fn bundle_executable(root: &Path, release: bool, target: Option<&str>) -> PathBuf {
-    let mut dir = env::var_os("CARGO_TARGET_DIR")
-        .map(|dir| root.join(dir))
-        .unwrap_or_else(|| root.join("target"));
+fn bundle_executable(root: &Path, release: bool, target: Option<&str>) -> Result<PathBuf> {
+    let mut dir = target_dir(root)?;
     if let Some(target) = target {
         dir.push(target);
     }
     dir.push(if release { "release" } else { "debug" });
-    dir.join("bundle/osx")
+    Ok(dir
+        .join("bundle/osx")
         .join(APP_NAME)
         .join("Contents/MacOS")
-        .join(EXECUTABLE)
+        .join(EXECUTABLE))
 }
 
 /// Runs `cmd`, failing if it does not exit successfully.
