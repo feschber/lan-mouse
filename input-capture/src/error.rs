@@ -40,6 +40,12 @@ pub enum CaptureError {
     #[cfg(libei)]
     #[error("libei disconnected - reason: `{0}`")]
     Disconnected(String),
+    #[cfg(libei)]
+    #[error("compositor did not report a cursor position on activation")]
+    NoCursorPosition,
+    #[cfg(libei)]
+    #[error("no capture barrier matches the activation")]
+    NoMatchingBarrier,
     #[cfg(target_os = "macos")]
     #[error("failed to warp mouse cursor: `{0}`")]
     WarpCursor(CGError),
