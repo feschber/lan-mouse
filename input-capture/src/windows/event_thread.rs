@@ -15,16 +15,20 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::Input::{
+    GetRawInputData, HRAWINPUT, MOUSE_MOVE_ABSOLUTE, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER,
+    RID_INPUT, RIDEV_INPUTSINK, RIM_TYPEMOUSE, RegisterRawInputDevices,
+};
 use windows::core::{PCWSTR, w};
 
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, CreateWindowExW, DispatchMessageW, EDD_GET_DEVICE_INTERFACE_NAME, GetMessageW,
-    HOOKPROC, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, PeekMessageW,
-    PostThreadMessageW, RegisterClassW, SetWindowsHookExW, TranslateMessage, WH_KEYBOARD_LL,
-    WH_MOUSE_LL, WINDOW_STYLE, WM_DISPLAYCHANGE, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_USER, WM_XBUTTONDOWN,
-    WM_XBUTTONUP, WNDCLASSW, WNDPROC,
+    CallNextHookEx, CreateWindowExW, DefWindowProcW, DispatchMessageW,
+    EDD_GET_DEVICE_INTERFACE_NAME, GetMessageW, HOOKPROC, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, MSG,
+    MSLLHOOKSTRUCT, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, RegisterClassW,
+    SetWindowsHookExW, TranslateMessage, WH_KEYBOARD_LL, WH_MOUSE_LL, WINDOW_STYLE,
+    WM_DISPLAYCHANGE, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+    WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_USER, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WNDPROC,
 };
 
 use input_event::{
@@ -123,7 +127,18 @@ thread_local! {
     static PREV_POS: Cell<Option<(i32, i32)>> = const { Cell::new(None) };
     /// displays and generation counter
     static DISPLAYS: RefCell<(Vec<RECT>, i32)> = const { RefCell::new((Vec::new(), 0)) };
+    /// hook motion events seen since the last relative raw input motion
+    static HOOK_MOVES_WITHOUT_RAW: Cell<u32> = const { Cell::new(0) };
 }
+
+/// Captured motion is taken from raw input, which carries the device's own
+/// deltas before Windows applies pointer speed and acceleration. The low-level
+/// hook still swallows the moves, but only falls back to sending its own
+/// (accelerated) deltas after this many moves without any relative raw input,
+/// e.g. if registration failed or the device reports absolute positions
+/// (tablets, remote desktop). The margin covers hook calls being dispatched
+/// ahead of queued WM_INPUT messages.
+const RAW_INPUT_GRACE_MOVES: u32 = 32;
 
 fn get_msg() -> Option<MSG> {
     unsafe {
@@ -211,8 +226,8 @@ fn start_routine(
         }
     }
 
-    /* window is used ro receive WM_DISPLAYCHANGE messages */
-    unsafe {
+    /* window is used ro receive WM_DISPLAYCHANGE and WM_INPUT messages */
+    let window = unsafe {
         CreateWindowExW(
             Default::default(),
             w!("lan-mouse-message-window-class"),
@@ -227,8 +242,10 @@ fn start_routine(
             Some(instance),
             None,
         )
-        .expect("CreateWindowExW");
-    }
+        .expect("CreateWindowExW")
+    };
+
+    register_raw_mouse_input(window);
 
     /* run message loop */
     while let Some(msg) = get_msg() {
@@ -360,16 +377,83 @@ unsafe extern "system" fn kybrd_proc(ncode: i32, wparam: WPARAM, lparam: LPARAM)
 }
 
 unsafe extern "system" fn window_proc(
-    _hwnd: HWND,
+    hwnd: HWND,
     uint: u32,
-    _wparam: WPARAM,
-    _lparam: LPARAM,
+    wparam: WPARAM,
+    lparam: LPARAM,
 ) -> LRESULT {
-    if uint == WM_DISPLAYCHANGE {
-        log::debug!("display resolution changed");
-        DISPLAY_RESOLUTION_GENERATION.fetch_add(1, Ordering::Release);
+    match uint {
+        WM_DISPLAYCHANGE => {
+            log::debug!("display resolution changed");
+            DISPLAY_RESOLUTION_GENERATION.fetch_add(1, Ordering::Release);
+        }
+        WM_INPUT => {
+            handle_raw_input(lparam);
+            /* lets the system clean up the raw input data */
+            return unsafe { DefWindowProcW(hwnd, uint, wparam, lparam) };
+        }
+        _ => {}
     }
     LRESULT(1)
+}
+
+/// Receive raw mouse input on `window`, also while it is not in the foreground.
+fn register_raw_mouse_input(window: HWND) {
+    let device = RAWINPUTDEVICE {
+        usUsagePage: 0x01, // generic desktop
+        usUsage: 0x02,     // mouse
+        dwFlags: RIDEV_INPUTSINK,
+        hwndTarget: window,
+    };
+    let size = std::mem::size_of::<RAWINPUTDEVICE>() as u32;
+    if let Err(e) = unsafe { RegisterRawInputDevices(&[device], size) } {
+        log::warn!("failed to register for raw mouse input, sending accelerated motion: {e}");
+        HOOK_MOVES_WITHOUT_RAW.set(u32::MAX);
+    }
+}
+
+fn handle_raw_input(lparam: LPARAM) {
+    let mut raw = RAWINPUT::default();
+    let mut size = std::mem::size_of::<RAWINPUT>() as u32;
+    let header_size = std::mem::size_of::<RAWINPUTHEADER>() as u32;
+    let ret = unsafe {
+        GetRawInputData(
+            HRAWINPUT(lparam.0 as _),
+            RID_INPUT,
+            Some(addr_of_mut!(raw).cast()),
+            &mut size,
+            header_size,
+        )
+    };
+    if ret == u32::MAX {
+        log::warn!("GetRawInputData failed");
+        return;
+    }
+    if raw.header.dwType != RIM_TYPEMOUSE.0 {
+        return;
+    }
+    let mouse = unsafe { raw.data.mouse };
+    /* absolute positions are left to the hook */
+    if mouse.usFlags.0 & MOUSE_MOVE_ABSOLUTE.0 != 0 {
+        return;
+    }
+    let (dx, dy) = (mouse.lLastX, mouse.lLastY);
+    if dx == 0 && dy == 0 {
+        return;
+    }
+    HOOK_MOVES_WITHOUT_RAW.set(0);
+
+    let Some(pos) = ACTIVE_CLIENT.get() else {
+        return;
+    };
+    let event = PointerEvent::Motion {
+        time: 0,
+        dx: dx as f64,
+        dy: dy as f64,
+    };
+    if let Err(e) = try_send_event(pos, CaptureEvent::Input(Event::Pointer(event))) {
+        log::warn!("e: {e}");
+    }
 }
 
 static DISPLAY_RESOLUTION_GENERATION: AtomicI32 = AtomicI32::new(1);
@@ -520,6 +604,15 @@ fn to_mouse_event(wparam: WPARAM, lparam: LPARAM) -> Option<PointerEvent> {
             state: 0,
         }),
         WPARAM(p) if p == WM_MOUSEMOVE as usize => {
+            let moves = HOOK_MOVES_WITHOUT_RAW.get().saturating_add(1);
+            HOOK_MOVES_WITHOUT_RAW.set(moves);
+            if moves <= RAW_INPUT_GRACE_MOVES {
+                /* motion is sent from raw input instead */
+                return None;
+            }
+            if moves == RAW_INPUT_GRACE_MOVES + 1 {
+                log::warn!("no relative raw input motion, sending accelerated cursor motion");
+            }
             let (x, y) = (mouse_low_level.pt.x, mouse_low_level.pt.y);
             let (ex, ey) = ENTRY_POINT.get();
             let (dx, dy) = (x - ex, y - ey);
