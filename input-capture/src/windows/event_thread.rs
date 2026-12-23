@@ -23,12 +23,16 @@ use windows::core::{PCWSTR, w};
 
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DispatchMessageW,
-    EDD_GET_DEVICE_INTERFACE_NAME, GetMessageW, HOOKPROC, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, MSG,
-    MSLLHOOKSTRUCT, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, RegisterClassW,
-    SetWindowsHookExW, TranslateMessage, WH_KEYBOARD_LL, WH_MOUSE_LL, WINDOW_STYLE,
-    WM_DISPLAYCHANGE, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
-    WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP,
-    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_USER, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WNDPROC,
+    EDD_GET_DEVICE_INTERFACE_NAME, GetMessageTime, GetMessageW, GetSystemMetrics, HOOKPROC,
+    KBDLLHOOKSTRUCT, LLKHF_EXTENDED, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, PeekMessageW,
+    PostThreadMessageW, RI_MOUSE_BUTTON_4_DOWN, RI_MOUSE_BUTTON_4_UP, RI_MOUSE_BUTTON_5_DOWN,
+    RI_MOUSE_BUTTON_5_UP, RI_MOUSE_HWHEEL, RI_MOUSE_LEFT_BUTTON_DOWN, RI_MOUSE_LEFT_BUTTON_UP,
+    RI_MOUSE_MIDDLE_BUTTON_DOWN, RI_MOUSE_MIDDLE_BUTTON_UP, RI_MOUSE_RIGHT_BUTTON_DOWN,
+    RI_MOUSE_RIGHT_BUTTON_UP, RI_MOUSE_WHEEL, RegisterClassW, SM_SWAPBUTTON, SetWindowsHookExW,
+    TranslateMessage, WH_KEYBOARD_LL, WH_MOUSE_LL, WINDOW_STYLE, WM_DISPLAYCHANGE, WM_INPUT,
+    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
+    WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN,
+    WM_SYSKEYUP, WM_USER, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WNDPROC,
 };
 
 use input_event::{
@@ -123,12 +127,16 @@ thread_local! {
     static EVENT_TX: RefCell<Option<Sender<(Position, CaptureEvent)>>> = const { RefCell::new(None) };
     /// position of barrier entry
     static ENTRY_POINT: Cell<(i32, i32)> = const { Cell::new((0, 0)) };
+    /// time of the hook event that entered the barrier
+    static ENTRY_TIME: Cell<u32> = const { Cell::new(0) };
     /// previous mouse position
     static PREV_POS: Cell<Option<(i32, i32)>> = const { Cell::new(None) };
     /// displays and generation counter
     static DISPLAYS: RefCell<(Vec<RECT>, i32)> = const { RefCell::new((Vec::new(), 0)) };
     /// hook motion events seen since the last relative raw input motion
     static HOOK_MOVES_WITHOUT_RAW: Cell<u32> = const { Cell::new(0) };
+    /// captured hook events of any kind seen since the last raw mouse input
+    static HOOK_EVENTS_WITHOUT_RAW: Cell<u32> = const { Cell::new(0) };
 }
 
 /// Captured motion is taken from raw input, which carries the device's own
@@ -138,7 +146,12 @@ thread_local! {
 /// e.g. if registration failed or the device reports absolute positions
 /// (tablets, remote desktop). The margin covers hook calls being dispatched
 /// ahead of queued WM_INPUT messages.
-const RAW_INPUT_GRACE_MOVES: u32 = 32;
+///
+/// Buttons and wheel are taken from raw input as well, so that they stay in
+/// order with the motion. Devices reporting absolute positions still deliver
+/// them as raw input, so the hook only sends them after this many events
+/// without any raw mouse input at all.
+const RAW_INPUT_GRACE_EVENTS: u32 = 32;
 
 fn get_msg() -> Option<MSG> {
     unsafe {
@@ -321,6 +334,7 @@ fn check_client_activation(wparam: WPARAM, lparam: LPARAM) -> bool {
         display_util::clamp_to_display_bounds(displays, prev_pos, curr_pos)
     });
     ENTRY_POINT.replace(entry_point);
+    ENTRY_TIME.set(mouse_low_level.time);
 
     /* notify main thread */
     log::debug!("ENTERED @ {prev_pos:?} -> {curr_pos:?}");
@@ -342,6 +356,13 @@ unsafe extern "system" fn mouse_proc(ncode: i32, wparam: WPARAM, lparam: LPARAM)
     let Some(pos) = ACTIVE_CLIENT.get() else {
         return LRESULT(1);
     };
+
+    let events = HOOK_EVENTS_WITHOUT_RAW.get().saturating_add(1);
+    HOOK_EVENTS_WITHOUT_RAW.set(events);
+    if wparam.0 != WM_MOUSEMOVE as usize && events <= RAW_INPUT_GRACE_EVENTS {
+        /* buttons and wheel are sent from raw input instead */
+        return LRESULT(1);
+    }
 
     /* convert to lan-mouse event */
     let Some(pointer_event) = to_mouse_event(wparam, lparam) else {
@@ -409,6 +430,7 @@ fn register_raw_mouse_input(window: HWND) {
     if let Err(e) = unsafe { RegisterRawInputDevices(&[device], size) } {
         log::warn!("failed to register for raw mouse input, sending accelerated motion: {e}");
         HOOK_MOVES_WITHOUT_RAW.set(u32::MAX);
+        HOOK_EVENTS_WITHOUT_RAW.set(u32::MAX);
     }
 }
 
@@ -432,28 +454,97 @@ fn handle_raw_input(lparam: LPARAM) {
     if raw.header.dwType != RIM_TYPEMOUSE.0 {
         return;
     }
+    HOOK_EVENTS_WITHOUT_RAW.set(0);
+
     let mouse = unsafe { raw.data.mouse };
     /* absolute positions are left to the hook */
-    if mouse.usFlags.0 & MOUSE_MOVE_ABSOLUTE.0 != 0 {
-        return;
-    }
+    let relative = mouse.usFlags.0 & MOUSE_MOVE_ABSOLUTE.0 == 0;
     let (dx, dy) = (mouse.lLastX, mouse.lLastY);
-    if dx == 0 && dy == 0 {
-        return;
+    let motion = relative && (dx != 0 || dy != 0);
+    if motion {
+        HOOK_MOVES_WITHOUT_RAW.set(0);
     }
-    HOOK_MOVES_WITHOUT_RAW.set(0);
 
     let Some(pos) = ACTIVE_CLIENT.get() else {
         return;
     };
-    let event = PointerEvent::Motion {
-        time: 0,
-        dx: dx as f64,
-        dy: dy as f64,
-    };
+
+    /* input queued before the barrier was crossed already went to local applications */
+    let time = unsafe { GetMessageTime() } as u32;
+    if (time.wrapping_sub(ENTRY_TIME.get()) as i32) < 0 {
+        return;
+    }
+
+    if motion {
+        send_raw_event(
+            pos,
+            PointerEvent::Motion {
+                time: 0,
+                dx: dx as f64,
+                dy: dy as f64,
+            },
+        );
+    }
+
+    let buttons = unsafe { mouse.Anonymous.Anonymous };
+    let swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
+    for event in raw_button_events(buttons.usButtonFlags, buttons.usButtonData, swapped) {
+        send_raw_event(pos, event);
+    }
+}
+
+fn send_raw_event(pos: Position, event: PointerEvent) {
     if let Err(e) = try_send_event(pos, CaptureEvent::Input(Event::Pointer(event))) {
         log::warn!("e: {e}");
     }
+}
+
+/// Translate the button and wheel part of a raw input packet, which may contain
+/// several transitions at once. Raw input reports physical buttons, `swapped`
+/// applies the user's primary button setting.
+fn raw_button_events(flags: u16, data: u16, swapped: bool) -> Vec<PointerEvent> {
+    let (left, right) = if swapped {
+        (BTN_RIGHT, BTN_LEFT)
+    } else {
+        (BTN_LEFT, BTN_RIGHT)
+    };
+    let flags = flags as u32;
+    let mut events: Vec<_> = [
+        (RI_MOUSE_LEFT_BUTTON_DOWN, left, 1),
+        (RI_MOUSE_LEFT_BUTTON_UP, left, 0),
+        (RI_MOUSE_RIGHT_BUTTON_DOWN, right, 1),
+        (RI_MOUSE_RIGHT_BUTTON_UP, right, 0),
+        (RI_MOUSE_MIDDLE_BUTTON_DOWN, BTN_MIDDLE, 1),
+        (RI_MOUSE_MIDDLE_BUTTON_UP, BTN_MIDDLE, 0),
+        (RI_MOUSE_BUTTON_4_DOWN, BTN_BACK, 1),
+        (RI_MOUSE_BUTTON_4_UP, BTN_BACK, 0),
+        (RI_MOUSE_BUTTON_5_DOWN, BTN_FORWARD, 1),
+        (RI_MOUSE_BUTTON_5_UP, BTN_FORWARD, 0),
+    ]
+    .into_iter()
+    .filter(|(flag, ..)| flags & flag != 0)
+    .map(|(_, button, state)| PointerEvent::Button {
+        time: 0,
+        button,
+        state,
+    })
+    .collect();
+
+    /* the wheel delta is a signed value */
+    let delta = data as i16 as i32;
+    if flags & RI_MOUSE_WHEEL != 0 {
+        events.push(PointerEvent::AxisDiscrete120 {
+            axis: 0,
+            value: -delta,
+        });
+    }
+    if flags & RI_MOUSE_HWHEEL != 0 {
+        events.push(PointerEvent::AxisDiscrete120 {
+            axis: 1, // Horizontal
+            value: delta,
+        });
+    }
+    events
 }
 
 static DISPLAY_RESOLUTION_GENERATION: AtomicI32 = AtomicI32::new(1);
@@ -606,11 +697,11 @@ fn to_mouse_event(wparam: WPARAM, lparam: LPARAM) -> Option<PointerEvent> {
         WPARAM(p) if p == WM_MOUSEMOVE as usize => {
             let moves = HOOK_MOVES_WITHOUT_RAW.get().saturating_add(1);
             HOOK_MOVES_WITHOUT_RAW.set(moves);
-            if moves <= RAW_INPUT_GRACE_MOVES {
+            if moves <= RAW_INPUT_GRACE_EVENTS {
                 /* motion is sent from raw input instead */
                 return None;
             }
-            if moves == RAW_INPUT_GRACE_MOVES + 1 {
+            if moves == RAW_INPUT_GRACE_EVENTS + 1 {
                 log::warn!("no relative raw input motion, sending accelerated cursor motion");
             }
             let (x, y) = (mouse_low_level.pt.x, mouse_low_level.pt.y);
@@ -647,5 +738,68 @@ fn to_mouse_event(wparam: WPARAM, lparam: LPARAM) -> Option<PointerEvent> {
             log::warn!("unknown mouse event: {w:?}");
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn button(button: u32, state: u32) -> PointerEvent {
+        PointerEvent::Button {
+            time: 0,
+            button,
+            state,
+        }
+    }
+
+    #[test]
+    fn raw_buttons() {
+        assert_eq!(raw_button_events(0, 0, false), vec![]);
+        for (flag, btn, state) in [
+            (0x001, BTN_LEFT, 1),
+            (0x002, BTN_LEFT, 0),
+            (0x004, BTN_RIGHT, 1),
+            (0x008, BTN_RIGHT, 0),
+            (0x010, BTN_MIDDLE, 1),
+            (0x020, BTN_MIDDLE, 0),
+            (0x040, BTN_BACK, 1),
+            (0x080, BTN_BACK, 0),
+            (0x100, BTN_FORWARD, 1),
+            (0x200, BTN_FORWARD, 0),
+        ] {
+            assert_eq!(raw_button_events(flag, 0, false), vec![button(btn, state)]);
+        }
+    }
+
+    #[test]
+    fn raw_buttons_combined_in_one_packet() {
+        assert_eq!(
+            raw_button_events(0x001 | 0x008, 0, false),
+            vec![button(BTN_LEFT, 1), button(BTN_RIGHT, 0)]
+        );
+    }
+
+    #[test]
+    fn raw_buttons_swapped() {
+        assert_eq!(
+            raw_button_events(0x001, 0, true),
+            vec![button(BTN_RIGHT, 1)]
+        );
+        assert_eq!(raw_button_events(0x008, 0, true), vec![button(BTN_LEFT, 0)]);
+        assert_eq!(
+            raw_button_events(0x010, 0, true),
+            vec![button(BTN_MIDDLE, 1)]
+        );
+    }
+
+    #[test]
+    fn raw_wheel() {
+        let down = -120i16 as u16;
+        let axis = |axis, value| vec![PointerEvent::AxisDiscrete120 { axis, value }];
+        assert_eq!(raw_button_events(0x400, 120, false), axis(0, -120));
+        assert_eq!(raw_button_events(0x400, down, false), axis(0, 120));
+        assert_eq!(raw_button_events(0x800, 120, false), axis(1, 120));
+        assert_eq!(raw_button_events(0x800, down, false), axis(1, -120));
     }
 }
