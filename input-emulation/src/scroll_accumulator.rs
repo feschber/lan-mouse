@@ -37,14 +37,17 @@ impl Scroll120Accumulator {
     /// horizontal) and return the number of whole steps that should be
     /// emitted now, keeping the sub-step remainder for the next event.
     ///
-    /// Truncation is toward zero, so the remainder always keeps the sign of the
-    /// accumulated scroll and direction changes cancel out rather than latch.
+    /// A change of direction discards the remainder, so reversing responds
+    /// immediately instead of first having to cancel out the old direction.
     pub(crate) fn accumulate(&mut self, axis: u8, value: i32) -> i32 {
         let acc = if axis == 0 {
             &mut self.vertical
         } else {
             &mut self.horizontal
         };
+        if value.signum() * acc.signum() < 0 {
+            *acc = 0;
+        }
         *acc += value;
         let steps = *acc / self.units_per_step;
         *acc -= steps * self.units_per_step;
@@ -102,10 +105,22 @@ mod test {
     }
 
     #[test]
-    fn direction_change_cancels_rather_than_latching() {
+    fn direction_change_discards_remainder() {
         let mut a = Scroll120Accumulator::default();
-        assert_eq!(a.accumulate(0, 60), 0);
-        assert_eq!(a.accumulate(0, -60), 0);
+        assert_eq!(a.accumulate(0, 100), 0);
+        // without the reset, this would only cancel out the 100 above
         assert_eq!(a.accumulate(0, -120), -1);
+        assert_eq!(a.accumulate(0, -60), 0);
+        assert_eq!(a.accumulate(0, 60), 0);
+        assert_eq!(a.accumulate(0, 60), 1);
+    }
+
+    #[test]
+    fn direction_change_resets_each_axis_separately() {
+        let mut a = Scroll120Accumulator::default();
+        assert_eq!(a.accumulate(0, 100), 0);
+        assert_eq!(a.accumulate(1, -100), 0);
+        assert_eq!(a.accumulate(0, 20), 1);
+        assert_eq!(a.accumulate(1, -20), -1);
     }
 }
