@@ -356,6 +356,11 @@ fn get_display_bounds(display: CGDirectDisplayID) -> (CGFloat, CGFloat, CGFloat,
     }
 }
 
+/// `CGDisplayBounds` returns an empty rect for displays that no longer exist.
+fn is_empty((min_x, min_y, max_x, max_y): (CGFloat, CGFloat, CGFloat, CGFloat)) -> bool {
+    max_x <= min_x || max_y <= min_y
+}
+
 /// Returns the active display closest to the given point.
 /// Used when the cursor is not on any display, which can happen
 /// after the display configuration changed (e.g. a display was removed).
@@ -372,7 +377,8 @@ fn get_nearest_display(x: CGFloat, y: CGFloat) -> Option<CGDirectDisplayID> {
         y,
         displays
             .into_iter()
-            .map(|display| (display, get_display_bounds(display))),
+            .map(|display| (display, get_display_bounds(display)))
+            .filter(|(_, bounds)| !is_empty(*bounds)),
     )
 }
 
@@ -421,7 +427,13 @@ fn clamp_to_screen_space(
     let new_y = current_y + dy;
 
     let final_display = get_display_at_point(new_x, new_y).unwrap_or(current_display);
-    let (min_x, min_y, max_x, max_y) = get_display_bounds(final_display);
+    let bounds = get_display_bounds(final_display);
+    // the display may have been removed in the meantime; clamp panics if min > max
+    if is_empty(bounds) {
+        log::warn!("display {final_display} has no valid bounds");
+        return (current_x, current_y);
+    }
+    let (min_x, min_y, max_x, max_y) = bounds;
 
     (
         new_x.clamp(min_x, max_x - 1.),
@@ -813,10 +825,17 @@ mod tests {
         assert!(is_arrow_key(0x7B) && !is_arrow_key(0x69));
     }
 
-    use super::nearest_display;
+    use super::{is_empty, nearest_display};
 
     const LEFT: (u32, (f64, f64, f64, f64)) = (1, (0., 0., 1920., 1080.));
     const RIGHT: (u32, (f64, f64, f64, f64)) = (2, (1920., 0., 3840., 1080.));
+
+    #[test]
+    fn removed_display_bounds_are_empty() {
+        assert!(is_empty((0., 0., 0., 0.)));
+        assert!(!is_empty(LEFT.1));
+        assert!(!is_empty((-1440., -900., 0., 0.)));
+    }
 
     #[test]
     fn nearest_display_no_displays() {
