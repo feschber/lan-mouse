@@ -1,8 +1,8 @@
 /// Accumulates high-resolution scroll deltas into whole steps (120 units by default).
 ///
 /// A classic mouse wheel emits exactly +/-120 per detent, and several emulation
-/// backends assume that: they divide by 120, or hand the raw value to a receiver
-/// that only acts on whole steps. High-resolution wheels break the assumption --
+/// backends assume that: they divide by 120, or emit one whole step per event
+/// regardless of its value. High-resolution wheels break the assumption --
 /// a Logitech MX Master reports fractions of a detent (16, 24, 32, ...), so every
 /// event truncates toward zero and scrolling silently does nothing at all.
 ///
