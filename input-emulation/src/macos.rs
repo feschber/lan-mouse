@@ -34,6 +34,9 @@ const DEFAULT_REPEAT_DELAY: Duration = Duration::from_millis(500);
 const DEFAULT_REPEAT_INTERVAL: Duration = Duration::from_millis(32);
 const DOUBLE_CLICK_INTERVAL: Duration = Duration::from_millis(500);
 
+/// lines scrolled per wheel detent (120 units)
+const LINES_PER_STEP: i32 = 3;
+
 pub(crate) struct MacOSEmulation {
     /// global event source for all events
     event_source: CGEventSource,
@@ -53,7 +56,7 @@ pub(crate) struct MacOSEmulation {
     notify_repeat_task: Arc<Notify>,
     /// cached key for `natural_scroll_enabled`
     natural_scroll_key: CFString,
-    /// scroll accumulator
+    /// accumulates high-resolution scroll into whole lines
     scroll_accumulator: Scroll120Accumulator,
 }
 
@@ -101,7 +104,7 @@ impl MacOSEmulation {
             notify_repeat_task: Arc::new(Notify::new()),
             modifier_state: Rc::new(Cell::new(XMods::empty())),
             natural_scroll_key: CFString::new("com.apple.swipescrolldirection"),
-            scroll_accumulator: Scroll120Accumulator::default(),
+            scroll_accumulator: Scroll120Accumulator::new(120 / LINES_PER_STEP),
         })
     }
 
@@ -548,31 +551,33 @@ impl Emulation for MacOSEmulation {
                         } else {
                             -value
                         };
-                        const LINES_PER_STEP: i32 = 3;
-                        let steps = self.scroll_accumulator.accumulate(axis, value);
+                        let lines = self.scroll_accumulator.accumulate(axis, value);
                         let (count, wheel1, wheel2, wheel3) = match axis {
-                            0 => (1, steps * LINES_PER_STEP, 0, 0), // 0 = vertical => 1 scroll wheel device (y axis)
-                            1 => (2, 0, steps * LINES_PER_STEP, 0), // 1 = horizontal => 2 scroll wheel devices (y, x) -> (0, x)
+                            0 => (1, lines, 0, 0), // 0 = vertical => 1 scroll wheel device (y axis)
+                            1 => (2, 0, lines, 0), // 1 = horizontal => 2 scroll wheel devices (y, x) -> (0, x)
                             _ => {
                                 log::warn!("invalid scroll event: {axis}, {value}");
                                 return Ok(());
                             }
                         };
-                        let event = match CGEvent::new_scroll_event(
-                            self.event_source.clone(),
-                            ScrollEventUnit::LINE,
-                            count,
-                            wheel1,
-                            wheel2,
-                            wheel3,
-                        ) {
-                            Ok(e) => e,
-                            Err(()) => {
-                                log::warn!("scroll event creation failed!");
-                                return Ok(());
-                            }
-                        };
-                        event.post(CGEventTapLocation::HID);
+                        // no whole line yet => don't post an empty event
+                        if lines != 0 {
+                            let event = match CGEvent::new_scroll_event(
+                                self.event_source.clone(),
+                                ScrollEventUnit::LINE,
+                                count,
+                                wheel1,
+                                wheel2,
+                                wheel3,
+                            ) {
+                                Ok(e) => e,
+                                Err(()) => {
+                                    log::warn!("scroll event creation failed!");
+                                    return Ok(());
+                                }
+                            };
+                            event.post(CGEventTapLocation::HID);
+                        }
                     }
                 }
 

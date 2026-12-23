@@ -1,4 +1,4 @@
-/// Accumulates high-resolution scroll deltas into whole 120-unit steps.
+/// Accumulates high-resolution scroll deltas into whole steps (120 units by default).
 ///
 /// A classic mouse wheel emits exactly +/-120 per detent, and several emulation
 /// backends assume that: they divide by 120, or hand the raw value to a receiver
@@ -7,16 +7,34 @@
 /// event truncates toward zero and scrolling silently does nothing at all.
 ///
 /// Accumulating the remainder restores one emitted step per 120 units received,
-/// which is exactly one detent's worth of scrolling.
-#[derive(Default, Debug)]
+/// which is exactly one detent's worth of scrolling. Backends that can emit
+/// fractions of a detent (e.g. lines) use a smaller step, see [`Self::new`].
+#[derive(Debug)]
 pub(crate) struct Scroll120Accumulator {
+    units_per_step: i32,
     vertical: i32,
     horizontal: i32,
 }
 
+impl Default for Scroll120Accumulator {
+    fn default() -> Self {
+        Self::new(120)
+    }
+}
+
 impl Scroll120Accumulator {
+    /// `units_per_step`: how much scroll (120 = one detent) makes up one step
+    pub(crate) const fn new(units_per_step: i32) -> Self {
+        assert!(units_per_step > 0);
+        Self {
+            units_per_step,
+            vertical: 0,
+            horizontal: 0,
+        }
+    }
+
     /// Add `value` to the running total for `axis` (0 = vertical, else
-    /// horizontal) and return the number of whole 120-unit steps that should be
+    /// horizontal) and return the number of whole steps that should be
     /// emitted now, keeping the sub-step remainder for the next event.
     ///
     /// Truncation is toward zero, so the remainder always keeps the sign of the
@@ -28,8 +46,8 @@ impl Scroll120Accumulator {
             &mut self.horizontal
         };
         *acc += value;
-        let steps = *acc / 120;
-        *acc -= steps * 120;
+        let steps = *acc / self.units_per_step;
+        *acc -= steps * self.units_per_step;
         steps
     }
 }
@@ -62,6 +80,16 @@ mod test {
         assert_eq!(a.accumulate(0, 100), 1); // 200 -> 1 step, 80 remains
         assert_eq!(a.accumulate(0, 40), 1); // 120 -> 1 step, 0 remains
         assert_eq!(a.accumulate(0, 119), 0);
+    }
+
+    #[test]
+    fn smaller_steps_emit_fractions_of_a_detent() {
+        let mut a = Scroll120Accumulator::new(40);
+        assert_eq!(a.accumulate(0, 120), 3);
+        assert_eq!(a.accumulate(0, 40), 1);
+        assert_eq!(a.accumulate(0, -24), 0);
+        assert_eq!(a.accumulate(0, -24), -1); // -48 -> -1 step, -8 remains
+        assert_eq!(a.accumulate(0, -32), -1);
     }
 
     #[test]
