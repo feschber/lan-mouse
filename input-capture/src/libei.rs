@@ -76,9 +76,7 @@ enum LibeiNotifyEvent {
     Destroy(Position),
 }
 
-#[allow(dead_code)]
 pub struct LibeiInputCapture {
-    input_capture: Pin<Box<InputCapture>>,
     capture_task: JoinHandle<Result<(), CaptureError>>,
     event_rx: Receiver<(Position, CaptureEvent)>,
     notify_capture: Sender<LibeiNotifyEvent>,
@@ -240,10 +238,8 @@ impl LibeiInputCapture {
     pub async fn new(
         window_identifier: Arc<Mutex<Option<WindowIdentifier>>>,
     ) -> std::result::Result<Self, LibeiCaptureCreationError> {
-        let input_capture = Box::pin(InputCapture::new().await?);
-        let input_capture_ptr = input_capture.as_ref().get_ref() as *const InputCapture;
-        let first_session =
-            Some(create_session(unsafe { &*input_capture_ptr }, window_identifier.clone()).await?);
+        let input_capture = InputCapture::new().await?;
+        let first_session = Some(create_session(&input_capture, window_identifier.clone()).await?);
 
         let (event_tx, event_rx) = mpsc::channel(1);
         let (notify_capture, notify_rx) = mpsc::channel(1);
@@ -252,7 +248,7 @@ impl LibeiInputCapture {
         let cancellation_token = CancellationToken::new();
 
         let capture = do_capture(
-            input_capture_ptr,
+            input_capture,
             notify_rx,
             notify_release.clone(),
             first_session,
@@ -263,7 +259,6 @@ impl LibeiInputCapture {
         let capture_task = tokio::task::spawn_local(capture);
 
         let producer = Self {
-            input_capture,
             event_rx,
             capture_task,
             notify_capture,
@@ -277,7 +272,7 @@ impl LibeiInputCapture {
 }
 
 async fn do_capture(
-    input_capture: *const InputCapture,
+    input_capture: InputCapture,
     mut capture_event: Receiver<LibeiNotifyEvent>,
     notify_release: Arc<Notify>,
     session: Option<(Session<InputCapture>, BitFlags<Capabilities>)>,
@@ -287,8 +282,7 @@ async fn do_capture(
 ) -> Result<(), CaptureError> {
     let mut session = session.map(|s| s.0);
 
-    /* safety: libei_task does not outlive Self */
-    let input_capture = unsafe { &*input_capture };
+    let input_capture = &input_capture;
     let mut active_clients: Vec<Position> = vec![];
     let mut next_barrier_id = NonZeroU32::new(1).expect("id must be non-zero");
 
