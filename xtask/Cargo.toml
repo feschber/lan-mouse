@@ -6,6 +6,9 @@ edition = "2021"
 license = "GPL-3.0-or-later"
 publish = false
 
+[package.metadata.release]
+release = false
+
 [dependencies]
 anyhow = "1.0"
 cargo_metadata = "0.23"
