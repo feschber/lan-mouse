@@ -635,7 +635,14 @@ impl Service {
     }
 
     fn change_port(&mut self, port: u16) {
-        if self.port != port {
+        if port == 0 {
+            // binding to port 0 would listen on a random port chosen by the OS
+            log::warn!("rejecting invalid listen port 0");
+            self.notify_frontend(FrontendEvent::PortChanged(
+                self.port,
+                Some("port 0 is not a valid listen port".into()),
+            ));
+        } else if self.port != port {
             self.emulation.request_port_change(port);
         } else {
             self.notify_frontend(FrontendEvent::PortChanged(self.port, None));
