@@ -79,7 +79,17 @@ impl LanMouseListener {
             let connection_attempts = connection_attempts.clone();
             Some(Arc::new(
                 move |certs: &[Vec<u8>], _chains: &[CertificateDer<'static>]| {
-                    assert!(certs.len() == 1);
+                    // Not ErrVerifyDataMismatch: the accept loop would pop
+                    // an unrelated entry from `connection_attempts`.
+                    if certs.is_empty() {
+                        return Err(webrtc_dtls::Error::ErrInvalidCertificate);
+                    }
+                    if certs.len() != 1 {
+                        log::warn!(
+                            "peer sent a chain of {} certificates, only the first (leaf) is checked",
+                            certs.len()
+                        );
+                    }
                     let fingerprints = certs
                         .iter()
                         .map(|c| crypto::generate_fingerprint(c))
