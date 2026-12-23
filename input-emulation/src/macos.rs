@@ -1,4 +1,4 @@
-use super::{Emulation, EmulationHandle, error::EmulationError};
+use super::{Emulation, EmulationHandle, EmulationOptions, error::EmulationError};
 use async_trait::async_trait;
 use bitflags::bitflags;
 use core_foundation::{base::TCFType, string::CFString};
@@ -28,8 +28,6 @@ use tokio::{sync::Notify, task::JoinHandle};
 
 use super::error::MacOSEmulationCreationError;
 
-const DEFAULT_REPEAT_DELAY: Duration = Duration::from_millis(500);
-const DEFAULT_REPEAT_INTERVAL: Duration = Duration::from_millis(32);
 const DOUBLE_CLICK_INTERVAL: Duration = Duration::from_millis(500);
 
 pub(crate) struct MacOSEmulation {
@@ -51,6 +49,8 @@ pub(crate) struct MacOSEmulation {
     notify_repeat_task: Arc<Notify>,
     /// cached key for `natural_scroll_enabled`
     natural_scroll_key: CFString,
+    /// key-repeat timing (initial delay + interval between repeats)
+    options: EmulationOptions,
 }
 
 /// Maps an evdev button code to the CGEventType used for drag events.
@@ -82,7 +82,7 @@ fn natural_scroll_enabled(key: &CFString) -> bool {
 unsafe impl Send for MacOSEmulation {}
 
 impl MacOSEmulation {
-    pub(crate) fn new() -> Result<Self, MacOSEmulationCreationError> {
+    pub(crate) fn new(options: EmulationOptions) -> Result<Self, MacOSEmulationCreationError> {
         request_macos_emulation_permissions()?;
 
         let event_source = CGEventSource::new(CGEventSourceStateID::CombinedSessionState)
@@ -97,6 +97,7 @@ impl MacOSEmulation {
             notify_repeat_task: Arc::new(Notify::new()),
             modifier_state: Rc::new(Cell::new(XMods::empty())),
             natural_scroll_key: CFString::new("com.apple.swipescrolldirection"),
+            options,
         })
     }
 
@@ -115,16 +116,18 @@ impl MacOSEmulation {
         let event_source = self.event_source.clone();
         let notify = self.notify_repeat_task.clone();
         let modifiers = self.modifier_state.clone();
+        let repeat_delay = self.options.key_repeat_delay;
+        let repeat_interval = self.options.key_repeat_interval;
         let repeat_task = tokio::task::spawn_local(async move {
             let stop = tokio::select! {
-                _ = tokio::time::sleep(DEFAULT_REPEAT_DELAY) => false,
+                _ = tokio::time::sleep(repeat_delay) => false,
                 _ = notify.notified() => true,
             };
             if !stop {
                 loop {
                     key_event(event_source.clone(), key, 1, modifiers.get());
                     tokio::select! {
-                        _ = tokio::time::sleep(DEFAULT_REPEAT_INTERVAL) => {},
+                        _ = tokio::time::sleep(repeat_interval) => {},
                         _ = notify.notified() => break,
                     }
                 }
