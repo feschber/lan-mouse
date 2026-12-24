@@ -234,35 +234,29 @@ jobs:
     steps:
     - name: Download build artifacts
       uses: actions/download-artifact@v4
-    - name: Get short SHA
+    - name: Release name
       id: vars
-      run: echo "short_sha=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
-    - name: Create Pre-Release
-      if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+      env:
+        IS_TAG: ${{ startsWith(github.ref, 'refs/tags/') }}
+        PREFIX: ${{ github.event.inputs.name || github.ref_name }}
+      run: |
+        # A tag push is released under its tag; anything else becomes a
+        # pre-release named after the branch (or input) and the commit.
+        if [ "$IS_TAG" = true ]; then
+          echo "name=$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
+        else
+          echo "name=$PREFIX-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+        fi
+    - name: Create Release
       uses: softprops/action-gh-release@v2
       with:
         token: ${{ secrets.GITHUB_TOKEN }}
-        tag_name: ${{ format('{0}-{1}', github.event.inputs.name || github.ref_name, steps.vars.outputs.short_sha) }}
-        name: ${{ format('{0}-{1}', github.event.inputs.name || github.ref_name, steps.vars.outputs.short_sha) }}
-        prerelease: true
-        generate_release_notes: true
-        files: |
-          lan-mouse-linux-x86_64/lan-mouse-linux-x86_64
-          lan-mouse-linux-x86_64/target/release/bundle/deb/lan-mouse_*.deb
-          lan-mouse-linux-x86_64/target/release/bundle/appimage/lan-mouse_*.AppImage
-          lan-mouse-linux-arm64/lan-mouse-linux-arm64
-          lan-mouse-linux-arm64/target/release/bundle/deb/lan-mouse_*.deb
-          lan-mouse-linux-arm64/target/release/bundle/appimage/lan-mouse_*.AppImage
-          lan-mouse-macos-intel/lan-mouse-macos-intel.zip
-          lan-mouse-macos-arm64/lan-mouse-macos-arm64.zip
-          lan-mouse-windows-x86_64/lan-mouse-windows-x86_64.zip
-          lan-mouse-windows-setup/lan-mouse-setup-x86_64.exe
-    - name: Create Tagged Release
-      if: startsWith(github.ref, 'refs/tags/')
-      uses: softprops/action-gh-release@v2
-      with:
-        token: ${{ secrets.GITHUB_TOKEN }}
-        name: ${{ github.ref_name }}
+        # Without this, a new tag is created on the tip of main, which may have
+        # moved on since this run started.
+        target_commitish: ${{ github.sha }}
+        tag_name: ${{ steps.vars.outputs.name }}
+        name: ${{ steps.vars.outputs.name }}
+        prerelease: ${{ !startsWith(github.ref, 'refs/tags/') }}
         generate_release_notes: true
         files: |
           lan-mouse-linux-x86_64/lan-mouse-linux-x86_64
