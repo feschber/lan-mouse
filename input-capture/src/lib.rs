@@ -28,6 +28,10 @@ mod layer_shell;
 #[cfg(windows)]
 mod windows;
 
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+mod edge_inset;
+
 #[cfg(x11)]
 mod x11;
 
