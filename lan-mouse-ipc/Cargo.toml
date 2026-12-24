@@ -6,6 +6,11 @@ edition = "2021"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/feschber/lan-mouse"
 
+# Only the lan-mouse release is tagged: GitHub fires no workflow events
+# when more than three tags are pushed at once.
+[package.metadata.release]
+tag = false
+
 [dependencies]
 futures = "0.3.30"
 log = "0.4.22"
