@@ -84,8 +84,8 @@ jobs:
       id: cache
       with:
         path: c:/gtk-build/gtk/x64/release/**
-        key: gtk-windows-build
-        restore-keys: gtk-windows-build
+        key: gtk-windows-icons-build
+        restore-keys: gtk-windows-icons-build
     - name: Update path
       run: |
         echo "PKG_CONFIG=C:\gtk-build\gtk\x64\release\bin\pkgconf.exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
@@ -105,7 +105,7 @@ jobs:
         # see https://github.com/wingtk/gvsbuild/pull/1004
         Move-Item "C:\Program Files\Git\usr\bin" "C:\Program Files\Git\usr\notbin"
         Move-Item "C:\Program Files\Git\bin" "C:\Program Files\Git\notbin"
-        gvsbuild build --vs-ver=vs2026 --msys-dir=C:\msys64 gtk4 libadwaita librsvg
+        gvsbuild build --vs-ver=vs2026 --msys-dir=C:\msys64 gtk4 libadwaita librsvg adwaita-icon-theme
         Move-Item "C:\Program Files\Git\usr\notbin" "C:\Program Files\Git\usr\bin"
         Move-Item "C:\Program Files\Git\notbin" "C:\Program Files\Git\bin"
     - uses: actions/checkout@v6
@@ -122,6 +122,14 @@ jobs:
       with:
         name: lan-mouse-windows-x86_64
         path: lan-mouse-windows-x86_64.zip
+    - name: Build installer
+      run: cargo xtask bundle-windows --release
+    - name: Upload installer
+      uses: actions/upload-artifact@v6
+      with:
+        name: lan-mouse-windows-setup
+        path: target/release/bundle/windows/lan-mouse-setup-x86_64.exe
+        if-no-files-found: error
 
   macos-release-build:
     # Build against conda-forge's GTK stack rather than Homebrew's: Homebrew's
@@ -248,6 +256,7 @@ jobs:
           lan-mouse-macos-intel/lan-mouse-macos-intel.zip
           lan-mouse-macos-arm64/lan-mouse-macos-arm64.zip
           lan-mouse-windows-x86_64/lan-mouse-windows-x86_64.zip
+          lan-mouse-windows-setup/lan-mouse-setup-x86_64.exe
     - name: Create Tagged Release
       if: startsWith(github.ref, 'refs/tags/')
       uses: softprops/action-gh-release@v2
@@ -265,3 +274,4 @@ jobs:
           lan-mouse-macos-intel/lan-mouse-macos-intel.zip
           lan-mouse-macos-arm64/lan-mouse-macos-arm64.zip
           lan-mouse-windows-x86_64/lan-mouse-windows-x86_64.zip
+          lan-mouse-windows-setup/lan-mouse-setup-x86_64.exe

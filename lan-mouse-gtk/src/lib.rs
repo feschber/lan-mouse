@@ -66,13 +66,22 @@ pub fn run(local_commit: [u8; 8], service_spawned: bool) -> Result<(), GtkError>
         .expect("local_commit set once");
 
     #[cfg(windows)]
-    let ret = std::thread::Builder::new()
-        .stack_size(8 * 1024 * 1024) // https://gitlab.gnome.org/GNOME/gtk/-/commit/52dbb3f372b2c3ea339e879689c1de535ba2c2c3 -> caused crash on windows
-        .name("gtk".into())
-        .spawn(move || gtk_main(service_spawned))
-        .unwrap()
-        .join()
-        .unwrap();
+    let ret = {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024) // https://gitlab.gnome.org/GNOME/gtk/-/commit/52dbb3f372b2c3ea339e879689c1de535ba2c2c3 -> caused crash on windows
+            .name("gtk".into())
+            .spawn(move || {
+                let _ = tx.send(gtk_main(service_spawned));
+                // Must not return: GDK would destroy its OpenGL context while the
+                // thread exits, which deadlocks in some graphics drivers.
+                loop {
+                    std::thread::park();
+                }
+            })
+            .unwrap();
+        rx.recv().expect("gtk thread panicked")
+    };
     #[cfg(not(windows))]
     let ret = gtk_main(service_spawned);
 
@@ -88,6 +97,9 @@ fn gtk_main(service_spawned: bool) -> glib::ExitCode {
         configure_macos_bundle_environment();
         install_macos_gtk_log_filter();
     }
+
+    #[cfg(windows)]
+    forward_glib_logs();
 
     gio::resources_register_include!("lan-mouse.gresource").expect("Failed to register resources.");
 
@@ -105,6 +117,30 @@ fn gtk_main(service_spawned: bool) -> glib::ExitCode {
 
     let args: Vec<&'static str> = vec![];
     app.run_with_args(&args)
+}
+
+/// GLib writes to the stderr of the C runtime, which does not exist in an
+/// application without a console.
+#[cfg(windows)]
+fn forward_glib_logs() {
+    glib::log_set_writer_func(|level, fields| {
+        let field = |key| {
+            fields
+                .iter()
+                .find(|f| f.key() == key)
+                .and_then(|f| f.value_str())
+        };
+        let level = match level {
+            glib::LogLevel::Error | glib::LogLevel::Critical => log::Level::Error,
+            glib::LogLevel::Warning => log::Level::Warn,
+            glib::LogLevel::Message => log::Level::Info,
+            // GLib hides these by default
+            glib::LogLevel::Info | glib::LogLevel::Debug => log::Level::Trace,
+        };
+        let domain = field("GLIB_DOMAIN").unwrap_or("GLib");
+        log::log!(target: domain, level, "{}", field("MESSAGE").unwrap_or_default());
+        glib::LogWriterOutput::Handled
+    });
 }
 
 #[cfg(target_os = "macos")]

@@ -214,6 +214,12 @@ impl Service {
             self.activate_client(handle);
         }
 
+        #[cfg(windows)]
+        let close_requested = crate::close_request::listen()?;
+        // other systems send signals
+        #[cfg(not(windows))]
+        let close_requested = CancellationToken::new();
+
         loop {
             tokio::select! {
                 request = self.frontend_listener.next() => self.handle_frontend_request(request),
@@ -223,6 +229,10 @@ impl Service {
                 event = self.resolver.event() => self.handle_resolver_event(event),
                 _ = self.config.changed() => self.handle_config_change(),
                 r = signal::ctrl_c() => break r.expect("failed to wait for CTRL+C"),
+                _ = close_requested.cancelled() => {
+                    log::info!("asked to exit by the system");
+                    break;
+                }
             }
         }
 
@@ -391,8 +401,14 @@ impl Service {
             }
             EmulationEvent::PortChanged(port) => match port {
                 Ok(port) => {
+                    let changed = self.port != port;
                     self.port = port;
                     self.notify_frontend(FrontendEvent::PortChanged(port, None));
+                    // keep a port set in the window across restarts
+                    if changed {
+                        self.config.set_port(port);
+                        self.save_config();
+                    }
                 }
                 Err(e) => self
                     .notify_frontend(FrontendEvent::PortChanged(self.port, Some(format!("{e}")))),
@@ -442,6 +458,13 @@ impl Service {
             }
             ICaptureEvent::ClientEntered(handle) => {
                 log::info!("entering client {handle} ...");
+                // the startup lookup may have failed (e.g. network / mDNS
+                // not ready yet) => retry instead of staying unreachable
+                if let Some((_, s)) = self.client_manager.get_state(handle) {
+                    if s.ips.is_empty() && !s.resolving {
+                        self.resolve(handle);
+                    }
+                }
                 self.spawn_hook_command(handle, HookKind::Enter);
             }
             ICaptureEvent::ClientLeft(handle) => {
@@ -628,7 +651,14 @@ impl Service {
     }
 
     fn change_port(&mut self, port: u16) {
-        if self.port != port {
+        if port == 0 {
+            // binding to port 0 would listen on a random port chosen by the OS
+            log::warn!("rejecting invalid listen port 0");
+            self.notify_frontend(FrontendEvent::PortChanged(
+                self.port,
+                Some("port 0 is not a valid listen port".into()),
+            ));
+        } else if self.port != port {
             self.emulation.request_port_change(port);
         } else {
             self.notify_frontend(FrontendEvent::PortChanged(self.port, None));
@@ -701,7 +731,14 @@ impl Service {
         let Some(cmd) = cmd else { return };
         tokio::task::spawn_local(async move {
             log::info!("spawning {kind} hook for client {handle}");
-            let mut child = match Command::new("sh").arg("-c").arg(cmd.as_str()).spawn() {
+            let mut command = Command::new("sh");
+            command.arg("-c").arg(cmd.as_str());
+            // without a console to share, the shell would open its own window
+            #[cfg(windows)]
+            if !crate::logging::has_stderr() {
+                command.creation_flags(windows::Win32::System::Threading::CREATE_NO_WINDOW.0);
+            }
+            let mut child = match command.spawn() {
                 Ok(c) => c,
                 Err(e) => {
                     log::warn!("could not execute {kind} hook for client {handle}: {e}");

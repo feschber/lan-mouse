@@ -129,7 +129,7 @@ winget install lan-mouse
 First make sure to [install the necessary dependencies](#installing-dependencies-for-development--compiling-from-source).
 
 Precompiled release binaries for Windows, MacOS and Linux are available in the [releases section](https://github.com/feschber/lan-mouse/releases).
-For Windows, the depenedencies are included in the .zip file, for other operating systems see [Installing Dependencies](#installing-dependencies-for-development--compiling-from-source).
+For Windows, use the installer `lan-mouse-setup-x86_64.exe`, or the .zip file, which also includes the dependencies. For other operating systems see [Installing Dependencies](#installing-dependencies-for-development--compiling-from-source).
 
 Alternatively, the `lan-mouse` binary can be compiled from source (see below).
 
@@ -309,6 +309,14 @@ gvsbuild build gtk4 libadwaita librsvg adwaita-icon-theme
 
 To avoid building GTK from source, it is possible to disable
 the gtk frontend (see conditional compilation).
+
+To build the installers, install the [.NET SDK](https://dot.net/download) and run
+```sh
+# Builds Lan Mouse, the .msi and a setup .exe that also installs the Visual C++
+# runtime. Pass --gtk-dir if GTK is not in C:\gtk-build\gtk\x64\release.
+cargo xtask bundle-windows --release
+```
+The installers are written to `target\release\bundle\windows`.
 </details>
 
 ## Usage
@@ -356,6 +364,17 @@ To do so, use the `daemon` subcommand:
 ```sh
 lan-mouse daemon
 ```
+</details>
+
+<details>
+    <summary>Logs</summary>
+
+Lan Mouse logs to the terminal it is started from. On Windows, the start menu entry runs `lan-mousew.exe`,
+which is Lan Mouse without a console window. If that is not started from a terminal, the logs are written to `%LOCALAPPDATA%\lan-mouse\logs` instead:
+`gui.log` and `daemon.log`, and `gui.old.log` and `daemon.old.log` for the previous run.
+
+The log level is set with the environment variable `LAN_MOUSE_LOG_LEVEL`
+(`error`, `warn`, `info`, `debug` or `trace`).
 </details>
 
 ## Systemd Service

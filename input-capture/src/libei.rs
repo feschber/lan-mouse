@@ -76,9 +76,7 @@ enum LibeiNotifyEvent {
     Destroy(Position),
 }
 
-#[allow(dead_code)]
 pub struct LibeiInputCapture {
-    input_capture: Pin<Box<InputCapture>>,
     capture_task: JoinHandle<Result<(), CaptureError>>,
     event_rx: Receiver<(Position, CaptureEvent)>,
     notify_capture: Sender<LibeiNotifyEvent>,
@@ -302,10 +300,8 @@ impl LibeiInputCapture {
     pub async fn new(
         window_identifier: Arc<Mutex<Option<WindowIdentifier>>>,
     ) -> std::result::Result<Self, LibeiCaptureCreationError> {
-        let input_capture = Box::pin(InputCapture::new().await?);
-        let input_capture_ptr = input_capture.as_ref().get_ref() as *const InputCapture;
-        let first_session =
-            Some(create_session(unsafe { &*input_capture_ptr }, window_identifier.clone()).await?);
+        let input_capture = InputCapture::new().await?;
+        let first_session = Some(create_session(&input_capture, window_identifier.clone()).await?);
 
         let (event_tx, event_rx) = mpsc::channel(1);
         let (notify_capture, notify_rx) = mpsc::channel(1);
@@ -314,7 +310,7 @@ impl LibeiInputCapture {
         let cancellation_token = CancellationToken::new();
 
         let capture = do_capture(
-            input_capture_ptr,
+            input_capture,
             notify_rx,
             notify_release.clone(),
             first_session,
@@ -325,7 +321,6 @@ impl LibeiInputCapture {
         let capture_task = tokio::task::spawn_local(capture);
 
         let producer = Self {
-            input_capture,
             event_rx,
             capture_task,
             notify_capture,
@@ -339,7 +334,7 @@ impl LibeiInputCapture {
 }
 
 async fn do_capture(
-    input_capture: *const InputCapture,
+    input_capture: InputCapture,
     mut capture_event: Receiver<LibeiNotifyEvent>,
     notify_release: Arc<Notify>,
     session: Option<(Session<InputCapture>, BitFlags<Capabilities>)>,
@@ -349,8 +344,7 @@ async fn do_capture(
 ) -> Result<(), CaptureError> {
     let mut session = session.map(|s| s.0);
 
-    /* safety: libei_task does not outlive Self */
-    let input_capture = unsafe { &*input_capture };
+    let input_capture = &input_capture;
     let mut active_clients: Vec<Position> = vec![];
     let mut next_barrier_id = NonZeroU32::new(1).expect("id must be non-zero");
 
@@ -501,23 +495,7 @@ async fn do_capture_session(
                     let activated = activated.ok_or(CaptureError::ActivationClosed)?;
                     log::debug!("activated: {activated:?}");
 
-                    // get barrier id from activation
-                    let barrier_id = match activated.barrier_id() {
-                        Some(ActivatedBarrier::Barrier(id)) => id,
-                        // workaround for KDE plasma not reporting barrier ids
-                        Some(ActivatedBarrier::UnknownBarrier) | None => find_corresponding_client(&barriers, activated.cursor_position().expect("no cursor position reported by compositor")),
-                    };
-
-                    // find client corresponding to barrier
-                    let pos = match pos_for_barrier_id.get(&barrier_id) {
-                        Some(id) => *id,
-                        None => {
-                            log::warn!("INVALID BARRIER ID: Id {barrier_id} does not exist!");
-                            let id = find_corresponding_client(&barriers, activated.cursor_position().expect("no cursor position reported by compositor"));
-                            let pos = *pos_for_barrier_id.get(&id).expect("invalid barrier id");
-                            pos
-                        },
-                    };
+                    let pos = client_for_activation(&activated, &barriers, &pos_for_barrier_id)?;
                     current_pos.replace(Some(pos));
 
                     // client entered => send event
@@ -587,7 +565,7 @@ async fn release_capture(
     }
     let (x, y) = activated
         .cursor_position()
-        .expect("compositor did not report cursor position!");
+        .ok_or(CaptureError::NoCursorPosition)?;
     log::debug!("client entered @ ({x}, {y})");
     let (dx, dy) = match current_pos {
         // offset cursor position to not enter again immediately
@@ -605,7 +583,35 @@ async fn release_capture(
     Ok(())
 }
 
-fn find_corresponding_client(barriers: &[ICBarrier], pos: (f32, f32)) -> BarrierID {
+/// determine the client whose barrier was crossed
+fn client_for_activation(
+    activated: &Activated,
+    barriers: &[ICBarrier],
+    pos_for_barrier_id: &HashMap<BarrierID, Position>,
+) -> Result<Position, CaptureError> {
+    let reported = match activated.barrier_id() {
+        Some(ActivatedBarrier::Barrier(id)) => match pos_for_barrier_id.get(&id) {
+            Some(pos) => return Ok(*pos),
+            None => {
+                log::warn!("INVALID BARRIER ID: Id {id} does not exist!");
+                Some(id)
+            }
+        },
+        // workaround for KDE plasma not reporting barrier ids
+        Some(ActivatedBarrier::UnknownBarrier) | None => None,
+    };
+    let cursor = activated
+        .cursor_position()
+        .ok_or(CaptureError::NoCursorPosition)?;
+    let id = find_corresponding_client(barriers, cursor).ok_or(CaptureError::NoMatchingBarrier)?;
+    log::debug!("barrier {reported:?} -> closest barrier {id}");
+    pos_for_barrier_id
+        .get(&id)
+        .copied()
+        .ok_or(CaptureError::NoMatchingBarrier)
+}
+
+fn find_corresponding_client(barriers: &[ICBarrier], pos: (f32, f32)) -> Option<BarrierID> {
     barriers
         .iter()
         .copied()
@@ -614,8 +620,7 @@ fn find_corresponding_client(barriers: &[ICBarrier], pos: (f32, f32)) -> Barrier
             let (x1, y1, x2, y2) = (x1 as f32, y1 as f32, x2 as f32, y2 as f32);
             distance_to_line(((x1, y1), (x2, y2)), pos) as i32
         })
-        .expect("could not find barrier corresponding to client")
-        .barrier_id
+        .map(|b| b.barrier_id)
 }
 
 fn distance_to_line(line: ((f32, f32), (f32, f32)), p: (f32, f32)) -> f32 {

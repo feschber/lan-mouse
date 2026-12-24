@@ -1,0 +1,19 @@
+<Project Sdk="WixToolset.Sdk/5.0.0">
+	<PropertyGroup>
+		<OutputType>Bundle</OutputType>
+		<OutputName>lan-mouse-setup-x86_64</OutputName>
+		<TargetExt>.exe</TargetExt>
+		<Platforms>x64</Platforms>
+		<InstallerPlatform>x64</InstallerPlatform>
+		<!-- these properties are passed by `cargo xtask bundle-windows` -->
+		<DefineConstants>$(DefineConstants);LanMouseVersion=$(LanMouseVersion);IconFile=$(IconFile);LogoFile=$(LogoFile);MsiFile=$(MsiFile)</DefineConstants>
+	</PropertyGroup>
+	<ItemGroup>
+		<PackageReference Include="WixToolset.Bal.wixext">
+		  <Version>5.0.2</Version>
+		</PackageReference>
+		<PackageReference Include="WixToolset.Util.wixext">
+		  <Version>5.0.2</Version>
+		</PackageReference>
+	</ItemGroup>
+</Project>

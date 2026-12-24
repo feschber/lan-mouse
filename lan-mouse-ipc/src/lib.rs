@@ -21,7 +21,9 @@ mod connect_async;
 mod listen;
 
 pub use connect::{FrontendEventReader, FrontendRequestWriter, connect, try_connect};
-pub use connect_async::{AsyncFrontendEventReader, AsyncFrontendRequestWriter, connect_async};
+pub use connect_async::{
+    AsyncFrontendEventReader, AsyncFrontendRequestWriter, connect_async, finish,
+};
 pub use listen::AsyncFrontendListener;
 
 #[derive(Debug, Error)]

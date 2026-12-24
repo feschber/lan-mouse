@@ -39,6 +39,9 @@ enum LanMouseError {
 fn main() {
     // init logging
     let env = Env::default().filter_or("LAN_MOUSE_LOG_LEVEL", "info");
+    #[cfg(windows)]
+    lan_mouse::logging::init(env);
+    #[cfg(not(windows))]
     env_logger::init_from_env(env);
 
     if let Err(e) = run() {

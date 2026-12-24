@@ -11,10 +11,12 @@ use input_event::{
 
 use crate::error::EmulationError;
 
+use super::scroll_accumulator::Scroll120Accumulator;
 use super::{Emulation, EmulationHandle, error::X11EmulationCreationError};
 
 pub(crate) struct X11Emulation {
     display: *mut xlib::Display,
+    scroll_accumulator: Scroll120Accumulator,
 }
 
 unsafe impl Send for X11Emulation {}
@@ -29,7 +31,10 @@ impl X11Emulation {
                 display => Ok(display),
             }
         }?;
-        Ok(Self { display })
+        Ok(Self {
+            display,
+            scroll_accumulator: Default::default(),
+        })
     }
 
     fn relative_motion(&self, dx: i32, dy: i32) {
@@ -121,7 +126,12 @@ impl Emulation for X11Emulation {
                     self.emulate_scroll(axis, value);
                 }
                 PointerEvent::AxisDiscrete120 { axis, value } => {
-                    self.emulate_scroll(axis, value as f64);
+                    // a button click is always a full detent, so only click once
+                    // per whole step, no matter how many events it arrives in
+                    let steps = self.scroll_accumulator.accumulate(axis, value);
+                    for _ in 0..steps.unsigned_abs() {
+                        self.emulate_scroll(axis, steps as f64);
+                    }
                 }
             },
             Event::Keyboard(KeyboardEvent::Key {

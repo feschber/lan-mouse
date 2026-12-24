@@ -63,8 +63,8 @@ jobs:
         id: cache
         with:
           path: c:/gtk-build/gtk/x64/release/**
-          key: gtk-windows-build
-          restore-keys: gtk-windows-build
+          key: gtk-windows-icons-build
+          restore-keys: gtk-windows-icons-build
       - name: Install Windows Dependencies - update PATH
         if: runner.os == 'Windows'
         run: |
@@ -82,10 +82,24 @@ jobs:
           py -m venv .venv
           .venv\Scripts\activate.ps1
           py -m pip install gvsbuild
-          gvsbuild build --vs-ver=vs2026 --msys-dir=C:\msys64 gtk4 libadwaita librsvg
+          gvsbuild build --vs-ver=vs2026 --msys-dir=C:\msys64 gtk4 libadwaita librsvg adwaita-icon-theme
       - name: cargo build
         if: matrix.job == 'build'
         run: cargo build
+
+      - name: Build Windows installers
+        if: runner.os == 'Windows' && matrix.job == 'build'
+        run: cargo xtask bundle-windows --release
+
+      - name: Upload Windows installers
+        if: runner.os == 'Windows' && matrix.job == 'build'
+        uses: actions/upload-artifact@v6
+        with:
+          name: lan-mouse-windows-installers
+          path: |
+            target/release/bundle/windows/en-US/LanMouse.msi
+            target/release/bundle/windows/lan-mouse-setup-x86_64.exe
+          if-no-files-found: error
 
       - name: cargo check
         if: matrix.job == 'check'

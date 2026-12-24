@@ -1,9 +1,10 @@
-//! Generates the macOS app icon and the menu bar template image from the
-//! application SVG, without any external tools.
+//! Generates the macOS app icon, the menu bar template image and the Windows
+//! icon from the application SVG, without any external tools.
 
 use std::{fs, path::Path};
 
 use anyhow::{Context, Result, anyhow};
+use ico::{IconDir, IconDirEntry, IconImage, ResourceType};
 use resvg::{
     tiny_skia::{Pixmap, Transform},
     usvg,
@@ -21,6 +22,13 @@ const RADIUS: f32 = 185.0;
 
 /// Edge length of the menu bar template image (22pt @2x).
 const MENUBAR_SIZE: u32 = 44;
+
+/// Edge length of the logo in the window of the Windows setup, which shows it
+/// at 64px and scales it with the display.
+const SETUP_LOGO_SIZE: u32 = 256;
+
+/// Edge lengths of the images in the Windows icon.
+const ICO_SIZES: [u32; 7] = [16, 24, 32, 48, 64, 128, 256];
 
 /// Writes the macOS icon to `out` and, next to it, `menubar-template.png`.
 /// cargo-bundle converts the icon to `.icns`.
@@ -43,6 +51,54 @@ pub fn make(svg: &Path, out: &Path) -> Result<()> {
     println!("Wrote {}", menubar.display());
 
     Ok(())
+}
+
+/// Writes the Windows icon to `out` and the logo of the setup to `logo`.
+pub fn make_windows(svg: &Path, out: &Path, logo: &Path) -> Result<()> {
+    let source = fs::read_to_string(svg).with_context(|| format!("reading {}", svg.display()))?;
+    let tree = parse_svg(&source).with_context(|| format!("parsing {}", svg.display()))?;
+
+    let out_dir = out.parent().unwrap_or(Path::new("."));
+    fs::create_dir_all(out_dir).with_context(|| format!("creating {}", out_dir.display()))?;
+    let mut icon = Vec::new();
+    windows_icon(&tree)?
+        .write(&mut icon)
+        .context("encoding icon")?;
+    // Writing it unconditionally would rebuild the executable every time.
+    if fs::read(out).ok().as_ref() != Some(&icon) {
+        fs::write(out, icon).with_context(|| format!("writing {}", out.display()))?;
+        println!("Wrote {}", out.display());
+    }
+
+    let png = render(&tree, SETUP_LOGO_SIZE)?
+        .encode_png()
+        .context("encoding setup logo")?;
+    fs::write(logo, png).with_context(|| format!("writing {}", logo.display()))?;
+    println!("Wrote {}", logo.display());
+    Ok(())
+}
+
+fn windows_icon(tree: &usvg::Tree) -> Result<IconDir> {
+    let mut icon = IconDir::new(ResourceType::Icon);
+    for size in ICO_SIZES {
+        let rgba = render(tree, size)?.take_demultiplied();
+        let image = IconImage::from_rgba_data(size, size, rgba);
+        icon.add_entry(IconDirEntry::encode(&image).context("encoding icon")?);
+    }
+    Ok(icon)
+}
+
+/// Renders the artwork into a square with edge length `size`.
+fn render(tree: &usvg::Tree, size: u32) -> Result<Pixmap> {
+    let mut pixmap =
+        Pixmap::new(size, size).ok_or_else(|| anyhow!("invalid pixmap size {size}"))?;
+    let (scale, dx, dy) = fit(tree, 0.0, size as f32);
+    resvg::render(
+        tree,
+        Transform::from_scale(scale, scale).post_translate(dx, dy),
+        &mut pixmap.as_mut(),
+    );
+    Ok(pixmap)
 }
 
 fn parse_svg(source: &str) -> Result<usvg::Tree> {
@@ -87,14 +143,7 @@ fn macos_svg(source: &str, tree: &usvg::Tree) -> Result<String> {
 /// `NSStatusBarButton` tints template images to match the menu bar in light
 /// and dark mode.
 fn render_menubar_template(tree: &usvg::Tree) -> Result<Pixmap> {
-    let mut pixmap = Pixmap::new(MENUBAR_SIZE, MENUBAR_SIZE)
-        .ok_or_else(|| anyhow!("invalid pixmap size {MENUBAR_SIZE}"))?;
-    let (scale, dx, dy) = fit(tree, 0.0, MENUBAR_SIZE as f32);
-    resvg::render(
-        tree,
-        Transform::from_scale(scale, scale).post_translate(dx, dy),
-        &mut pixmap.as_mut(),
-    );
+    let mut pixmap = render(tree, MENUBAR_SIZE)?;
     // Pixels are premultiplied, so black with any alpha is still valid.
     for pixel in pixmap.data_mut().as_chunks_mut::<4>().0 {
         pixel[..3].fill(0);
@@ -131,6 +180,22 @@ mod tests {
                 .iter()
                 .any(|p| p.alpha() == 255 && p.red() == 0)
         );
+    }
+
+    #[test]
+    fn windows_ico() {
+        let mut bytes = Vec::new();
+        windows_icon(&parse_svg(APP_SVG).unwrap())
+            .unwrap()
+            .write(&mut bytes)
+            .unwrap();
+        let icon = IconDir::read(std::io::Cursor::new(bytes)).unwrap();
+        let sizes: Vec<u32> = icon.entries().iter().map(IconDirEntry::width).collect();
+        assert_eq!(sizes, ICO_SIZES);
+        for entry in icon.entries() {
+            let image = entry.decode().unwrap();
+            assert!(image.rgba_data().chunks(4).any(|p| p[3] == 255));
+        }
     }
 
     #[test]
