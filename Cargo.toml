@@ -84,6 +84,9 @@ windows = { version = "0.61.2", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+ksni = { version = "0.3.7", optional = true }
+
 [features]
 default = [
     "gtk",
@@ -95,10 +98,13 @@ default = [
     "libei_emulation",
     "rdp_emulation",
     "x11_emulation",
+    "tray",
 ]
 gtk = ["dep:lan-mouse-gtk"]
 # attach input-capture / remote-desktop portal dialogs to the gtk window (wayland only)
 gtk_wayland_window_id = ["lan-mouse-gtk?/wayland_window_id"]
+# tray icon for the service (Linux / BSD)
+tray = ["dep:ksni"]
 layer_shell_capture = ["input-capture/layer_shell"]
 x11_capture = ["input-capture/x11"]
 libei_capture = ["input-event/libei", "input-capture/libei"]
