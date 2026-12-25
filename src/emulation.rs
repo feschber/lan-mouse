@@ -1,4 +1,4 @@
-use crate::config::local_commit;
+use crate::config::{IncomingScrollConfigs, local_commit};
 use crate::listen::{LanMouseListener, ListenEvent, ListenerCreationError};
 use futures::StreamExt;
 use input_emulation::{EmulationHandle, InputEmulation, InputEmulationError, WindowIdentifier};
@@ -18,6 +18,14 @@ use tokio::{
     task::{JoinHandle, spawn_local},
 };
 use tokio_util::sync::CancellationToken;
+
+mod scroll;
+
+use scroll::{IncomingScrollPeers, ScrollSettings};
+
+fn normalize_peer_name(value: &str) -> String {
+    value.trim().to_ascii_lowercase()
+}
 
 /// emulation handling events received from a listener
 pub(crate) struct Emulation {
@@ -72,6 +80,10 @@ enum EmulationRequest {
     Reenable,
     Release(SocketAddr),
     ChangePort(u16),
+    SetScrollSettings {
+        scroll: IncomingScrollConfigs,
+        authorized_fingerprints: HashMap<String, String>,
+    },
     Terminate,
 }
 
@@ -81,13 +93,18 @@ impl Emulation {
         listener: LanMouseListener,
         window_id: Arc<Mutex<Option<WindowIdentifier>>>,
         notify_startup: Option<CancellationToken>,
+        scroll: IncomingScrollConfigs,
+        authorized_fingerprints: HashMap<String, String>,
     ) -> Self {
         let emulation_proxy = EmulationProxy::new(backend, window_id, notify_startup);
+        let peers =
+            IncomingScrollPeers::new(&authorized_fingerprints, ScrollSettings::from_env(&scroll));
         let (request_tx, request_rx) = channel();
         let (event_tx, event_rx) = channel();
         let emulation_task = ListenTask {
             listener,
             emulation_proxy,
+            peers,
             request_rx,
             event_tx,
         };
@@ -117,6 +134,18 @@ impl Emulation {
             .expect("channel closed")
     }
 
+    pub(crate) fn set_scroll_settings(
+        &self,
+        scroll: IncomingScrollConfigs,
+        authorized_fingerprints: HashMap<String, String>,
+    ) {
+        self.request_tx
+            .send(EmulationRequest::SetScrollSettings {
+                scroll,
+                authorized_fingerprints,
+            })
+            .expect("channel closed");
+    }
     pub(crate) async fn event(&mut self) -> EmulationEvent {
         self.event_rx.recv().await.expect("channel closed")
     }
@@ -136,6 +165,7 @@ impl Emulation {
 struct ListenTask {
     listener: LanMouseListener,
     emulation_proxy: EmulationProxy,
+    peers: IncomingScrollPeers,
     request_rx: Receiver<EmulationRequest>,
     event_tx: Sender<EmulationEvent>,
 }
@@ -154,17 +184,29 @@ impl ListenTask {
                         match event {
                             ProtoEvent::Enter(pos) => {
                                 if let Some(fingerprint) = self.listener.get_certificate_fingerprint(addr).await {
+                                    if self.peers.cache_peer(addr, &fingerprint) {
+                                        self.emulation_proxy.remove(addr);
+                                    }
                                     log::info!("releasing capture: {addr} entered this device");
                                     self.event_tx.send(EmulationEvent::ReleaseNotify).expect("channel closed");
                                     self.listener.reply(addr, ProtoEvent::Ack(0)).await;
                                     self.event_tx.send(EmulationEvent::Entered{addr, pos: to_ipc_pos(pos), fingerprint}).expect("channel closed");
+                                } else if self.peers.remove_peer(addr) {
+                                    self.emulation_proxy.remove(addr);
                                 }
                             }
                             ProtoEvent::Leave(_) => {
+                                self.peers.remove_peer(addr);
                                 self.emulation_proxy.remove(addr);
                                 self.listener.reply(addr, ProtoEvent::Ack(0)).await;
                             }
-                            ProtoEvent::Input(event) => self.emulation_proxy.consume(event, addr),
+                            ProtoEvent::Input(event) => {
+                                if !self.emulation_proxy.emulation_active.get() {
+                                    continue;
+                                }
+                                let event = self.peers.transform(addr, event);
+                                self.emulation_proxy.consume(event, addr);
+                            }
                             ProtoEvent::Ping => self.listener.reply(addr, ProtoEvent::Pong(self.emulation_proxy.emulation_active.get())).await,
                             // Peer's version handshake reply (or proactive Hello
                             // from an older main build). We already sent our own
@@ -177,6 +219,10 @@ impl ListenTask {
                         }
                     }
                     Some(ListenEvent::Accept { addr, fingerprint }) => {
+                        last_response.insert(addr, Instant::now());
+                        self.peers.remove_peer(addr);
+                        self.emulation_proxy.remove(addr);
+                        self.peers.cache_peer(addr, &fingerprint);
                         // Initiate the version handshake from the listen side: v0.11.0
                         // connect-side receive_loop silently skips unknown EventType::Hello,
                         // whereas v0.11.0 listeners would drop the connection (#559).
@@ -204,12 +250,16 @@ impl ListenTask {
                         let result = self.listener.port_changed().await;
                         self.event_tx.send(EmulationEvent::PortChanged(result)).expect("channel closed");
                     }
+                    EmulationRequest::SetScrollSettings { scroll, authorized_fingerprints } => {
+                        self.peers.set_settings(&scroll, &authorized_fingerprints);
+                    }
                     EmulationRequest::Terminate => break,
                 },
                 _ = interval.tick() => {
                     last_response.retain(|&addr,instant| {
                         if instant.elapsed() > Duration::from_secs(1) {
                             log::warn!("releasing keys: {addr} not responding!");
+                            self.peers.remove_peer(addr);
                             self.emulation_proxy.remove(addr);
                             self.event_tx.send(EmulationEvent::Disconnected { addr }).expect("channel closed");
                             false

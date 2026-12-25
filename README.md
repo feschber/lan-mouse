@@ -397,6 +397,15 @@ systemctl --user enable --now lan-mouse.service
 To automatically load clients on startup, the file `$XDG_CONFIG_HOME/lan-mouse/config.toml` is parsed.
 `$XDG_CONFIG_HOME` defaults to `~/.config/`.
 
+On the receiving machine, set `invert_vertical = true` under `[incoming_scroll.<peer>]` to reverse
+vertical touchpad scrolling and mouse wheel steps from that peer. Use the authorized label or quote
+the full fingerprint in the table name. Lan Mouse trims both identifiers and compares them without
+regard to ASCII case. A fingerprint entry takes precedence over a label entry, and Lan Mouse skips
+labels that match another authorized fingerprint. Edits and label changes take effect live.
+
+Set `LAN_MOUSE_INVERT_INCOMING_VERTICAL_SCROLL=1` at startup to enable inversion by default for
+peers without a matching scroll table. Use `invert_vertical = false` to disable it for a peer.
+
 To create this file you can copy the following example config:
 
 ### Example config
@@ -418,6 +427,9 @@ port = 4242
 # are accepted for incoming traffic
 [authorized_fingerprints]
 "bc:05:ab:7a:a4:de:88:8c:2f:92:ac:bc:b8:49:b8:24:0d:44:b3:e6:a4:ef:d7:0b:6c:69:6d:77:53:0b:14:80" = "iridium"
+
+[incoming_scroll.iridium]
+invert_vertical = true
 
 # define a client on the right side with host name "iridium"
 [[clients]]
