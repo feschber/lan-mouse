@@ -19,6 +19,9 @@ pub struct ClientManager {
 }
 
 impl ClientManager {
+    /// Notifies whenever the client's endpoint or activation changes; the value
+    /// is whether the client is active. The channel identifies this client even
+    /// if its handle is reused, and closes when the client is removed.
     pub(crate) fn connection_changes(&self, handle: ClientHandle) -> Option<watch::Receiver<bool>> {
         self.connection_changes
             .borrow()
@@ -29,6 +32,7 @@ impl ClientManager {
     fn connection_changed(&self, handle: ClientHandle) {
         let mut clients = self.clients.borrow_mut();
         if let Some((_, state)) = clients.get_mut(handle as usize) {
+            // the notification below cancels a pending lookup
             state.resolving = false;
             if let Some(changes) = self.connection_changes.borrow().get(&handle) {
                 changes.send_replace(state.active);

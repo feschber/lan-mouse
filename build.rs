@@ -1,13 +1,32 @@
 use shadow_rs::ShadowBuilder;
 
+/// Generated from the SVG by `cargo xtask bundle-windows`.
+const WINDOWS_ICO: &str = "build-aux/lan-mouse.ico";
+
 fn main() {
     ShadowBuilder::builder()
         .deny_const(Default::default())
         .build()
         .expect("shadow build");
 
-    let unix = cfg!(unix);
-    let macos = cfg!(target_os = "macos");
+    // `cfg!(unix)` / `cfg!(target_os)` describe the host the build script runs on,
+    // not the compilation target, so read Cargo's target cfg env vars instead.
+    let unix =
+        std::env::var("CARGO_CFG_TARGET_FAMILY").is_ok_and(|f| f.split(',').any(|f| f == "unix"));
+    let macos = std::env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "macos");
+
+    let windows = std::env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "windows");
+
+    // the icon and name that Explorer and the task manager show
+    println!("cargo::rerun-if-changed={WINDOWS_ICO}");
+    if windows {
+        winresource::WindowsResource::new()
+            .set_icon(WINDOWS_ICO)
+            .set("ProductName", "Lan Mouse")
+            .set("FileDescription", "Lan Mouse")
+            .compile()
+            .expect("compile windows resources");
+    }
 
     let layer_shell_capture = cfg!(feature = "layer_shell_capture");
     let libei_capture = cfg!(feature = "libei_capture");

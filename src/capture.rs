@@ -1,12 +1,14 @@
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
 use futures::StreamExt;
 use input_capture::{
     CaptureError, CaptureEvent, CaptureHandle, InputCapture, InputCaptureError, Position,
+    WindowIdentifier,
 };
 use input_event::{Event, KeyboardEvent, scancode};
 use lan_mouse_proto::ProtoEvent;
@@ -75,6 +77,8 @@ impl Capture {
         backend: Option<input_capture::Backend>,
         conn: LanMouseConnection,
         release_bind: Vec<scancode::Linux>,
+        window_identifier: Arc<Mutex<Option<WindowIdentifier>>>,
+        notify_startup: Option<CancellationToken>,
     ) -> Self {
         let (request_tx, request_rx) = channel();
         let (event_tx, event_rx) = channel();
@@ -89,6 +93,8 @@ impl Capture {
             request_rx,
             release_bind: Rc::new(RefCell::new(release_bind)),
             state: Default::default(),
+            window_identifier,
+            notify_startup,
         };
         let task = spawn_local(capture_task.run());
         Self {
@@ -173,6 +179,8 @@ struct CaptureTask {
     release_bind: Rc<RefCell<Vec<scancode::Linux>>>,
     request_rx: Receiver<CaptureRequest>,
     state: State,
+    window_identifier: Arc<Mutex<Option<WindowIdentifier>>>,
+    notify_startup: Option<CancellationToken>,
 }
 
 impl CaptureTask {
@@ -207,7 +215,18 @@ impl CaptureTask {
     }
 
     async fn run(mut self) {
-        'run: loop {
+        self.run_until_cancelled().await;
+        self.conn.terminate().await;
+    }
+
+    async fn run_until_cancelled(&mut self) {
+        if let Some(startup) = self.notify_startup.clone() {
+            tokio::select! {
+                _ = startup.cancelled() => {}
+                _ = self.cancellation_token.cancelled() => return,
+            }
+        }
+        loop {
             if let Err(e) = self.do_capture().await {
                 log::warn!("input capture exited: {e}");
             }
@@ -222,17 +241,16 @@ impl CaptureTask {
                             self.release_bind.borrow_mut().clone_from(&bind);
                         }
                     },
-                    _ = self.cancellation_token.cancelled() => break 'run,
+                    _ = self.cancellation_token.cancelled() => return,
                 }
             }
         }
-        self.conn.terminate().await;
     }
 
     async fn do_capture(&mut self) -> Result<(), InputCaptureError> {
         /* allow cancelling capture request */
         let mut capture = tokio::select! {
-            r = InputCapture::new(self.backend) => r?,
+            r = InputCapture::new(self.backend, self.window_identifier.clone()) => r?,
             _ = self.cancellation_token.cancelled() => return Ok(()),
         };
 
@@ -389,13 +407,23 @@ impl CaptureTask {
             // Funnel through release_capture so the leave_hook
             // fires and active_client is cleared (without this the
             // active_client field would stay stale until the next
-            // Begin from a different handle).
-            self.release_capture(capture).await?;
+            // Begin from a different handle). The send just failed, so
+            // skip the key-up/Leave messages: they fail the same way and
+            // each logs a warning on every edge crossing.
+            self.release_capture_with(capture, false).await?;
         }
         Ok(())
     }
 
     async fn release_capture(&mut self, capture: &mut InputCapture) -> Result<(), CaptureError> {
+        self.release_capture_with(capture, true).await
+    }
+
+    async fn release_capture_with(
+        &mut self,
+        capture: &mut InputCapture,
+        notify_peer: bool,
+    ) -> Result<(), CaptureError> {
         // If we have an active client, notify them we're leaving
         if let Some(handle) = self.active_client.take() {
             // Surface the leave to the service layer so it can fire
@@ -405,6 +433,10 @@ impl CaptureTask {
             self.event_tx
                 .send(ICaptureEvent::ClientLeft(handle))
                 .expect("channel closed");
+            if !notify_peer {
+                capture.take_pressed_keys();
+                return capture.release().await;
+            }
             // Synthesize key-up events for every key still held in the
             // capture's pressed_keys set BEFORE sending Leave. Without
             // this, pressing the release-bind chord (typically all four

@@ -14,7 +14,7 @@ use std::{
 use thiserror::Error;
 use tokio::{
     net::UdpSocket,
-    sync::watch,
+    sync::{Notify, watch},
     task::{JoinHandle, JoinSet, spawn_local},
     time::Instant,
 };
@@ -119,6 +119,8 @@ struct ConnectionContext {
 
 struct ConnectionWorker {
     settings: watch::Receiver<bool>,
+    /// ends the current backoff delay early
+    retry_now: Rc<Notify>,
     task: JoinHandle<()>,
 }
 
@@ -189,6 +191,7 @@ impl LanMouseConnection {
                 failed.cancel();
                 return Err(error.into());
             }
+            log::trace!("{event} >->->->->- client {handle}");
             return Ok(());
         }
         self.handle.connect(handle);
@@ -207,6 +210,7 @@ impl LanMouseConnection {
 }
 
 impl ConnectionHandle {
+    /// Ensures that the client's worker is running and not waiting to retry.
     pub(crate) fn connect(&self, handle: ClientHandle) {
         let Some(settings) = self.context.clients.connection_changes(handle) else {
             return;
@@ -215,17 +219,28 @@ impl ConnectionHandle {
             return;
         }
         let mut workers = self.workers.borrow_mut();
-        if workers.get(&handle).is_some_and(|worker| {
-            worker.settings.same_channel(&settings) && !worker.task.is_finished()
-        }) {
+        if let Some(worker) = workers
+            .get(&handle)
+            .filter(|worker| worker.settings.same_channel(&settings) && !worker.task.is_finished())
+        {
+            worker.retry_now.notify_waiters();
             return;
         }
+        let retry_now = Rc::new(Notify::new());
         let task = spawn_local(run_connection(
             self.context.clone(),
             handle,
             settings.clone(),
+            retry_now.clone(),
         ));
-        workers.insert(handle, ConnectionWorker { settings, task });
+        workers.insert(
+            handle,
+            ConnectionWorker {
+                settings,
+                retry_now,
+                task,
+            },
+        );
     }
 }
 
@@ -293,6 +308,7 @@ async fn run_connection(
     context: Rc<ConnectionContext>,
     handle: ClientHandle,
     mut settings: watch::Receiver<bool>,
+    retry_now: Rc<Notify>,
 ) {
     let mut retry_delay = INITIAL_RETRY_DELAY;
     loop {
@@ -354,6 +370,8 @@ async fn run_connection(
                 if changed.is_err() { return; }
                 retry_delay = INITIAL_RETRY_DELAY;
             },
+            // the user is trying to reach the client
+            _ = retry_now.notified() => retry_delay = INITIAL_RETRY_DELAY,
             _ = tokio::time::sleep(retry_delay) => {
                 retry_delay = (retry_delay * 2).min(MAX_RETRY_DELAY);
             },
@@ -363,13 +381,6 @@ async fn run_connection(
 
 async fn ping_pong(conn: &Transport, last_pong: &Cell<Option<Instant>>) {
     let connected = Instant::now();
-    let (hello, len) = ProtoEvent::Hello {
-        commit: local_commit(),
-    }
-    .into();
-    if conn.send(&hello[..len]).await.is_err() {
-        return;
-    }
     let (ping, len) = ProtoEvent::Ping.into();
     loop {
         if conn.send(&ping[..len]).await.is_err() {
@@ -390,6 +401,7 @@ async fn receive_loop(
     last_pong: &Cell<Option<Instant>>,
 ) {
     let mut buf = [0u8; MAX_EVENT_SIZE];
+    let mut sent_hello = false;
     loop {
         let len = match conn.recv(&mut buf).await {
             Ok(0) | Err(_) => return,
@@ -403,9 +415,22 @@ async fn receive_loop(
                 last_pong.set(Some(Instant::now()));
             }
             Ok(ProtoEvent::Hello { commit }) => {
-                context.clients.set_peer_commit(handle, Some(commit))
+                context.clients.set_peer_commit(handle, Some(commit));
+                // Only answer the listener's Hello, never initiate it: v0.11.0
+                // listeners drop the connection on unknown event types (#559).
+                if !sent_hello {
+                    sent_hello = true;
+                    let (hello, len) = ProtoEvent::Hello {
+                        commit: local_commit(),
+                    }
+                    .into();
+                    if let Err(error) = conn.send(&hello[..len]).await {
+                        log::debug!("hello reply failed: {error}");
+                    }
+                }
             }
             Ok(event) => {
+                log::trace!("client {handle} <==<==<== {event}");
                 if context.tx.send((handle, event)).is_err() {
                     return;
                 }
@@ -420,7 +445,7 @@ mod tests {
     use super::*;
     use crate::dns::DnsResolver;
     use futures::FutureExt;
-    use tokio::sync::{Notify, mpsc};
+    use tokio::{sync::mpsc, task::LocalSet};
     use webrtc_util::conn::conn_pipe::pipe;
 
     fn client() -> (ClientManager, ClientHandle) {
@@ -451,72 +476,126 @@ mod tests {
 
     #[tokio::test]
     async fn eof_does_not_replay_the_last_received_event() {
+        LocalSet::new()
+            .run_until(async {
+                let (clients, handle) = client();
+                let mut resolver = DnsResolver::new().unwrap();
+                let mut connection = connection(clients, &resolver);
+                let (reader, writer) = pipe();
+                let reader: Transport = Arc::new(reader);
+                let (data, len) = ProtoEvent::Leave(42).into();
+                writer.send(&data[..len]).await.unwrap();
+                writer.send(&[]).await.unwrap();
+                let last_pong = Cell::new(None);
+                tokio::time::timeout(
+                    Duration::from_secs(1),
+                    receive_loop(&connection.handle.context, handle, &reader, &last_pong),
+                )
+                .await
+                .expect("EOF did not stop the receiver");
+                assert!(matches!(
+                    connection.recv().await,
+                    (_, ProtoEvent::Leave(42))
+                ));
+                assert!(
+                    connection.recv().now_or_never().is_none(),
+                    "EOF replayed input"
+                );
+                connection.terminate().await;
+                resolver.terminate().await;
+            })
+            .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn hello_is_never_initiated_and_answered_only_once() {
+        LocalSet::new().run_until(async {
         let (clients, handle) = client();
         let mut resolver = DnsResolver::new().unwrap();
-        let mut connection = connection(clients, &resolver);
-        let (reader, writer) = pipe();
-        let reader: Transport = Arc::new(reader);
-        let (data, len) = ProtoEvent::Leave(42).into();
-        writer.send(&data[..len]).await.unwrap();
-        writer.send(&[]).await.unwrap();
+        let mut connection = connection(clients.clone(), &resolver);
+        let (conn, peer) = pipe();
+        let conn: Transport = Arc::new(conn);
         let last_pong = Cell::new(None);
-        tokio::time::timeout(
-            Duration::from_secs(1),
-            receive_loop(&connection.handle.context, handle, &reader, &last_pong),
-        )
-        .await
-        .expect("EOF did not stop the receiver");
-        assert!(matches!(
-            connection.recv().await,
-            (_, ProtoEvent::Leave(42))
-        ));
-        assert!(
-            connection.recv().now_or_never().is_none(),
-            "EOF replayed input"
+        let peer_script = async {
+            let mut data = [0; MAX_EVENT_SIZE];
+            // v0.11.0 listeners disconnect on Hello, so only pings may arrive.
+            for _ in 0..2 {
+                peer.recv(&mut data).await.unwrap();
+                assert!(matches!(ProtoEvent::try_from(data), Ok(ProtoEvent::Ping)));
+            }
+            let (hello, len) = ProtoEvent::Hello {
+                commit: *b"deadbeef",
+            }
+            .into();
+            peer.send(&hello[..len]).await.unwrap();
+            peer.send(&hello[..len]).await.unwrap();
+            let mut replies = 0;
+            for _ in 0..3 {
+                peer.recv(&mut data).await.unwrap();
+                if matches!(ProtoEvent::try_from(data), Ok(ProtoEvent::Hello { .. })) {
+                    replies += 1;
+                }
+            }
+            replies
+        };
+        let replies = tokio::select! {
+            _ = receive_loop(&connection.handle.context, handle, &conn, &last_pong) => panic!("receiver stopped"),
+            _ = ping_pong(&conn, &last_pong) => panic!("heartbeat stopped"),
+            replies = peer_script => replies,
+        };
+        assert_eq!(replies, 1);
+        assert_eq!(
+            clients.get_state(handle).unwrap().1.peer_commit,
+            Some(*b"deadbeef")
         );
         connection.terminate().await;
         resolver.terminate().await;
+        }).await;
     }
 
     #[tokio::test]
     async fn old_transport_cleanup_preserves_a_new_connection_to_the_same_client() {
-        let (clients, handle) = client();
-        let mut resolver = DnsResolver::new().unwrap();
-        let mut connection = connection(clients.clone(), &resolver);
-        let (old, _old_peer) = pipe();
-        let old: Transport = Arc::new(old);
-        let (new, new_peer) = pipe();
-        let new: Transport = Arc::new(new);
-        let settings = clients.connection_changes(handle).unwrap();
-        clients.set_active_addr(handle, Some("127.0.0.2:4242".parse().unwrap()));
-        clients.set_alive(handle, true);
-        connection.handle.context.conns.borrow_mut().insert(
-            handle,
-            ActiveConnection {
-                conn: new,
-                failed: CancellationToken::new(),
-                settings: settings.clone(),
-            },
-        );
-        connection
-            .handle
-            .context
-            .disconnect(handle, &old, &settings)
+        LocalSet::new()
+            .run_until(async {
+                let (clients, handle) = client();
+                let mut resolver = DnsResolver::new().unwrap();
+                let mut connection = connection(clients.clone(), &resolver);
+                let (old, _old_peer) = pipe();
+                let old: Transport = Arc::new(old);
+                let (new, new_peer) = pipe();
+                let new: Transport = Arc::new(new);
+                let settings = clients.connection_changes(handle).unwrap();
+                clients.set_active_addr(handle, Some("127.0.0.2:4242".parse().unwrap()));
+                clients.set_alive(handle, true);
+                connection.handle.context.conns.borrow_mut().insert(
+                    handle,
+                    ActiveConnection {
+                        conn: new,
+                        failed: CancellationToken::new(),
+                        settings: settings.clone(),
+                    },
+                );
+                connection
+                    .handle
+                    .context
+                    .disconnect(handle, &old, &settings)
+                    .await;
+                connection.send(ProtoEvent::Leave(7), handle).await.unwrap();
+                let mut data = [0; MAX_EVENT_SIZE];
+                new_peer.recv(&mut data).await.unwrap();
+                assert!(matches!(
+                    ProtoEvent::try_from(data),
+                    Ok(ProtoEvent::Leave(7))
+                ));
+                assert_eq!(
+                    clients.get_state(handle).unwrap().1.active_addr,
+                    Some("127.0.0.2:4242".parse().unwrap())
+                );
+                connection.handle.context.conns.borrow_mut().clear();
+                connection.terminate().await;
+                resolver.terminate().await;
+            })
             .await;
-        connection.send(ProtoEvent::Leave(7), handle).await.unwrap();
-        let mut data = [0; MAX_EVENT_SIZE];
-        new_peer.recv(&mut data).await.unwrap();
-        assert!(matches!(
-            ProtoEvent::try_from(data),
-            Ok(ProtoEvent::Leave(7))
-        ));
-        assert_eq!(
-            clients.get_state(handle).unwrap().1.active_addr,
-            Some("127.0.0.2:4242".parse().unwrap())
-        );
-        connection.handle.context.conns.borrow_mut().clear();
-        connection.terminate().await;
-        resolver.terminate().await;
     }
 
     #[tokio::test(start_paused = true)]
@@ -545,6 +624,11 @@ mod tests {
                     assert_eq!(now.duration_since(previous), Duration::from_secs(delay));
                     previous = now;
                 }
+                // Entering the client must not wait for the backoff to elapse.
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                let entered = Instant::now();
+                assert!(connection.send(ProtoEvent::Ping, handle).await.is_err());
+                assert_eq!(query_times.recv().await.unwrap(), entered);
                 clients.deactivate_client(handle);
                 assert!(
                     tokio::time::timeout(Duration::from_secs(60), query_times.recv(),)

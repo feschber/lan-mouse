@@ -1,3 +1,5 @@
+use crate::scroll_accumulator::Scroll120Accumulator;
+
 use super::{Emulation, EmulationHandle, error::EmulationError};
 use async_trait::async_trait;
 use bitflags::bitflags;
@@ -7,7 +9,7 @@ use core_foundation_sys::preferences::{
 };
 use core_graphics::base::CGFloat;
 use core_graphics::display::{
-    CGDirectDisplayID, CGDisplayBounds, CGGetDisplaysWithRect, CGPoint, CGRect, CGSize,
+    CGDirectDisplayID, CGDisplay, CGDisplayBounds, CGGetDisplaysWithRect, CGPoint, CGRect, CGSize,
 };
 use core_graphics::event::{
     CGEvent, CGEventFlags, CGEventTapLocation, CGEventType, CGKeyCode, CGMouseButton, EventField,
@@ -32,6 +34,9 @@ const DEFAULT_REPEAT_DELAY: Duration = Duration::from_millis(500);
 const DEFAULT_REPEAT_INTERVAL: Duration = Duration::from_millis(32);
 const DOUBLE_CLICK_INTERVAL: Duration = Duration::from_millis(500);
 
+/// lines scrolled per wheel detent (120 units)
+const LINES_PER_STEP: i32 = 3;
+
 pub(crate) struct MacOSEmulation {
     /// global event source for all events
     event_source: CGEventSource,
@@ -51,6 +56,8 @@ pub(crate) struct MacOSEmulation {
     notify_repeat_task: Arc<Notify>,
     /// cached key for `natural_scroll_enabled`
     natural_scroll_key: CFString,
+    /// accumulates high-resolution scroll into whole lines
+    scroll_accumulator: Scroll120Accumulator,
 }
 
 /// Maps an evdev button code to the CGEventType used for drag events.
@@ -97,6 +104,7 @@ impl MacOSEmulation {
             notify_repeat_task: Arc::new(Notify::new()),
             modifier_state: Rc::new(Cell::new(XMods::empty())),
             natural_scroll_key: CFString::new("com.apple.swipescrolldirection"),
+            scroll_accumulator: Scroll120Accumulator::new(120 / LINES_PER_STEP),
         })
     }
 
@@ -204,6 +212,16 @@ fn is_arrow_key(key: u16) -> bool {
     )
 }
 
+/// Mac virtual key codes for F1 through F20.
+const MAC_FUNCTION_KEYS: [u16; 20] = [
+    0x7A, 0x78, 0x63, 0x76, 0x60, 0x61, 0x62, 0x64, 0x65, 0x6D, // F1-F10
+    0x67, 0x6F, 0x69, 0x6B, 0x71, 0x6A, 0x40, 0x4F, 0x50, 0x5A, // F11-F20
+];
+
+fn is_function_key(key: u16) -> bool {
+    MAC_FUNCTION_KEYS.contains(&key)
+}
+
 fn key_event(event_source: CGEventSource, key: u16, state: u8, modifiers: XMods) {
     let event = match CGEvent::new_keyboard_event(event_source, key, state != 0) {
         Ok(e) => e,
@@ -219,6 +237,12 @@ fn key_event(event_source: CGEventSource, key: u16, state: u8, modifiers: XMods)
     // arrow chords fall through to the focused app.
     if is_arrow_key(key) {
         flags |= CGEventFlags::CGEventFlagNumericPad | CGEventFlags::CGEventFlagSecondaryFn;
+    }
+    // Hardware-generated F-keys carry SecondaryFn, and macOS stores F-key
+    // shortcuts (System Settings > Keyboard Shortcuts) with that flag, so
+    // without it e.g. a screenshot bound to F13 never fires.
+    if is_function_key(key) {
+        flags |= CGEventFlags::CGEventFlagSecondaryFn;
     }
     event.set_flags(flags);
     event.post(CGEventTapLocation::HID);
@@ -340,6 +364,81 @@ fn get_display_bounds(display: CGDirectDisplayID) -> (CGFloat, CGFloat, CGFloat,
     }
 }
 
+/// `CGDisplayBounds` returns an empty rect for displays that no longer exist.
+fn is_empty((min_x, min_y, max_x, max_y): (CGFloat, CGFloat, CGFloat, CGFloat)) -> bool {
+    max_x <= min_x || max_y <= min_y
+}
+
+/// Returns the active display closest to the given point.
+/// Used when the cursor is not on any display, which can happen
+/// after the display configuration changed (e.g. a display was removed).
+fn get_nearest_display(x: CGFloat, y: CGFloat) -> Option<CGDirectDisplayID> {
+    let displays = match CGDisplay::active_displays() {
+        Ok(displays) => displays,
+        Err(error) => {
+            log::warn!("error getting active displays: {error}");
+            return None;
+        }
+    };
+    nearest_display(
+        x,
+        y,
+        displays
+            .into_iter()
+            .map(|display| (display, get_display_bounds(display)))
+            .filter(|(_, bounds)| !is_empty(*bounds)),
+    )
+}
+
+/// Returns the display whose bounds `(min_x, min_y, max_x, max_y)` are closest
+/// to the given point. `max_x` / `max_y` are exclusive.
+fn nearest_display(
+    x: CGFloat,
+    y: CGFloat,
+    displays: impl IntoIterator<Item = (CGDirectDisplayID, (CGFloat, CGFloat, CGFloat, CGFloat))>,
+) -> Option<CGDirectDisplayID> {
+    let distance_sq = |(min_x, min_y, max_x, max_y): (CGFloat, CGFloat, CGFloat, CGFloat)| {
+        let dx: CGFloat = (min_x - x).max(x - (max_x - 1.)).max(0.);
+        let dy: CGFloat = (min_y - y).max(y - (max_y - 1.)).max(0.);
+        dx * dx + dy * dy
+    };
+    displays
+        .into_iter()
+        .min_by(|(_, a), (_, b)| distance_sq(*a).total_cmp(&distance_sq(*b)))
+        .map(|(display, _)| display)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn clamp_point_to_bounds(
+    current_x: CGFloat,
+    current_y: CGFloat,
+    new_x: CGFloat,
+    new_y: CGFloat,
+    min_x: CGFloat,
+    min_y: CGFloat,
+    max_x: CGFloat,
+    max_y: CGFloat,
+) -> (CGFloat, CGFloat) {
+    let hi_x = max_x - 1.;
+    let hi_y = max_y - 1.;
+    // When a display disconnects or switches inputs mid-session, CoreGraphics can briefly
+    // report 0x0 bounds (min = 0.0, max = 0.0 -> max - 1.0 = -1.0), which panics f64::clamp.
+    if !min_x.is_finite()
+        || !hi_x.is_finite()
+        || !min_y.is_finite()
+        || !hi_y.is_finite()
+        || hi_x < min_x
+        || hi_y < min_y
+    {
+        log::warn!(
+            "ignoring invalid display bounds ({min_x}, {min_y})..({max_x}, {max_y}) while clamping"
+        );
+        return (current_x, current_y);
+    }
+
+    (new_x.clamp(min_x, hi_x), new_y.clamp(min_y, hi_y))
+}
+
 fn clamp_to_screen_space(
     current_x: CGFloat,
     current_y: CGFloat,
@@ -353,7 +452,9 @@ fn clamp_to_screen_space(
     //   Clamp the mouse to the current display
     // Else If the point is on a display
     //   Clamp the mouse to the new display
-    let current_display = match get_display_at_point(current_x, current_y) {
+    let current_display = match get_display_at_point(current_x, current_y)
+        .or_else(|| get_nearest_display(current_x, current_y))
+    {
         Some(display) => display,
         None => {
             log::warn!("could not get current display!");
@@ -367,9 +468,8 @@ fn clamp_to_screen_space(
     let final_display = get_display_at_point(new_x, new_y).unwrap_or(current_display);
     let (min_x, min_y, max_x, max_y) = get_display_bounds(final_display);
 
-    (
-        new_x.clamp(min_x, max_x - 1.),
-        new_y.clamp(min_y, max_y - 1.),
+    clamp_point_to_bounds(
+        current_x, current_y, new_x, new_y, min_x, min_y, max_x, max_y,
     )
 }
 
@@ -543,30 +643,33 @@ impl Emulation for MacOSEmulation {
                         } else {
                             -value
                         };
-                        const LINES_PER_STEP: i32 = 3;
+                        let lines = self.scroll_accumulator.accumulate(axis, value);
                         let (count, wheel1, wheel2, wheel3) = match axis {
-                            0 => (1, value / (120 / LINES_PER_STEP), 0, 0), // 0 = vertical => 1 scroll wheel device (y axis)
-                            1 => (2, 0, value / (120 / LINES_PER_STEP), 0), // 1 = horizontal => 2 scroll wheel devices (y, x) -> (0, x)
+                            0 => (1, lines, 0, 0), // 0 = vertical => 1 scroll wheel device (y axis)
+                            1 => (2, 0, lines, 0), // 1 = horizontal => 2 scroll wheel devices (y, x) -> (0, x)
                             _ => {
                                 log::warn!("invalid scroll event: {axis}, {value}");
                                 return Ok(());
                             }
                         };
-                        let event = match CGEvent::new_scroll_event(
-                            self.event_source.clone(),
-                            ScrollEventUnit::LINE,
-                            count,
-                            wheel1,
-                            wheel2,
-                            wheel3,
-                        ) {
-                            Ok(e) => e,
-                            Err(()) => {
-                                log::warn!("scroll event creation failed!");
-                                return Ok(());
-                            }
-                        };
-                        event.post(CGEventTapLocation::HID);
+                        // no whole line yet => don't post an empty event
+                        if lines != 0 {
+                            let event = match CGEvent::new_scroll_event(
+                                self.event_source.clone(),
+                                ScrollEventUnit::LINE,
+                                count,
+                                wheel1,
+                                wheel2,
+                                wheel3,
+                            ) {
+                                Ok(e) => e,
+                                Err(()) => {
+                                    log::warn!("scroll event creation failed!");
+                                    return Ok(());
+                                }
+                            };
+                            event.post(CGEventTapLocation::HID);
+                        }
                     }
                 }
 
@@ -586,7 +689,7 @@ impl Emulation for MacOSEmulation {
                     // conventional macOS stand-ins for Print Screen / Scroll Lock / Pause,
                     // which do not exist on Apple keyboards.
                     let code: CGKeyCode = match scancode::Linux::try_from(key) {
-                        Ok(scancode::Linux::KeySysrq) => 0x69,      // F13
+                        Ok(scancode::Linux::KeySysRq) => 0x69,      // F13
                         Ok(scancode::Linux::KeyScrollLock) => 0x6B, // F14
                         Ok(scancode::Linux::KeyPause) => 0x71,      // F15
                         _ => match KeyMap::from_key_mapping(KeyMapping::Evdev(key as u16)) {
@@ -665,8 +768,8 @@ fn update_modifiers(modifiers: &Cell<XMods>, key: u32, state: u8) -> bool {
         let mask = match key {
             scancode::Linux::KeyLeftShift | scancode::Linux::KeyRightShift => XMods::ShiftMask,
             scancode::Linux::KeyLeftCtrl | scancode::Linux::KeyRightCtrl => XMods::ControlMask,
-            scancode::Linux::KeyLeftAlt | scancode::Linux::KeyRightalt => XMods::Mod1Mask,
-            scancode::Linux::KeyLeftMeta | scancode::Linux::KeyRightmeta => XMods::Mod4Mask,
+            scancode::Linux::KeyLeftAlt | scancode::Linux::KeyRightAlt => XMods::Mod1Mask,
+            scancode::Linux::KeyLeftMeta | scancode::Linux::KeyRightMeta => XMods::Mod4Mask,
             _ => XMods::empty(),
         };
         // unchanged
@@ -737,5 +840,92 @@ bitflags! {
         const Mod3Mask = (1<<5);
         const Mod4Mask = (1<<6);
         const Mod5Mask = (1<<7);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn function_keys_are_recognized() {
+        // F1, F12, F13 (Print Screen fallback), F15 (Pause fallback), F20
+        for key in [0x7A, 0x6F, 0x69, 0x71, 0x5A] {
+            assert!(is_function_key(key), "{key:#x}");
+        }
+        // 'a', Return, Escape and the arrow keys are not function keys
+        for key in [0x00, 0x24, 0x35, 0x7B, 0x7E] {
+            assert!(!is_function_key(key), "{key:#x}");
+        }
+        assert!(is_arrow_key(0x7B) && !is_arrow_key(0x69));
+    }
+
+    const LEFT: (u32, (f64, f64, f64, f64)) = (1, (0., 0., 1920., 1080.));
+    const RIGHT: (u32, (f64, f64, f64, f64)) = (2, (1920., 0., 3840., 1080.));
+
+    #[test]
+    fn removed_display_bounds_are_empty() {
+        assert!(is_empty((0., 0., 0., 0.)));
+        assert!(!is_empty(LEFT.1));
+        assert!(!is_empty((-1440., -900., 0., 0.)));
+    }
+
+    #[test]
+    fn nearest_display_no_displays() {
+        assert_eq!(nearest_display(0., 0., []), None);
+    }
+
+    #[test]
+    fn nearest_display_point_on_display() {
+        assert_eq!(nearest_display(100., 100., [LEFT, RIGHT]), Some(1));
+        assert_eq!(nearest_display(2000., 100., [LEFT, RIGHT]), Some(2));
+    }
+
+    #[test]
+    fn nearest_display_max_edge_is_exclusive() {
+        assert_eq!(nearest_display(1919., 500., [LEFT, RIGHT]), Some(1));
+        assert_eq!(nearest_display(1920., 500., [LEFT, RIGHT]), Some(2));
+    }
+
+    #[test]
+    fn nearest_display_cursor_on_removed_display() {
+        // cursor was on the right display, which has been disconnected
+        assert_eq!(nearest_display(3000., 500., [LEFT]), Some(1));
+        // a display remains on the other side, further away
+        let far_left = (3, (-1440., 0., 0., 900.));
+        assert_eq!(nearest_display(3000., 500., [far_left, LEFT]), Some(1));
+    }
+
+    #[test]
+    fn nearest_display_point_off_corner() {
+        let below_right = (3, (1920., 1080., 3840., 2160.));
+        assert_eq!(nearest_display(-50., -50., [below_right, LEFT]), Some(1));
+        assert_eq!(nearest_display(4000., 2500., [LEFT, below_right]), Some(3));
+    }
+
+    #[test]
+    fn clamp_point_within_valid_bounds() {
+        assert_eq!(
+            clamp_point_to_bounds(100.0, 200.0, 250.0, 300.0, 0.0, 0.0, 1920.0, 1080.0),
+            (250.0, 300.0)
+        );
+        assert_eq!(
+            clamp_point_to_bounds(100.0, 200.0, 5000.0, -10.0, 0.0, 0.0, 1920.0, 1080.0),
+            (1919.0, 0.0)
+        );
+    }
+
+    #[test]
+    fn clamp_point_handles_empty_or_invalid_bounds_without_panic() {
+        // CoreGraphics can report 0x0 bounds transiently when an external display disconnects.
+        assert_eq!(
+            clamp_point_to_bounds(50.0, 60.0, 55.0, 65.0, 0.0, 0.0, 0.0, 0.0),
+            (50.0, 60.0)
+        );
+        // Non-finite bounds should also fall back to the current cursor coordinates.
+        assert_eq!(
+            clamp_point_to_bounds(50.0, 60.0, 55.0, 65.0, 0.0, 0.0, CGFloat::NAN, 1080.0),
+            (50.0, 60.0)
+        );
     }
 }

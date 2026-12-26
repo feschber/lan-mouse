@@ -9,6 +9,7 @@ use ashpd::{
     zbus::AsyncDrop,
 };
 use async_trait::async_trait;
+use std::sync::{Arc, Mutex};
 
 use futures::FutureExt;
 use input_event::{
@@ -16,17 +17,23 @@ use input_event::{
     KeyboardEvent, PointerEvent,
 };
 
-use crate::error::EmulationError;
+use crate::{WindowIdentifier, error::EmulationError};
 
+use super::scroll_accumulator::Scroll120Accumulator;
 use super::{Emulation, EmulationHandle, error::XdpEmulationCreationError};
 
 pub(crate) struct DesktopPortalEmulation {
     proxy: RemoteDesktop,
     session: Session<RemoteDesktop>,
+    scroll_accumulator: Scroll120Accumulator,
 }
 
 impl DesktopPortalEmulation {
-    pub(crate) async fn new() -> Result<DesktopPortalEmulation, XdpEmulationCreationError> {
+    pub(crate) async fn new(
+        window_identifier: Arc<Mutex<Option<WindowIdentifier>>>,
+    ) -> Result<DesktopPortalEmulation, XdpEmulationCreationError> {
+        let window_identifier: Option<ashpd::WindowIdentifier> =
+            window_identifier.lock().unwrap().clone().map(|i| i.into());
         log::debug!("connecting to org.freedesktop.portal.RemoteDesktop portal ...");
         let proxy = RemoteDesktop::new().await?;
 
@@ -42,14 +49,18 @@ impl DesktopPortalEmulation {
 
         log::info!("requesting permission for input emulation");
         let _devices = proxy
-            .start(&session, None, Default::default())
+            .start(&session, window_identifier.as_ref(), Default::default())
             .await?
             .response()?;
 
         log::debug!("started session");
         let session = session;
 
-        Ok(Self { proxy, session })
+        Ok(Self {
+            scroll_accumulator: Default::default(),
+            proxy,
+            session,
+        })
     }
 }
 
@@ -86,18 +97,24 @@ impl Emulation for DesktopPortalEmulation {
                         .await?;
                 }
                 PointerEvent::AxisDiscrete120 { axis, value } => {
-                    let axis = match axis {
-                        0 => Axis::Vertical,
-                        _ => Axis::Horizontal,
-                    };
-                    self.proxy
-                        .notify_pointer_axis_discrete(
-                            &self.session,
-                            axis,
-                            value / 120,
-                            Default::default(),
-                        )
-                        .await?;
+                    // `value / 120` silently rounds a high-resolution wheel's
+                    // sub-detent deltas (16, 24, ...) down to zero, so scrolling
+                    // does nothing at all. Accumulate them into whole steps.
+                    let steps = self.scroll_accumulator.accumulate(axis, value);
+                    if steps != 0 {
+                        let axis = match axis {
+                            0 => Axis::Vertical,
+                            _ => Axis::Horizontal,
+                        };
+                        self.proxy
+                            .notify_pointer_axis_discrete(
+                                &self.session,
+                                axis,
+                                steps,
+                                Default::default(),
+                            )
+                            .await?;
+                    }
                 }
                 PointerEvent::Axis {
                     time: _,

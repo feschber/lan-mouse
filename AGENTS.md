@@ -19,12 +19,22 @@ Lan Mouse is an open-source Software KVM sharing mouse/keyboard input across loc
 
 ## Architecture
 
-**Pipeline:** `input-capture` → `lan-mouse-ipc` → `input-emulation`
+**Pipeline:** `input-capture` → `lan-mouse-proto` (DTLS over UDP) → `input-emulation`
+
+**Control:** frontends (`lan-mouse-gtk`, `lan-mouse-cli`) ↔ `lan-mouse-ipc` ↔ daemon (`src/service.rs`)
 
 - **input-capture:** Reads OS events into a `Stream<CaptureEvent>`. Backends tried in priority order (libei → layer-shell → X11 → fallback). Tracks `pressed_keys` to avoid stuck modifiers. `position_map` queues events when multiple clients share a screen edge.
 - **input-emulation:** Replays events via the `Emulation` trait (`consume`, `create`, `destroy`, `terminate`). Maintains `pressed_keys` and releases them on disconnect.
-- **lan-mouse-ipc / lan-mouse-proto:** Protocol glue and serialization. Events are UDP; connection requests are TCP on the same port. Version bumps required when serialization changes.
+- **lan-mouse-proto:** Network wire format (`ProtoEvent`) exchanged between peers over DTLS/UDP (`src/listen.rs`, `src/connect.rs`). Version bumps required when serialization changes; round-trip and golden-byte tests live in the crate.
+- **lan-mouse-ipc:** Local frontend ↔ daemon channel (`FrontendRequest` / `FrontendEvent`), not part of the event path. Unix socket on Unix, TCP `127.0.0.1:5252` on Windows.
 - **input-event:** Shared scancode enums and abstract event types—extend here, don't duplicate translations.
+
+**Physical events only.** Peers exchange physical input, never characters or layout-dependent key meanings (such as X11/XKB keysyms):
+
+- Keys are Linux evdev scancodes (`scancode::Linux`) and buttons are evdev `BTN_*` codes on every OS. Capture backends translate native codes into evdev (Windows scancode → `scancode::Windows` → `scancode::Linux`, macOS keycode → evdev via `keycode`). Emulation backends translate back (e.g. X11 adds 8, Windows goes through `scancode::Windows`).
+- Keyboard layouts are not transferred. Lan Mouse sends the key's scancode, which identifies its physical position, and the receiving machine's own layout turns that scancode into a character. Example: with a German (QWERTZ) layout on the sender and a US (QWERTY) layout on the receiver, pressing the key labeled `Z` sends `KEY_Y` (the evdev name for that position), so the receiver types `y`. To type what is printed on the sender's keys, both machines need the same layout.
+- Pointer motion is relative (`dx`/`dy`). Scrolling is either continuous (`Axis`) or discrete (`AxisDiscrete120`, where 120 = one notch).
+- `KeyboardEvent::Modifiers` carries XKB modifier masks. Not every emulation backend applies them: libei, Windows and the portal backend ignore them and rely on the key events.
 
 ## Feature & cfg discipline
 

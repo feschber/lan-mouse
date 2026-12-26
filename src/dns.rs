@@ -1,14 +1,10 @@
 use crate::client::ClientManager;
 use std::{collections::HashMap, future::Future, io, net::IpAddr};
 
+use local_channel::mpsc::{Receiver, Sender, channel};
 use tokio::net::lookup_host;
-use tokio::sync::{
-    mpsc::{
-        UnboundedReceiver as Receiver, UnboundedSender as Sender, unbounded_channel as channel,
-    },
-    oneshot, watch,
-};
-use tokio::task::{JoinHandle, spawn};
+use tokio::sync::{oneshot, watch};
+use tokio::task::{JoinHandle, spawn_local};
 
 use tokio_util::sync::CancellationToken;
 
@@ -115,8 +111,8 @@ impl DnsResolver {
 
     pub(crate) fn with_lookup<F, Fut>(lookup: F) -> Self
     where
-        F: Fn(String) -> Fut + Clone + Send + 'static,
-        Fut: Future<Output = io::Result<Vec<IpAddr>>> + Send + 'static,
+        F: Fn(String) -> Fut + 'static,
+        Fut: Future<Output = io::Result<Vec<IpAddr>>> + 'static,
     {
         let (request_tx, request_rx) = channel();
         let (event_tx, event_rx) = channel();
@@ -127,7 +123,7 @@ impl DnsResolver {
             event_tx,
             cancellation_token: cancellation_token.clone(),
         };
-        let task = Some(spawn(dns_task.run(lookup)));
+        let task = Some(spawn_local(dns_task.run(lookup)));
         Self {
             cancellation_token,
             task,
@@ -170,8 +166,8 @@ impl DnsResolver {
 impl DnsTask {
     async fn run<F, Fut>(mut self, lookup: F)
     where
-        F: Fn(String) -> Fut + Clone + Send + 'static,
-        Fut: Future<Output = io::Result<Vec<IpAddr>>> + Send + 'static,
+        F: Fn(String) -> Fut,
+        Fut: Future<Output = io::Result<Vec<IpAddr>>> + 'static,
     {
         let cancellation_token = self.cancellation_token.clone();
         tokio::select! {
@@ -182,14 +178,14 @@ impl DnsTask {
 
     async fn do_dns<F, Fut>(&mut self, lookup: F)
     where
-        F: Fn(String) -> Fut + Clone + Send + 'static,
-        Fut: Future<Output = io::Result<Vec<IpAddr>>> + Send + 'static,
+        F: Fn(String) -> Fut,
+        Fut: Future<Output = io::Result<Vec<IpAddr>>> + 'static,
     {
         while let Some(dns_request) = self.request_rx.recv().await {
             let DnsRequest {
                 handle,
                 hostname,
-                settings,
+                mut settings,
                 ready,
             } = dns_request;
 
@@ -208,15 +204,14 @@ impl DnsTask {
             /* spawn task for dns request */
             let event_tx = self.event_tx.clone();
             let cancellation_token = self.cancellation_token.clone();
-            let lookup = lookup.clone();
-            let mut settings = settings;
+            let lookup = lookup(hostname);
 
-            let task = tokio::spawn(async move {
+            let task = spawn_local(async move {
                 tokio::select! {
                     biased;
                     _ = cancellation_token.cancelled() => {},
                     _ = settings.changed() => {},
-                    result = lookup(hostname) => {
+                    result = lookup => {
                        event_tx
                            .send(DnsEvent::Resolved { handle, settings, ips: result, ready })
                            .expect("channel closed");
@@ -250,29 +245,34 @@ mod tests {
 
     #[tokio::test]
     async fn connection_lookup_waits_until_fresh_addresses_are_applied() {
-        let clients = ClientManager::default();
-        let handle = clients.add_client();
-        clients.set_hostname(handle, Some("peer.local".into()));
-        let ip = "127.0.0.2".parse().unwrap();
-        let mut resolver = DnsResolver::with_lookup(move |_| std::future::ready(Ok(vec![ip])));
-        let lookup = resolver.lookup();
-        let request = lookup.resolve(
-            handle,
-            "peer.local".into(),
-            clients.connection_changes(handle).unwrap(),
-        );
-        tokio::pin!(request);
-        assert!(request.as_mut().now_or_never().is_none());
-        resolver.event().await.apply(&clients);
-        let resolved = resolver.event().await;
-        assert!(request.as_mut().now_or_never().is_none());
-        resolved.apply(&clients);
-        assert!(request.await);
-        assert_eq!(
-            clients.get_ips(handle).unwrap(),
-            std::collections::HashSet::from([ip])
-        );
-        resolver.terminate().await;
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let clients = ClientManager::default();
+                let handle = clients.add_client();
+                clients.set_hostname(handle, Some("peer.local".into()));
+                let ip = "127.0.0.2".parse().unwrap();
+                let mut resolver =
+                    DnsResolver::with_lookup(move |_| std::future::ready(Ok(vec![ip])));
+                let lookup = resolver.lookup();
+                let request = lookup.resolve(
+                    handle,
+                    "peer.local".into(),
+                    clients.connection_changes(handle).unwrap(),
+                );
+                tokio::pin!(request);
+                assert!(request.as_mut().now_or_never().is_none());
+                resolver.event().await.apply(&clients);
+                let resolved = resolver.event().await;
+                assert!(request.as_mut().now_or_never().is_none());
+                resolved.apply(&clients);
+                assert!(request.await);
+                assert_eq!(
+                    clients.get_ips(handle).unwrap(),
+                    std::collections::HashSet::from([ip])
+                );
+                resolver.terminate().await;
+            })
+            .await;
     }
 
     #[tokio::test]

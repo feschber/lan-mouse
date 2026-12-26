@@ -27,7 +27,8 @@ fixed IPs empty when the peer's address is dynamic. A fixed IP alone cannot
 discover its replacement.
 
 Retries continue without further input, starting at one second and doubling to
-a maximum of thirty seconds. A responding connection resets the delay.
+a maximum of thirty seconds. A responding connection resets the delay, and
+entering a disconnected client retries immediately.
 `Pong(false)` means the peer's emulation is disabled, not that its transport
 should be reconnected. Input that could not be sent is not queued for replay.
 
@@ -48,6 +49,7 @@ Each instance of lan-mouse can emit and receive events, where
 an event is either a mouse or keyboard event for now.
 
 The general Architecture is shown in the following flow chart:
+
 ```mermaid
 graph TD
     A[Wayland Backend] -->|WaylandEvent| D{Input}
@@ -62,21 +64,24 @@ graph TD
 ```
 
 ### Input
+
 The input component is responsible for translating inputs from a given backend
 to a standardized format and passing them to the event emitter.
 
 ### Emitter
+
 The event emitter serializes events and sends them over the network
 to the correct client.
 
 ### Receiver
+
 The receiver receives events over the network and deserializes them into
 the standardized event format.
 
 ### Dispatcher
+
 The dispatcher component takes events from the event receiver and passes them
 to the correct backend corresponding to the type of client.
-
 
 ## Requests
 
@@ -94,6 +99,7 @@ sequenceDiagram
 ```
 
 ## Problems
+
 The general Idea is to have a bidirectional connection by default, meaning
 any connected device can not only receive events but also send events back.
 
@@ -108,12 +114,14 @@ To keep the implementation of input backends simple this needs to be handled
 on the server level.
 
 ## Device State - Active and Inactive
+
 To solve this problem, each device can be in exactly two states:
 
 Either events are sent or received.
 
 This ensures that
-- a) Events can never result in a feedback loop.
-- b) As soon as a virtual input enters another client, lan-mouse will stop receiving events,
-which ensures clients can only be controlled directly and not indirectly through other clients.
 
+- a) Events can never result in a feedback loop.
+- b) As soon as a virtual input enters another client, lan-mouse will stop
+  receiving events, which ensures clients can only be controlled directly and not
+  indirectly through other clients.
