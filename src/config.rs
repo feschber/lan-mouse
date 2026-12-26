@@ -206,6 +206,9 @@ pub enum EmulationBackend {
     #[cfg(x11_emulation)]
     #[serde(rename = "x11")]
     X11,
+    #[cfg(uinput_emulation)]
+    #[serde(rename = "uinput")]
+    Uinput,
     #[cfg(windows)]
     #[serde(rename = "windows")]
     Windows,
@@ -227,6 +230,8 @@ impl From<EmulationBackend> for input_emulation::Backend {
             EmulationBackend::Xdp => Self::Xdp,
             #[cfg(x11_emulation)]
             EmulationBackend::X11 => Self::X11,
+            #[cfg(uinput_emulation)]
+            EmulationBackend::Uinput => Self::Uinput,
             #[cfg(windows)]
             EmulationBackend::Windows => Self::Windows,
             #[cfg(target_os = "macos")]
@@ -247,6 +252,8 @@ impl Display for EmulationBackend {
             EmulationBackend::Xdp => write!(f, "xdg-desktop-portal"),
             #[cfg(x11_emulation)]
             EmulationBackend::X11 => write!(f, "X11"),
+            #[cfg(uinput_emulation)]
+            EmulationBackend::Uinput => write!(f, "uinput"),
             #[cfg(windows)]
             EmulationBackend::Windows => write!(f, "windows"),
             #[cfg(target_os = "macos")]
@@ -610,5 +617,32 @@ impl Config {
         let _ = self.watch();
 
         Ok(())
+    }
+}
+
+#[cfg(all(test, uinput_emulation))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uinput_is_explicitly_selectable_from_cli_and_toml() {
+        let args = Args::try_parse_from(["lan-mouse", "--emulation-backend", "uinput"]).unwrap();
+        let config = toml::from_str::<ConfigToml>("emulation_backend = 'uinput'").unwrap();
+        assert_eq!(args.emulation_backend, Some(EmulationBackend::Uinput));
+        assert_eq!(config.emulation_backend, args.emulation_backend);
+        assert_eq!(
+            input_emulation::Backend::from(EmulationBackend::Uinput),
+            input_emulation::Backend::Uinput
+        );
+        assert_eq!(
+            Args::try_parse_from(["lan-mouse"])
+                .unwrap()
+                .emulation_backend,
+            None
+        );
+        assert_eq!(
+            toml::from_str::<ConfigToml>("").unwrap().emulation_backend,
+            None
+        );
     }
 }

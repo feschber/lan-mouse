@@ -54,6 +54,9 @@ pub enum EmulationCreationError {
     #[cfg(x11)]
     #[error("x11: `{0}`")]
     X11(#[from] X11EmulationCreationError),
+    #[cfg(uinput)]
+    #[error("uinput backend: {0}")]
+    Uinput(#[from] UinputEmulationCreationError),
     #[cfg(target_os = "macos")]
     #[error("macos: `{0}`")]
     MacOs(#[from] MacOSEmulationCreationError),
@@ -144,6 +147,17 @@ pub enum XdpEmulationCreationError {
 pub enum X11EmulationCreationError {
     #[error("could not open display")]
     OpenDisplay,
+}
+
+#[cfg(uinput)]
+#[derive(Debug, Error)]
+pub enum UinputEmulationCreationError {
+    #[error(
+        "could not open /dev/uinput for writing: {0}. Check that the uinput kernel module is loaded and that your user has write permission on /dev/uinput"
+    )]
+    Open(#[source] io::Error),
+    #[error("could not configure {name} through /dev/uinput: {source}")]
+    Setup { name: String, source: io::Error },
 }
 
 #[cfg(target_os = "macos")]

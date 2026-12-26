@@ -106,6 +106,7 @@ libei_emulation = ["input-event/libei", "input-emulation/libei"]
 wlroots_emulation = ["input-emulation/wlroots"]
 x11_emulation = ["input-emulation/x11"]
 rdp_emulation = ["input-emulation/remote_desktop_portal"]
+uinput_emulation = ["input-emulation/uinput"]
 
 [package.metadata.bundle]
 name = "Lan Mouse"

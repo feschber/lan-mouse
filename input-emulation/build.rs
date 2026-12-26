@@ -18,6 +18,7 @@ fn main() {
     println!("cargo::rustc-check-cfg=cfg(libei)");
     println!("cargo::rustc-check-cfg=cfg(x11)");
     println!("cargo::rustc-check-cfg=cfg(rdp)");
+    println!("cargo::rustc-check-cfg=cfg(uinput)");
 
     if libei {
         println!("cargo::rustc-cfg=libei");
@@ -30,5 +31,10 @@ fn main() {
     }
     if rdp {
         println!("cargo::rustc-cfg=rdp");
+    }
+    if cfg!(feature = "uinput")
+        && std::env::var_os("CARGO_CFG_TARGET_OS").is_some_and(|os| os == "linux")
+    {
+        println!("cargo::rustc-cfg=uinput");
     }
 }

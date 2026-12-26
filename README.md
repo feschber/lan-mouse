@@ -485,6 +485,7 @@ The following sections detail the emulation and capture backends provided by lan
 - `libei`: This backend uses [libei](https://gitlab.freedesktop.org/libinput/libei) and is supported by GNOME >= 45 or KDE Plasma >= 6.1.
 - `xdp`: This backend uses the [freedesktop remote-desktop-portal](https://flatpak.github.io/xdg-desktop-portal/#gdbus-org.freedesktop.portal.RemoteDesktop) and is supported on GNOME and Plasma.
 - `x11`: Backend for X11 sessions.
+- `uinput`: Experimental Linux backend that creates a virtual keyboard and mouse for each peer. Build with `cargo build --features uinput_emulation` and select it explicitly with `--emulation-backend uinput` or `emulation_backend = "uinput"` in the TOML configuration. The uinput kernel module must be loaded and the receiving user needs write access to `/dev/uinput`. The compositor handles its own key bindings and applies mouse settings to the virtual pointer.
 - `windows`: Backend for Windows.
 - `macos`: Backend for MacOS.
 
