@@ -4,7 +4,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use notify::event::ModifyKind;
 use notify::{EventKind, RecommendedWatcher, Watcher};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::env::{self, VarError};
 use std::fmt::Display;
 use std::fs::{self, File};
@@ -43,6 +43,14 @@ pub fn local_commit() -> [u8; 8] {
 const CONFIG_FILE_NAME: &str = "config.toml";
 const CERT_FILE_NAME: &str = "lan-mouse.pem";
 
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct IncomingScrollConfig {
+    #[serde(default)]
+    pub(crate) invert_vertical: bool,
+}
+
+pub(crate) type IncomingScrollConfigs = BTreeMap<String, IncomingScrollConfig>;
+
 pub(crate) fn default_path() -> Result<PathBuf, VarError> {
     #[cfg(unix)]
     let default_path = {
@@ -69,6 +77,7 @@ struct ConfigToml {
     cert_path: Option<PathBuf>,
     clients: Option<Vec<TomlClient>>,
     authorized_fingerprints: Option<HashMap<String, String>>,
+    incoming_scroll: Option<IncomingScrollConfigs>,
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug, Eq, PartialEq)]
@@ -369,6 +378,10 @@ impl Config {
             .config
             .clone()
             .unwrap_or(default_path()?.join(CONFIG_FILE_NAME));
+        Self::from_path(args, config_path)
+    }
+
+    fn from_path(args: Args, config_path: PathBuf) -> Result<Self, ConfigError> {
         let config_dir = config_path
             .parent()
             .expect("config directory")
@@ -469,6 +482,12 @@ impl Config {
             .unwrap_or_default()
     }
 
+    pub(crate) fn incoming_scroll(&self) -> IncomingScrollConfigs {
+        self.config_toml
+            .as_ref()
+            .and_then(|c| c.incoming_scroll.clone())
+            .unwrap_or_default()
+    }
     /// path to certificate
     pub fn cert_path(&self) -> &Path {
         &self.cert_path
@@ -610,5 +629,76 @@ impl Config {
         let _ = self.watch();
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn write_back_preserves_and_sorts_incoming_scroll() {
+        let dir = env::temp_dir().join(format!(
+            "lan-mouse-scroll-config-test-{}",
+            std::process::id()
+        ));
+        fs::create_dir(&dir).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        let path = dir.join(CONFIG_FILE_NAME);
+        fs::write(
+            &path,
+            r#"
+            [authorized_fingerprints]
+            "aa:bb" = "Mac"
+
+            [incoming_scroll.Windows]
+            invert_vertical = false
+
+            [incoming_scroll.Mac]
+            invert_vertical = true
+        "#,
+        )
+        .unwrap();
+        let args = Args {
+            config: Some(path.clone()),
+            cert_path: Some(dir.join(CERT_FILE_NAME)),
+            port: None,
+            wait_for_window: false,
+            capture_backend: None,
+            emulation_backend: None,
+            command: None,
+        };
+        let mut config = Config::from_path(args, path.clone()).unwrap();
+        let scroll = config.incoming_scroll();
+        assert!(scroll["Mac"].invert_vertical);
+        assert!(!scroll["Windows"].invert_vertical);
+
+        config.set_authorized_keys(HashMap::from([("aa:bb".into(), "Renamed".into())]));
+        config.write_back().unwrap();
+        let written = fs::read_to_string(&path).unwrap();
+        assert!(
+            written.find("incoming_scroll.Mac").unwrap()
+                < written.find("incoming_scroll.Windows").unwrap()
+        );
+        let parsed = ConfigToml::new(&path).unwrap();
+        assert_eq!(parsed.incoming_scroll, Some(scroll));
+        assert!(!config.read_from_disk().unwrap());
+
+        fs::write(
+            &path,
+            written.replace("invert_vertical = true", "invert_vertical = false"),
+        )
+        .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), config.changed())
+            .await
+            .expect("scroll settings change notification")
+            .unwrap();
+        assert!(!config.incoming_scroll()["Mac"].invert_vertical);
     }
 }
