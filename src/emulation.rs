@@ -1,5 +1,7 @@
-use crate::config::local_commit;
-use crate::listen::{LanMouseListener, ListenEvent, ListenerCreationError};
+use crate::{
+    config::{IncomingKeyRemaps, local_commit},
+    listen::{LanMouseListener, ListenEvent, ListenerCreationError},
+};
 use futures::StreamExt;
 use input_emulation::{EmulationHandle, InputEmulation, InputEmulationError, WindowIdentifier};
 use input_event::Event;
@@ -19,6 +21,9 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
+mod key_remap;
+
+use key_remap::{PeerRemaps, REMAP_SUPER_CV_ENV};
 /// emulation handling events received from a listener
 pub(crate) struct Emulation {
     task: JoinHandle<()>,
@@ -72,6 +77,7 @@ enum EmulationRequest {
     Reenable,
     Release(SocketAddr),
     ChangePort(u16),
+    SetKeyRemaps(IncomingKeyRemaps, HashMap<String, String>),
     Terminate,
 }
 
@@ -81,13 +87,22 @@ impl Emulation {
         listener: LanMouseListener,
         window_id: Arc<Mutex<Option<WindowIdentifier>>>,
         notify_startup: Option<CancellationToken>,
+        key_remaps: IncomingKeyRemaps,
+        authorized_fingerprints: HashMap<String, String>,
     ) -> Self {
         let emulation_proxy = EmulationProxy::new(backend, window_id, notify_startup);
+        let legacy_remaps = std::env::var(REMAP_SUPER_CV_ENV).ok();
+        let peer_remaps = PeerRemaps::new(
+            &key_remaps,
+            &authorized_fingerprints,
+            legacy_remaps.as_deref(),
+        );
         let (request_tx, request_rx) = channel();
         let (event_tx, event_rx) = channel();
         let emulation_task = ListenTask {
             listener,
             emulation_proxy,
+            peer_remaps,
             request_rx,
             event_tx,
         };
@@ -117,6 +132,19 @@ impl Emulation {
             .expect("channel closed")
     }
 
+    pub(crate) fn set_key_remaps(
+        &self,
+        rules: IncomingKeyRemaps,
+        authorized_fingerprints: HashMap<String, String>,
+    ) {
+        self.request_tx
+            .send(EmulationRequest::SetKeyRemaps(
+                rules,
+                authorized_fingerprints,
+            ))
+            .expect("channel closed");
+    }
+
     pub(crate) async fn event(&mut self) -> EmulationEvent {
         self.event_rx.recv().await.expect("channel closed")
     }
@@ -136,6 +164,7 @@ impl Emulation {
 struct ListenTask {
     listener: LanMouseListener,
     emulation_proxy: EmulationProxy,
+    peer_remaps: PeerRemaps,
     request_rx: Receiver<EmulationRequest>,
     event_tx: Sender<EmulationEvent>,
 }
@@ -145,6 +174,7 @@ impl ListenTask {
         let mut interval = tokio::time::interval(Duration::from_secs(5));
         let mut last_response = HashMap::new();
         let mut rejected_connections = HashMap::new();
+        let peer_remaps = &mut self.peer_remaps;
         loop {
             select! {
                 e = self.listener.next() => {match e {
@@ -154,17 +184,30 @@ impl ListenTask {
                         match event {
                             ProtoEvent::Enter(pos) => {
                                 if let Some(fingerprint) = self.listener.get_certificate_fingerprint(addr).await {
+                                    if peer_remaps.cache_peer(addr, &fingerprint) {
+                                        self.emulation_proxy.remove(addr);
+                                    }
                                     log::info!("releasing capture: {addr} entered this device");
                                     self.event_tx.send(EmulationEvent::ReleaseNotify).expect("channel closed");
                                     self.listener.reply(addr, ProtoEvent::Ack(0)).await;
                                     self.event_tx.send(EmulationEvent::Entered{addr, pos: to_ipc_pos(pos), fingerprint}).expect("channel closed");
+                                } else if peer_remaps.remove_peer(addr) {
+                                    self.emulation_proxy.remove(addr);
                                 }
                             }
                             ProtoEvent::Leave(_) => {
+                                peer_remaps.remove_peer(addr);
                                 self.emulation_proxy.remove(addr);
                                 self.listener.reply(addr, ProtoEvent::Ack(0)).await;
                             }
-                            ProtoEvent::Input(event) => self.emulation_proxy.consume(event, addr),
+                            ProtoEvent::Input(event) => {
+                                if !self.emulation_proxy.emulation_active.get() {
+                                    continue;
+                                }
+                                peer_remaps.consume(addr, event, |event| {
+                                    self.emulation_proxy.consume(event, addr)
+                                });
+                            }
                             ProtoEvent::Ping => self.listener.reply(addr, ProtoEvent::Pong(self.emulation_proxy.emulation_active.get())).await,
                             // Peer's version handshake reply (or proactive Hello
                             // from an older main build). We already sent our own
@@ -181,6 +224,9 @@ impl ListenTask {
                         // connect-side receive_loop silently skips unknown EventType::Hello,
                         // whereas v0.11.0 listeners would drop the connection (#559).
                         self.listener.reply(addr, ProtoEvent::Hello { commit: local_commit() }).await;
+                        peer_remaps.remove_peer(addr);
+                        self.emulation_proxy.remove(addr);
+                        peer_remaps.cache_peer(addr, &fingerprint);
                         self.event_tx.send(EmulationEvent::Connected { addr, fingerprint }).expect("channel closed");
                     }
                     Some(ListenEvent::Rejected { fingerprint }) => {
@@ -192,6 +238,9 @@ impl ListenTask {
                     None => break
                 }}
                 event = self.emulation_proxy.event() => {
+                    if matches!(event, EmulationEvent::EmulationDisabled | EmulationEvent::EmulationEnabled) {
+                        peer_remaps.reset();
+                    }
                     self.event_tx.send(event).expect("channel closed");
                 }
                 request = self.request_rx.recv() => match request.expect("channel closed") {
@@ -204,12 +253,18 @@ impl ListenTask {
                         let result = self.listener.port_changed().await;
                         self.event_tx.send(EmulationEvent::PortChanged(result)).expect("channel closed");
                     }
+                    EmulationRequest::SetKeyRemaps(rules, authorized_fingerprints) => {
+                        peer_remaps.set_rules(&rules, &authorized_fingerprints, |addr| {
+                            self.emulation_proxy.remove(addr);
+                        });
+                    }
                     EmulationRequest::Terminate => break,
                 },
                 _ = interval.tick() => {
                     last_response.retain(|&addr,instant| {
                         if instant.elapsed() > Duration::from_secs(1) {
                             log::warn!("releasing keys: {addr} not responding!");
+                            peer_remaps.remove_peer(addr);
                             self.emulation_proxy.remove(addr);
                             self.event_tx.send(EmulationEvent::Disconnected { addr }).expect("channel closed");
                             false

@@ -135,7 +135,8 @@ impl Service {
         // create frontend communication adapter, exit if already running
         let frontend_listener = AsyncFrontendListener::new().await?;
 
-        let authorized_keys = Arc::new(RwLock::new(config.authorized_fingerprints()));
+        let fingerprints = config.authorized_fingerprints();
+        let authorized_keys = Arc::new(RwLock::new(fingerprints.clone()));
         // listener + connection
         let listener =
             LanMouseListener::new(config.port(), cert.clone(), authorized_keys.clone()).await?;
@@ -171,6 +172,8 @@ impl Service {
             listener,
             Arc::clone(&emulation_window_id),
             notify_window_id.clone(),
+            config.incoming_key_remaps(),
+            fingerprints,
         );
 
         // create dns resolver
@@ -363,6 +366,8 @@ impl Service {
             .write()
             .unwrap()
             .clone_from(&authorized_keys);
+        self.emulation
+            .set_key_remaps(self.config.incoming_key_remaps(), authorized_keys);
         self.sync_frontend();
     }
 
@@ -576,13 +581,18 @@ impl Service {
 
     fn add_authorized_key(&mut self, desc: String, fp: String) {
         self.authorized_keys.write().expect("lock").insert(fp, desc);
-        let keys = self.authorized_keys.read().expect("lock").clone();
-        self.notify_frontend(FrontendEvent::AuthorizedUpdated(keys));
+        self.authorized_keys_changed();
     }
 
     fn remove_authorized_key(&mut self, fp: String) {
         self.authorized_keys.write().expect("lock").remove(&fp);
+        self.authorized_keys_changed();
+    }
+
+    fn authorized_keys_changed(&mut self) {
         let keys = self.authorized_keys.read().expect("lock").clone();
+        self.emulation
+            .set_key_remaps(self.config.incoming_key_remaps(), keys.clone());
         self.notify_frontend(FrontendEvent::AuthorizedUpdated(keys));
     }
 

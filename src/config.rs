@@ -4,7 +4,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use notify::event::ModifyKind;
 use notify::{EventKind, RecommendedWatcher, Watcher};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::env::{self, VarError};
 use std::fmt::Display;
 use std::fs::{self, File};
@@ -43,6 +43,8 @@ pub fn local_commit() -> [u8; 8] {
 const CONFIG_FILE_NAME: &str = "config.toml";
 const CERT_FILE_NAME: &str = "lan-mouse.pem";
 
+pub(crate) type IncomingKeyRemaps = BTreeMap<String, BTreeMap<String, String>>;
+
 pub(crate) fn default_path() -> Result<PathBuf, VarError> {
     #[cfg(unix)]
     let default_path = {
@@ -69,6 +71,7 @@ struct ConfigToml {
     cert_path: Option<PathBuf>,
     clients: Option<Vec<TomlClient>>,
     authorized_fingerprints: Option<HashMap<String, String>>,
+    incoming_key_remaps: Option<IncomingKeyRemaps>,
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug, Eq, PartialEq)]
@@ -369,6 +372,10 @@ impl Config {
             .config
             .clone()
             .unwrap_or(default_path()?.join(CONFIG_FILE_NAME));
+        Self::from_path(args, config_path)
+    }
+
+    fn from_path(args: Args, config_path: PathBuf) -> Result<Self, ConfigError> {
         let config_dir = config_path
             .parent()
             .expect("config directory")
@@ -401,7 +408,7 @@ impl Config {
             .cert_path
             .clone()
             .or(config_toml.as_ref().and_then(|c| c.cert_path.clone()))
-            .unwrap_or(default_path()?.join(CERT_FILE_NAME));
+            .map_or_else(|| default_path().map(|dir| dir.join(CERT_FILE_NAME)), Ok)?;
 
         let (tx, watch_rx) = tokio::sync::mpsc::channel(16);
         let watcher = RecommendedWatcher::new(
@@ -466,6 +473,13 @@ impl Config {
         self.config_toml
             .as_ref()
             .and_then(|c| c.authorized_fingerprints.clone())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn incoming_key_remaps(&self) -> IncomingKeyRemaps {
+        self.config_toml
+            .as_ref()
+            .and_then(|c| c.incoming_key_remaps.clone())
             .unwrap_or_default()
     }
 
@@ -610,5 +624,72 @@ impl Config {
         let _ = self.watch();
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn write_back_preserves_and_sorts_incoming_key_remaps() {
+        let dir = env::temp_dir().join(format!("lan-mouse-config-test-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        let path = dir.join(CONFIG_FILE_NAME);
+        fs::write(
+            &path,
+            r#"
+            [authorized_fingerprints]
+            "aa:bb" = "Mac"
+
+            [incoming_key_remaps.Mac]
+            "Super+V" = "Ctrl+V"
+            "Super+C" = "Ctrl+C"
+
+            [incoming_key_remaps."aa:bb"]
+            "Super+Left" = "Home"
+        "#,
+        )
+        .unwrap();
+        let args = Args {
+            config: Some(path.clone()),
+            wait_for_window: false,
+            cert_path: Some(dir.join(CERT_FILE_NAME)),
+            port: None,
+            capture_backend: None,
+            emulation_backend: None,
+            command: None,
+        };
+        let mut config = Config::from_path(args, path.clone()).unwrap();
+        let remaps = config.incoming_key_remaps();
+        assert_eq!(remaps["Mac"]["Super+C"], "Ctrl+C");
+        assert_eq!(remaps["aa:bb"]["Super+Left"], "Home");
+
+        config.set_authorized_keys(HashMap::from([("aa:bb".into(), "Renamed".into())]));
+        config.write_back().unwrap();
+        let written = fs::read_to_string(&path).unwrap();
+        assert!(
+            written.find("incoming_key_remaps.Mac").unwrap()
+                < written.find(r#"incoming_key_remaps."aa:bb""#).unwrap()
+        );
+        assert!(written.find("Super+C").unwrap() < written.find("Super+V").unwrap());
+        assert_eq!(
+            ConfigToml::new(&path).unwrap().incoming_key_remaps,
+            Some(remaps)
+        );
+        assert!(!config.read_from_disk().unwrap());
+        fs::write(&path, written.replace("Ctrl+C", "Home")).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), config.changed())
+            .await
+            .expect("config change notification")
+            .unwrap();
+        assert_eq!(config.incoming_key_remaps()["Mac"]["Super+C"], "Home");
     }
 }
