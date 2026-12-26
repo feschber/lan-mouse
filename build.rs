@@ -54,6 +54,7 @@ fn main() {
     println!("cargo::rustc-check-cfg=cfg(rdp_emulation)");
     println!("cargo::rustc-check-cfg=cfg(wlroots_emulation)");
     println!("cargo::rustc-check-cfg=cfg(x11_emulation)");
+    println!("cargo::rustc-check-cfg=cfg(uinput_emulation)");
 
     if layer_shell_capture {
         println!("cargo::rustc-cfg=layer_shell_capture");
@@ -76,5 +77,10 @@ fn main() {
     }
     if x11_emulation {
         println!("cargo::rustc-cfg=x11_emulation");
+    }
+    if cfg!(feature = "uinput_emulation")
+        && std::env::var_os("CARGO_CFG_TARGET_OS").is_some_and(|os| os == "linux")
+    {
+        println!("cargo::rustc-cfg=uinput_emulation");
     }
 }
