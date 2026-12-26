@@ -1,19 +1,24 @@
-use futures::{StreamExt, task::AtomicWaker};
+use futures::StreamExt;
 use std::{
     future::Future,
     io,
-    os::unix::net::UnixStream,
+    os::{
+        fd::{AsFd, OwnedFd},
+        unix::net::UnixStream,
+    },
     pin::Pin,
     sync::{
         Arc, Mutex, RwLock,
         atomic::{AtomicBool, Ordering},
     },
     task::{Context, Poll},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
     io::{Interest, unix::AsyncFd},
+    sync::Notify,
     task::JoinHandle,
+    time::Instant,
 };
 
 use async_trait::async_trait;
@@ -29,7 +34,7 @@ use reis::{
 
 use input_event::{Event, KeyboardEvent, PointerEvent};
 
-use crate::{error::EmulationError, portal::RemoteDesktopSession};
+use crate::{WindowIdentifier, error::EmulationError, portal::RemoteDesktopSession};
 
 use super::{Emulation, EmulationHandle, error::LibeiEmulationCreationError};
 
@@ -41,93 +46,64 @@ struct Devices {
     keyboard: Arc<RwLock<Option<(ei::Device, ei::Keyboard)>>>,
 }
 
-/// Flushes the shared reis queue without blocking input/control dispatch.
-struct EiWriter {
-    context: ei::Context,
-    writable: AsyncFd<UnixStream>,
-    pending: AtomicBool,
-    waker: AtomicWaker,
-}
-
-impl EiWriter {
-    fn new(context: ei::Context, stream: UnixStream) -> io::Result<Self> {
-        Ok(Self {
-            context,
-            writable: AsyncFd::with_interest(stream, Interest::WRITABLE)?,
-            pending: AtomicBool::new(false),
-            waker: AtomicWaker::new(),
-        })
-    }
-
-    fn flush(&self) -> Result<(), EmulationError> {
-        if self.pending.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        match self.context.flush().map_err(io::Error::from) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                // reis retains the unsent suffix, including after a partial write.
-                self.pending.store(true, Ordering::Release);
-                self.waker.wake();
-                Ok(())
-            }
-            Err(error) => Err(libei_io_error(error)),
-        }
-    }
-
-    fn poll_flush(&self, cx: &mut Context<'_>) -> Poll<Result<(), EmulationError>> {
-        // Device replies can queue writes while dispatch is otherwise idle.
-        self.waker.register(cx.waker());
-        if !self.pending.load(Ordering::Acquire) {
-            return Poll::Pending;
-        }
-        loop {
-            let mut ready = match self.writable.poll_write_ready(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(error)) => return Poll::Ready(Err(libei_io_error(error))),
-                Poll::Ready(Ok(ready)) => ready,
-            };
-            if let Ok(result) = ready.try_io(|_| self.context.flush().map_err(io::Error::from)) {
-                self.pending.store(false, Ordering::Release);
-                return Poll::Ready(result.map_err(libei_io_error));
-            }
-        }
-    }
-}
+/// How long buffered requests may stay unsent while the socket is full before the
+/// connection is considered stalled.
+const FLUSH_STALL_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(crate) struct LibeiEmulation {
-    writer: Arc<EiWriter>,
+    context: ei::Context,
+    /// Wakes the flush task when a flush hit `WouldBlock`.
+    retry_flush: Arc<Notify>,
     conn: event::Connection,
     devices: Devices,
     ei_task: JoinHandle<()>,
+    flush_task: JoinHandle<()>,
     error: Arc<Mutex<Option<EmulationError>>>,
     libei_error: Arc<AtomicBool>,
     portal: RemoteDesktopSession,
 }
 
 impl LibeiEmulation {
-    pub(crate) async fn new() -> Result<Self, LibeiEmulationCreationError> {
-        let portal = RemoteDesktopSession::new().await?;
+    pub(crate) async fn new(
+        window_identifier: Arc<Mutex<Option<WindowIdentifier>>>,
+    ) -> Result<Self, LibeiEmulationCreationError> {
+        let portal = RemoteDesktopSession::new(window_identifier).await?;
         let eifd = portal
             .proxy
             .connect_to_eis(&portal.session, Default::default())
             .await?;
         let stream = UnixStream::from(eifd);
         stream.set_nonblocking(true)?;
-        // reis registers the original fd for reads; use a duplicate for writes.
-        let write_stream = stream.try_clone()?;
         let context = ei::Context::new(stream)?;
         let (conn, events) = context
             .handshake_tokio("de.feschber.LanMouse", ContextType::Sender)
             .await?;
-        let writer = Arc::new(EiWriter::new(context, write_stream)?);
         let devices = Devices::default();
         let libei_error = Arc::new(AtomicBool::default());
         let error = Arc::new(Mutex::new(None));
+        let retry_flush = Arc::new(Notify::new());
+        // The reis event stream already registers the socket for readability, so
+        // writable readiness is tracked on a duplicate of the descriptor.
+        let write_ready =
+            AsyncFd::with_interest(context.as_fd().try_clone_to_owned()?, Interest::WRITABLE)?;
+        let flush_handler = {
+            let context = context.clone();
+            let retry_flush = retry_flush.clone();
+            let libei_error = libei_error.clone();
+            let error = error.clone();
+            async move {
+                let e = flush_task(&context, &write_ready, &retry_flush, FLUSH_STALL_TIMEOUT).await;
+                log::warn!("libei flush failed: {e}");
+                error.lock().unwrap().get_or_insert(e);
+                libei_error.store(true, Ordering::SeqCst);
+            }
+        };
+        let flush_task = tokio::task::spawn_local(flush_handler);
         let ei_handler = ei_task(
             events,
             conn.clone(),
-            writer.clone(),
+            context.clone(),
+            retry_flush.clone(),
             devices.clone(),
             libei_error.clone(),
             error.clone(),
@@ -135,10 +111,12 @@ impl LibeiEmulation {
         let ei_task = tokio::task::spawn_local(ei_handler);
 
         Ok(Self {
-            writer,
+            context,
+            retry_flush,
             conn,
             devices,
             ei_task,
+            flush_task,
             error,
             libei_error,
             portal,
@@ -149,6 +127,7 @@ impl LibeiEmulation {
 impl Drop for LibeiEmulation {
     fn drop(&mut self) {
         self.ei_task.abort();
+        self.flush_task.abort();
     }
 }
 
@@ -158,19 +137,14 @@ impl Emulation for LibeiEmulation {
         if self.portal.poll_closed(cx).is_ready()
             || self.libei_error.load(Ordering::SeqCst)
             || Pin::new(&mut self.ei_task).poll(cx).is_ready()
+            || Pin::new(&mut self.flush_task).poll(cx).is_ready()
         {
             self.libei_error.store(true, Ordering::SeqCst);
-            Poll::Ready(Err(self
-                .error
-                .lock()
-                .unwrap()
-                .take()
-                .unwrap_or(EmulationError::EndOfStream)))
+            Poll::Ready(check_connection(&self.libei_error, &self.error))
         } else {
-            self.writer.poll_flush(cx)
+            Poll::Pending
         }
     }
-
     async fn consume(
         &mut self,
         event: Event,
@@ -180,14 +154,7 @@ impl Emulation for LibeiEmulation {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_micros() as u64;
-        if self.libei_error.load(Ordering::SeqCst) {
-            return Err(self
-                .error
-                .lock()
-                .unwrap()
-                .take()
-                .unwrap_or(EmulationError::EndOfStream));
-        }
+        check_connection(&self.libei_error, &self.error)?;
         match event {
             Event::Pointer(p) => match p {
                 PointerEvent::Motion { time: _, dx, dy } => {
@@ -260,7 +227,7 @@ impl Emulation for LibeiEmulation {
                 KeyboardEvent::Modifiers { .. } => {}
             },
         }
-        self.writer.flush()
+        flush_or_retry_later(&self.context, &self.retry_flush)
     }
 
     async fn create(&mut self, _: EmulationHandle) {}
@@ -269,6 +236,7 @@ impl Emulation for LibeiEmulation {
     async fn terminate(&mut self) {
         self.portal.close().await;
         self.ei_task.abort();
+        self.flush_task.abort();
     }
 }
 
@@ -294,15 +262,94 @@ fn libei_stream_error(error: reis::Error) -> EmulationError {
     }
 }
 
+/// Fails if the connection is unusable.
+///
+/// The error that ended the connection is returned once. Every call after that fails
+/// as well: callers like `InputEmulation::destroy` discard the error, and a session
+/// that stays alive would keep queueing requests that can never be sent.
+fn check_connection(
+    libei_error: &AtomicBool,
+    error: &Mutex<Option<EmulationError>>,
+) -> Result<(), EmulationError> {
+    if !libei_error.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+    Err(error
+        .lock()
+        .unwrap()
+        .take()
+        .unwrap_or(EmulationError::EndOfStream))
+}
+
+/// Sends buffered requests without waiting for the socket.
+///
+/// If the socket is full, `reis` keeps the unsent bytes in its write buffer
+/// (`wire::backend::Buffer::flush_write`), so nothing is lost. The flush task is woken
+/// to send them once the socket accepts data again.
+fn flush_or_retry_later(context: &ei::Context, retry_flush: &Notify) -> Result<(), EmulationError> {
+    match context.flush().map_err(io::Error::from) {
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+            retry_flush.notify_one();
+            Ok(())
+        }
+        result => result.map_err(libei_io_error),
+    }
+}
+
+/// Sends buffered requests that did not fit into the socket.
+///
+/// Waits to be woken by [`flush_or_retry_later`], then retries until everything is sent.
+/// Only returns on failure, either because the socket reported an error or because it
+/// stayed full for `stall_timeout`. A compositor that stopped reading would otherwise
+/// grow the write buffer forever.
+async fn flush_task(
+    context: &ei::Context,
+    write_ready: &AsyncFd<OwnedFd>,
+    retry_flush: &Notify,
+    stall_timeout: Duration,
+) -> EmulationError {
+    loop {
+        retry_flush.notified().await;
+        if let Err(e) = flush_until_sent(context, write_ready, stall_timeout).await {
+            return e;
+        }
+    }
+}
+
+async fn flush_until_sent(
+    context: &ei::Context,
+    write_ready: &AsyncFd<OwnedFd>,
+    stall_timeout: Duration,
+) -> Result<(), EmulationError> {
+    let deadline = Instant::now() + stall_timeout;
+    loop {
+        match context.flush().map_err(io::Error::from) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                log::debug!("libei socket is full, waiting for it to become writable");
+            }
+            Err(e) => return Err(libei_io_error(e)),
+        }
+        // Readiness is edge triggered: clear it before flushing again, so a socket that
+        // is still full is waited for instead of reported as ready.
+        tokio::time::timeout_at(deadline, write_ready.writable())
+            .await
+            .map_err(|_| EmulationError::LibeiStalled(stall_timeout))?
+            .map_err(libei_io_error)?
+            .clear_ready();
+    }
+}
+
 async fn ei_task(
     mut events: EiConvertEventStream,
     _conn: Connection,
-    writer: Arc<EiWriter>,
+    context: ei::Context,
+    retry_flush: Arc<Notify>,
     devices: Devices,
     libei_error: Arc<AtomicBool>,
     error: Arc<Mutex<Option<EmulationError>>>,
 ) {
-    if let Err(e) = ei_event_handler(&mut events, &writer, &devices).await {
+    if let Err(e) = ei_event_handler(&mut events, &context, &retry_flush, &devices).await {
         error.lock().unwrap().replace(e);
         libei_error.store(true, Ordering::SeqCst);
     }
@@ -310,7 +357,8 @@ async fn ei_task(
 
 async fn ei_event_handler(
     events: &mut EiConvertEventStream,
-    writer: &EiWriter,
+    context: &ei::Context,
+    retry_flush: &Notify,
     devices: &Devices,
 ) -> Result<(), EmulationError> {
     loop {
@@ -400,139 +448,177 @@ async fn ei_event_handler(
             // EiEvent::TouchMotion(_) => { },
             _ => unreachable!("unexpected ei event"),
         }
-        writer.flush()?;
+        flush_or_retry_later(context, retry_flush)?;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use futures::FutureExt;
-    use reis::{PendingRequestResult, eis};
     use std::io::{ErrorKind, Read, Write};
-    use std::{future::poll_fn, time::Duration};
     use tokio::io::AsyncReadExt;
 
-    fn pressured_writer() -> (Arc<EiWriter>, UnixStream, usize) {
-        let (client, server) = UnixStream::pair().expect("local EIS transport");
-        client.set_nonblocking(true).unwrap();
-        server.set_nonblocking(true).unwrap();
-        let mut writable = client.try_clone().unwrap();
-        let mut padding = 0;
+    /// Bytes of payload per buffered message, well below the libei message size limit.
+    const MESSAGE_PAYLOAD: usize = 1000;
+
+    struct FullSocket {
+        /// Keeps the read registration alive, like the reis event stream does.
+        _read_ready: AsyncFd<UnixStream>,
+        context: ei::Context,
+        write_ready: AsyncFd<OwnedFd>,
+        peer: UnixStream,
+        /// Payload bytes still waiting to be sent to `peer`.
+        payload: usize,
+    }
+
+    /// A libei context with a full send buffer and unsent messages in its write buffer.
+    ///
+    /// Messages are added until the kernel reports `WouldBlock`, so the setup does not
+    /// depend on the size of the socket buffer.
+    fn full_socket() -> FullSocket {
+        let (socket, peer) = UnixStream::pair().unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let read_ready = AsyncFd::with_interest(socket, Interest::READABLE).unwrap();
+        let context = ei::Context::new(read_ready.get_ref().try_clone().unwrap()).unwrap();
+        let write_ready = AsyncFd::with_interest(
+            context.as_fd().try_clone_to_owned().unwrap(),
+            Interest::WRITABLE,
+        )
+        .unwrap();
+
+        let message = "x".repeat(MESSAGE_PAYLOAD);
+        let mut payload = 0;
         loop {
-            match writable.write(&[0xaa; 8192]) {
-                Ok(0) => panic!("socket stopped accepting data without EAGAIN"),
-                Ok(count) => padding += count,
-                Err(error) if error.kind() == ErrorKind::WouldBlock => break,
-                Err(error) => panic!("filling socket: {error}"),
+            context.handshake().interface_version(&message, 1);
+            payload += MESSAGE_PAYLOAD;
+            match context.flush().map_err(io::Error::from) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) => panic!("unexpected error while filling the socket: {e}"),
             }
+            assert!(payload < 256 << 20, "socket buffer never filled up");
         }
-        let context = ei::Context::new(client).unwrap();
-        let writer = Arc::new(EiWriter::new(context, writable).unwrap());
-        (writer, server, padding)
+        FullSocket {
+            _read_ready: read_ready,
+            context,
+            write_ready,
+            peer,
+            payload,
+        }
     }
 
-    async fn receive_names(server: UnixStream, padding: usize, count: usize) -> Vec<String> {
-        let mut stream = tokio::net::UnixStream::from_std(server).unwrap();
-        stream.read_exact(&mut vec![0; padding]).await.unwrap();
-        let server = eis::Context::new(stream.into_std().unwrap()).unwrap();
-        let receiver = AsyncFd::with_interest(server, Interest::READABLE).unwrap();
-        let mut names = Vec::new();
-        while names.len() < count {
-            let request = poll_fn(|cx| {
-                loop {
-                    if let Some(request) = receiver.get_ref().pending_request() {
-                        return Poll::Ready(request);
-                    }
-                    let mut ready = std::task::ready!(receiver.poll_read_ready(cx)).unwrap();
-                    receiver.get_ref().read().unwrap();
-                    ready.clear_ready();
-                }
-            })
-            .await;
-            match request {
-                PendingRequestResult::Request(eis::Request::Handshake(
-                    _,
-                    eis::handshake::Request::Name { name },
-                )) => names.push(name),
-                other => panic!("unexpected EIS request: {other:?}"),
-            }
-        }
-        names
+    fn count_payload(bytes: &[u8]) -> usize {
+        bytes.iter().filter(|&&b| b == b'x').count()
+    }
+
+    /// What `consume` does when the socket is full, so the flush task is woken the same
+    /// way as in production.
+    fn buffer_while_full(socket: &FullSocket, retry_flush: &Notify) {
+        flush_or_retry_later(&socket.context, retry_flush).expect("a full socket is not an error");
     }
 
     #[tokio::test]
-    async fn backpressure_wakes_idle_dispatch_and_preserves_partial_writes_in_order() {
-        let (writer, server, padding) = pressured_writer();
-        let (registered_tx, registered_rx) = tokio::sync::oneshot::channel();
-        let dispatch_writer = writer.clone();
-        let dispatch = tokio::spawn(async move {
-            let mut registered_tx = Some(registered_tx);
-            poll_fn(|cx| {
-                let result = dispatch_writer.poll_flush(cx);
-                if let Some(tx) = registered_tx.take() {
-                    tx.send(()).unwrap();
-                }
-                result
-            })
+    async fn flush_or_retry_later_wakes_the_flush_task() {
+        let socket = full_socket();
+        let retry_flush = Notify::new();
+
+        buffer_while_full(&socket, &retry_flush);
+
+        tokio::time::timeout(Duration::from_millis(100), retry_flush.notified())
             .await
-        });
-        registered_rx.await.unwrap();
-        let expected = vec![
-            "first".to_owned(),
-            "x".repeat(512 * 1024),
-            "last".to_owned(),
-        ];
-        for name in &expected {
-            writer.context.handshake().name(name);
-            writer
-                .flush()
-                .expect("backpressure must not disable emulation");
-        }
-        assert!(writer.pending.load(Ordering::Acquire));
-        let (flushed, received) = tokio::time::timeout(Duration::from_secs(5), async {
-            tokio::join!(dispatch, receive_names(server, padding, expected.len()))
-        })
-        .await
-        .expect("queued requests were not flushed without more input");
-        flushed.unwrap().unwrap();
-        assert_eq!(received, expected);
+            .expect("flush task was not woken");
     }
 
     #[tokio::test]
-    async fn cancelling_dispatch_keeps_pending_output_for_the_next_poll() {
-        let (writer, server, padding) = pressured_writer();
-        writer.context.handshake().name("once");
-        writer.flush().unwrap();
-        {
-            let flush = poll_fn(|cx| writer.poll_flush(cx));
-            tokio::pin!(flush);
-            assert!(flush.as_mut().now_or_never().is_none());
-        }
-        let (flushed, received) = tokio::time::timeout(Duration::from_secs(5), async {
-            tokio::join!(
-                poll_fn(|cx| writer.poll_flush(cx)),
-                receive_names(server, padding, 1)
-            )
-        })
-        .await
-        .expect("cancelled dispatch lost its queued output");
-        flushed.unwrap();
-        assert_eq!(received, ["once"]);
-    }
+    async fn flush_task_sends_everything_once_peer_reads() {
+        let socket = full_socket();
+        let retry_flush = Notify::new();
+        buffer_while_full(&socket, &retry_flush);
+        let flush = flush_task(
+            &socket.context,
+            &socket.write_ready,
+            &retry_flush,
+            Duration::from_secs(10),
+        );
+        tokio::pin!(flush);
 
-    #[tokio::test]
-    async fn disconnect_during_backpressure_still_ends_the_session() {
-        let (writer, server, _padding) = pressured_writer();
-        writer.context.handshake().name("pending");
-        writer.flush().unwrap();
-        drop(server);
-        let error =
-            tokio::time::timeout(Duration::from_secs(5), poll_fn(|cx| writer.poll_flush(cx)))
+        // The peer is not reading, so nothing completes and nothing fails.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut flush)
                 .await
-                .expect("closed socket did not wake pending dispatch")
-                .expect_err("closed socket must not be ignored as backpressure");
-        assert!(matches!(error, EmulationError::EndOfStream));
+                .is_err()
+        );
+
+        socket.peer.set_nonblocking(true).unwrap();
+        let mut peer = tokio::net::UnixStream::from_std(socket.peer).unwrap();
+        let expected = socket.payload;
+        let drain = async {
+            let mut seen = 0;
+            let mut buf = [0u8; 64 * 1024];
+            while seen < expected {
+                let n = peer.read(&mut buf).await.unwrap();
+                assert!(n > 0, "peer reached EOF before all data arrived");
+                seen += count_payload(&buf[..n]);
+            }
+            seen
+        };
+        tokio::select! {
+            e = &mut flush => panic!("flush task failed: {e}"),
+            seen = tokio::time::timeout(Duration::from_secs(10), drain) => {
+                assert_eq!(seen.expect("data did not arrive in time"), expected);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn flush_task_reports_a_stalled_socket() {
+        let socket = full_socket();
+        let retry_flush = Notify::new();
+        buffer_while_full(&socket, &retry_flush);
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            flush_task(
+                &socket.context,
+                &socket.write_ready,
+                &retry_flush,
+                Duration::from_millis(100),
+            ),
+        )
+        .await
+        .expect("flush task did not give up");
+
+        assert!(
+            matches!(result, EmulationError::LibeiStalled(_)),
+            "{result}"
+        );
+        // the peer is still connected and gets the prefix the kernel accepted
+        let mut peer = socket.peer;
+        peer.set_nonblocking(true).unwrap();
+        let mut buf = [0u8; 4096];
+        assert!(peer.read(&mut buf).unwrap() > 0);
+    }
+
+    #[tokio::test]
+    async fn disconnect_during_backpressure_ends_the_session() {
+        let socket = full_socket();
+        let retry_flush = Notify::new();
+        buffer_while_full(&socket, &retry_flush);
+        drop(socket.peer);
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            flush_task(
+                &socket.context,
+                &socket.write_ready,
+                &retry_flush,
+                Duration::from_secs(10),
+            ),
+        )
+        .await
+        .expect("closed socket did not wake the flush task");
+
+        assert!(matches!(result, EmulationError::EndOfStream), "{result}");
     }
 
     #[test]
@@ -580,5 +666,26 @@ mod tests {
             libei_stream_error(reis::Error::UnexpectedHandshakeEvent),
             EmulationError::Libei(reis::Error::UnexpectedHandshakeEvent)
         ));
+    }
+
+    #[test]
+    fn connection_failure_is_reported_on_every_call() {
+        let libei_error = AtomicBool::new(false);
+        let error = Mutex::new(None);
+        assert!(check_connection(&libei_error, &error).is_ok());
+
+        error
+            .lock()
+            .unwrap()
+            .replace(EmulationError::LibeiStalled(Duration::from_secs(5)));
+        libei_error.store(true, Ordering::SeqCst);
+
+        // the original error is returned once, later calls must not succeed again
+        assert!(matches!(
+            check_connection(&libei_error, &error),
+            Err(EmulationError::LibeiStalled(_))
+        ));
+        assert!(check_connection(&libei_error, &error).is_err());
+        assert!(check_connection(&libei_error, &error).is_err());
     }
 }

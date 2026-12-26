@@ -1,12 +1,14 @@
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
 use futures::StreamExt;
 use input_capture::{
     CaptureError, CaptureEvent, CaptureHandle, InputCapture, InputCaptureError, Position,
+    WindowIdentifier,
 };
 use input_event::{Event, KeyboardEvent, scancode};
 use lan_mouse_proto::ProtoEvent;
@@ -75,6 +77,8 @@ impl Capture {
         backend: Option<input_capture::Backend>,
         conn: LanMouseConnection,
         release_bind: Vec<scancode::Linux>,
+        window_identifier: Arc<Mutex<Option<WindowIdentifier>>>,
+        notify_startup: Option<CancellationToken>,
     ) -> Self {
         let (request_tx, request_rx) = channel();
         let (event_tx, event_rx) = channel();
@@ -89,6 +93,8 @@ impl Capture {
             request_rx,
             release_bind: Rc::new(RefCell::new(release_bind)),
             state: Default::default(),
+            window_identifier,
+            notify_startup,
         };
         let task = spawn_local(capture_task.run());
         Self {
@@ -163,6 +169,17 @@ macro_rules! debounce {
     };
 }
 
+/// delay before a lost capture session is recreated
+const RECOVERY_DELAY: Duration = Duration::from_secs(1);
+
+/// why a capture session ended without an error
+#[derive(Debug, PartialEq, Eq)]
+enum CaptureExit {
+    /// the backend should be recreated immediately
+    Reenable,
+    Cancelled,
+}
+
 struct CaptureTask {
     active_client: Option<CaptureHandle>,
     backend: Option<input_capture::Backend>,
@@ -173,6 +190,8 @@ struct CaptureTask {
     release_bind: Rc<RefCell<Vec<scancode::Linux>>>,
     request_rx: Receiver<CaptureRequest>,
     state: State,
+    window_identifier: Arc<Mutex<Option<WindowIdentifier>>>,
+    notify_startup: Option<CancellationToken>,
 }
 
 impl CaptureTask {
@@ -207,56 +226,64 @@ impl CaptureTask {
     }
 
     async fn run(mut self) {
+        if let Some(startup) = self.notify_startup.clone() {
+            tokio::select! {
+                _ = startup.cancelled() => {}
+                _ = self.cancellation_token.cancelled() => return,
+            }
+        }
         loop {
-            let result = self.do_capture().await;
-            if matches!(result, Ok(true)) {
-                continue;
-            }
-            if let Err(e) = &result {
-                log::warn!("input capture exited: {e}");
-            }
-            if !self.wait_for_recovery(result.err()).await {
-                return;
+            match self.do_capture().await {
+                Ok(CaptureExit::Reenable) => {}
+                Ok(CaptureExit::Cancelled) => return,
+                Err(e) => {
+                    log::warn!("input capture exited: {e}");
+                    if !self.wait_for_recovery(e).await {
+                        return;
+                    }
+                }
             }
         }
     }
 
-    async fn wait_for_recovery(&mut self, error: Option<InputCaptureError>) -> bool {
-        let session_closed = matches!(
+    /// Waits until capture should be recreated.
+    /// Returns `false` if the task was cancelled instead.
+    async fn wait_for_recovery(&mut self, error: InputCaptureError) -> bool {
+        // A lost session is recreated automatically. Creation failures (including
+        // denied permission) still require explicit consent.
+        let session_lost = matches!(
             error,
-            Some(InputCaptureError::Capture(
-                CaptureError::ActivationClosed | CaptureError::EndOfStream
-            ))
+            InputCaptureError::Capture(CaptureError::ActivationClosed | CaptureError::EndOfStream)
         );
-        let retry = tokio::time::sleep(Duration::from_secs(1));
-        tokio::pin!(retry);
+        tokio::select! {
+            reenable = self.wait_for_reenable() => reenable,
+            _ = tokio::time::sleep(RECOVERY_DELAY), if session_lost => true,
+        }
+    }
+
+    /// Handles requests while there is no backend until capture is reenabled.
+    /// Returns `false` if the task was cancelled instead.
+    async fn wait_for_reenable(&mut self) -> bool {
         loop {
             tokio::select! {
+                biased;
+                _ = self.cancellation_token.cancelled() => return false,
                 r = self.request_rx.recv() => match r.expect("channel closed") {
                     CaptureRequest::Reenable => return true,
                     CaptureRequest::Create(h, p, t) => self.add_capture(h, p, t),
                     CaptureRequest::Destroy(h) => self.remove_capture(h),
-                    CaptureRequest::Release => {}
+                    CaptureRequest::Release => { /* nothing to do */ }
                     CaptureRequest::SetReleaseBind(bind) => {
                         self.release_bind.borrow_mut().clone_from(&bind);
                     }
                 },
-                _ = self.cancellation_token.cancelled() => return false,
-                _ = &mut retry, if session_closed => return true,
             }
         }
     }
 
-    async fn do_capture(&mut self) -> Result<bool, InputCaptureError> {
-        let _capture_guard = DropGuard {
-            tx: self.event_tx.clone(),
-            on_drop: Some(ICaptureEvent::CaptureDisabled),
-        };
-        self.event_tx
-            .send(ICaptureEvent::CaptureDisabled)
-            .expect("channel closed");
+    async fn do_capture(&mut self) -> Result<CaptureExit, InputCaptureError> {
         let Some(mut capture) = self.create_backend().await? else {
-            return Ok(false);
+            return Ok(CaptureExit::Cancelled);
         };
 
         /* create barriers for active clients */
@@ -267,6 +294,7 @@ impl CaptureTask {
         }
 
         let r = self.do_capture_session(&mut capture).await;
+        self.report_availability(false);
         if r.is_err() {
             if let Err(e) = self.release_capture(&mut capture).await {
                 log::warn!("failed to release capture after session loss: {e}");
@@ -279,25 +307,16 @@ impl CaptureTask {
         r
     }
 
+    /// Returns `None` if the task was cancelled before a backend was available.
     async fn create_backend(&mut self) -> Result<Option<InputCapture>, InputCaptureError> {
         loop {
-            let create = InputCapture::new(self.backend);
-            tokio::pin!(create);
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = self.cancellation_token.cancelled() => return Ok(None),
-                    request = self.request_rx.recv() => match request.expect("channel closed") {
-                        CaptureRequest::Reenable => break,
-                        CaptureRequest::Create(h, p, t) => self.add_capture(h, p, t),
-                        CaptureRequest::Destroy(h) => self.remove_capture(h),
-                        CaptureRequest::Release => {}
-                        CaptureRequest::SetReleaseBind(bind) => {
-                            self.release_bind.borrow_mut().clone_from(&bind);
-                        }
-                    },
-                    result = &mut create => return result.map(Some).map_err(Into::into),
-                }
+            let create = InputCapture::new(self.backend, self.window_identifier.clone());
+            tokio::select! {
+                biased;
+                reenable = self.wait_for_reenable() => if !reenable {
+                    return Ok(None);
+                },
+                result = create => return Ok(Some(result?)),
             }
             log::info!("restarting pending input capture authorization");
         }
@@ -317,7 +336,7 @@ impl CaptureTask {
     async fn do_capture_session(
         &mut self,
         capture: &mut InputCapture,
-    ) -> Result<bool, InputCaptureError> {
+    ) -> Result<CaptureExit, InputCaptureError> {
         let mut availability = capture.availability();
         self.report_availability(
             availability
@@ -327,7 +346,7 @@ impl CaptureTask {
         loop {
             tokio::select! {
                 biased;
-                _ = self.cancellation_token.cancelled() => break,
+                _ = self.cancellation_token.cancelled() => return Ok(CaptureExit::Cancelled),
                 ready = availability_changed(&mut availability) => {
                     // A watch update can coalesce unavailable -> available.
                     // Release the previous capture before accepting new input.
@@ -360,7 +379,7 @@ impl CaptureTask {
                 e = self.request_rx.recv() => match e.expect("channel closed") {
                     CaptureRequest::Reenable => {
                         self.release_capture(capture).await?;
-                        return Ok(true);
+                        return Ok(CaptureExit::Reenable);
                     },
                     CaptureRequest::Release => self.release_capture(capture).await?,
                     CaptureRequest::Create(h, p, t) => {
@@ -391,7 +410,6 @@ impl CaptureTask {
                 },
             }
         }
-        Ok(false)
     }
 
     fn report_availability(&self, ready: bool) {
@@ -461,13 +479,23 @@ impl CaptureTask {
             // Funnel through release_capture so the leave_hook
             // fires and active_client is cleared (without this the
             // active_client field would stay stale until the next
-            // Begin from a different handle).
-            self.release_capture(capture).await?;
+            // Begin from a different handle). The send just failed, so
+            // skip the key-up/Leave messages: they fail the same way and
+            // each logs a warning on every edge crossing.
+            self.release_capture_with(capture, false).await?;
         }
         Ok(())
     }
 
     async fn release_capture(&mut self, capture: &mut InputCapture) -> Result<(), CaptureError> {
+        self.release_capture_with(capture, true).await
+    }
+
+    async fn release_capture_with(
+        &mut self,
+        capture: &mut InputCapture,
+        notify_peer: bool,
+    ) -> Result<(), CaptureError> {
         // If we have an active client, notify them we're leaving
         if let Some(handle) = self.active_client.take() {
             // Surface the leave to the service layer so it can fire
@@ -477,6 +505,10 @@ impl CaptureTask {
             self.event_tx
                 .send(ICaptureEvent::ClientLeft(handle))
                 .expect("channel closed");
+            if !notify_peer {
+                capture.take_pressed_keys();
+                return capture.release().await;
+            }
             // Synthesize key-up events for every key still held in the
             // capture's pressed_keys set BEFORE sending Leave. Without
             // this, pressing the release-bind chord (typically all four
@@ -563,19 +595,6 @@ fn to_proto_pos(pos: input_capture::Position) -> lan_mouse_proto::Position {
     }
 }
 
-struct DropGuard<T> {
-    tx: Sender<T>,
-    on_drop: Option<T>,
-}
-
-impl<T> Drop for DropGuard<T> {
-    fn drop(&mut self) {
-        self.tx
-            .send(self.on_drop.take().expect("item"))
-            .expect("channel closed");
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -596,12 +615,14 @@ mod tests {
             release_bind: Default::default(),
             request_rx,
             state: State::default(),
+            window_identifier: Default::default(),
+            notify_startup: None,
         };
         (task, request_tx)
     }
 
-    fn closed_session() -> Option<InputCaptureError> {
-        Some(CaptureError::ActivationClosed.into())
+    fn closed_session() -> InputCaptureError {
+        CaptureError::ActivationClosed.into()
     }
 
     #[tokio::test(start_paused = true)]
@@ -620,7 +641,7 @@ mod tests {
     async fn permission_errors_wait_for_manual_reenable() {
         let (mut task, tx) = recovery_task();
         let denied = CaptureError::Io(std::io::ErrorKind::PermissionDenied.into());
-        let recovery = task.wait_for_recovery(Some(denied.into()));
+        let recovery = task.wait_for_recovery(denied.into());
         tokio::pin!(recovery);
         assert!(recovery.as_mut().now_or_never().is_none());
         tokio::time::advance(Duration::from_secs(10)).await;
@@ -660,14 +681,10 @@ mod tests {
         assert!(capture.as_mut().now_or_never().is_none());
         assert!(matches!(
             status.recv().await,
-            Some(ICaptureEvent::CaptureDisabled)
-        ));
-        assert!(matches!(
-            status.recv().await,
             Some(ICaptureEvent::CaptureEnabled)
         ));
         requests.send(CaptureRequest::Reenable).unwrap();
-        assert!(capture.await.unwrap());
+        assert_eq!(capture.await.unwrap(), CaptureExit::Reenable);
         assert!(matches!(
             status.recv().await,
             Some(ICaptureEvent::CaptureDisabled)

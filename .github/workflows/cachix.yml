@@ -17,7 +17,6 @@ jobs:
       matrix:
         os:
           - ubuntu-latest
-          - macos-15-intel
           - macos-latest
     name: "Build"
     runs-on: ${{ matrix.os }}
@@ -40,10 +39,6 @@ jobs:
       - name: Build lan-mouse (x86_64-linux)
         if: matrix.os == 'ubuntu-latest'
         run: nix build --print-build-logs --show-trace .#packages.x86_64-linux.lan-mouse
-
-      - name: Build lan-mouse (x86_64-darwin)
-        if: matrix.os == 'macos-15-intel'
-        run: nix build --print-build-logs --show-trace .#packages.x86_64-darwin.lan-mouse
 
       - name: Build lan-mouse (aarch64-darwin)
         if: matrix.os == 'macos-latest'

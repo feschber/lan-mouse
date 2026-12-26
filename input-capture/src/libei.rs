@@ -1,12 +1,9 @@
-use ashpd::{
-    desktop::{
-        Session,
-        input_capture::{
-            Activated, ActivatedBarrier, Barrier, BarrierID, Capabilities, CreateSessionOptions,
-            InputCapture, Region, ReleaseOptions, Zones,
-        },
+use ashpd::desktop::{
+    Session,
+    input_capture::{
+        Activated, ActivatedBarrier, Barrier, BarrierID, Capabilities, CreateSessionOptions,
+        InputCapture, Region, ReleaseOptions, Zones,
     },
-    enumflags2::BitFlags,
 };
 use async_trait::async_trait;
 use futures::{Future, FutureExt, StreamExt};
@@ -23,7 +20,7 @@ use std::{
     os::unix::net::UnixStream,
     pin::Pin,
     rc::Rc,
-    sync::{Arc, LazyLock},
+    sync::{Arc, LazyLock, Mutex},
     task::{Context, Poll},
 };
 use tokio::{
@@ -40,7 +37,7 @@ use futures_core::Stream;
 
 use input_event::Event;
 
-use crate::CaptureEvent;
+use crate::{CaptureEvent, WindowIdentifier};
 
 use super::{
     Capture as LanMouseInputCapture, Position,
@@ -77,9 +74,7 @@ enum LibeiNotifyEvent {
     Destroy(Position),
 }
 
-#[allow(dead_code)]
 pub struct LibeiInputCapture {
-    input_capture: Pin<Box<InputCapture>>,
     capture_task: JoinHandle<Result<(), CaptureError>>,
     event_rx: Receiver<(Position, CaptureEvent)>,
     availability: watch::Receiver<bool>,
@@ -180,16 +175,38 @@ async fn update_barriers(
     Ok((barriers, id_map))
 }
 
-async fn create_session(
-    input_capture: &InputCapture,
-) -> std::result::Result<(Session<InputCapture>, BitFlags<Capabilities>), ashpd::Error> {
-    log::debug!("creating input capture session");
-    let create_session_options = CreateSessionOptions::default().set_capabilities(
-        Capabilities::Keyboard | Capabilities::Pointer | Capabilities::Touchscreen,
-    );
-    input_capture
-        .create_session(None, create_session_options)
-        .await
+struct CapturePortal {
+    input_capture: InputCapture,
+    /// window that permission dialogs are attached to
+    window_identifier: Arc<Mutex<Option<WindowIdentifier>>>,
+}
+
+impl CapturePortal {
+    async fn new(
+        window_identifier: Arc<Mutex<Option<WindowIdentifier>>>,
+    ) -> Result<Self, ashpd::Error> {
+        // A dedicated connection lets dropping a cancelled authorization close
+        // its portal requests without disturbing RemoteDesktop emulation.
+        let connection = ashpd::zbus::Connection::session().await?;
+        Ok(Self {
+            input_capture: InputCapture::with_connection(connection).await?,
+            window_identifier,
+        })
+    }
+
+    async fn create_session(&self) -> Result<Session<InputCapture>, ashpd::Error> {
+        let window_identifier = self.window_identifier.lock().unwrap().clone();
+        log::debug!("creating input capture session: {window_identifier:?}");
+        let options = CreateSessionOptions::default().set_capabilities(
+            Capabilities::Keyboard | Capabilities::Pointer | Capabilities::Touchscreen,
+        );
+        let window_identifier: Option<ashpd::WindowIdentifier> = window_identifier.map(Into::into);
+        let (session, _capabilities) = self
+            .input_capture
+            .create_session(window_identifier.as_ref(), options)
+            .await?;
+        Ok(session)
+    }
 }
 
 async fn connect_to_eis(
@@ -259,15 +276,13 @@ async fn libei_event_handler(
 }
 
 impl LibeiInputCapture {
-    pub async fn new() -> std::result::Result<Self, LibeiCaptureCreationError> {
-        // A dedicated connection lets dropping a cancelled authorization close
-        // its portal requests without disturbing RemoteDesktop emulation.
-        let connection = ashpd::zbus::Connection::session()
-            .await
-            .map_err(ashpd::Error::from)?;
-        let input_capture = Box::pin(InputCapture::with_connection(connection).await?);
-        let input_capture_ptr = input_capture.as_ref().get_ref() as *const InputCapture;
-        let first_session = Some(create_session(unsafe { &*input_capture_ptr }).await?);
+    /// creates a new libei input capture
+    /// `window_id` is a window identifier for user prompts
+    pub async fn new(
+        window_identifier: Arc<Mutex<Option<WindowIdentifier>>>,
+    ) -> std::result::Result<Self, LibeiCaptureCreationError> {
+        let portal = CapturePortal::new(window_identifier).await?;
+        let first_session = portal.create_session().await?;
         let (availability_tx, availability) = watch::channel(false);
 
         let (event_tx, event_rx) = mpsc::channel(1);
@@ -277,7 +292,7 @@ impl LibeiInputCapture {
         let cancellation_token = CancellationToken::new();
 
         let capture = do_capture(
-            input_capture_ptr,
+            portal,
             notify_rx,
             notify_release.clone(),
             first_session,
@@ -288,7 +303,6 @@ impl LibeiInputCapture {
         let capture_task = tokio::task::spawn_local(capture);
 
         let producer = Self {
-            input_capture,
             event_rx,
             capture_task,
             availability,
@@ -341,17 +355,17 @@ async fn capture_until_closed(
     closed: impl Future,
     cancel_update: &CancellationToken,
     cancel_session: &CancellationToken,
-) -> (Result<(), CaptureError>, bool) {
+) -> Result<(), CaptureError> {
     let result = tokio::select! {
         // A closed session takes precedence over a concurrent InvalidSession
         // response, so the expired session is not released or reused.
         biased;
         _ = closed => {
             log::info!("input capture portal session closed; recreating session");
-            (Err(CaptureError::ActivationClosed), true)
+            Err(CaptureError::ActivationClosed)
         },
-        result = capture => (result, false),
-        _ = cancel_session.cancelled() => (Ok(()), false),
+        result = capture => result,
+        _ = cancel_session.cancelled() => Ok(()),
     };
     // Also wake the barrier-update task when cancellation drops capture's
     // future before its usual cleanup path can run.
@@ -360,39 +374,43 @@ async fn capture_until_closed(
 }
 
 async fn do_capture(
-    input_capture: *const InputCapture,
+    portal: CapturePortal,
     mut capture_event: Receiver<LibeiNotifyEvent>,
     notify_release: Arc<Notify>,
-    session: Option<(Session<InputCapture>, BitFlags<Capabilities>)>,
+    first_session: Session<InputCapture>,
     event_tx: Sender<(Position, CaptureEvent)>,
     cancellation_token: CancellationToken,
     availability: watch::Sender<bool>,
 ) -> Result<(), CaptureError> {
-    let mut session = session.map(|s| s.0);
+    let mut session = Some(first_session);
 
-    /* safety: libei_task does not outlive Self */
-    let input_capture = unsafe { &*input_capture };
+    let input_capture = &portal.input_capture;
     let mut active_clients: Vec<Position> = vec![];
     let mut next_barrier_id = NonZeroU32::new(1).expect("id must be non-zero");
 
     let mut zones_changed = input_capture.receive_zones_changed().await?.map(|_| ());
 
     loop {
-        if !active_clients.is_empty() && session.is_none() {
+        if !active_clients.is_empty() {
             availability.send_replace(false);
-            session = match await_session(
-                create_session(input_capture),
-                &mut capture_event,
-                &mut active_clients,
-                &mut zones_changed,
-                &cancellation_token,
-            )
-            .await?
-            {
-                Some((session, _)) => Some(session),
-                None => return Ok(()),
-            };
+            if session.is_none() {
+                session = await_session(
+                    portal.create_session(),
+                    &mut capture_event,
+                    &mut active_clients,
+                    &mut zones_changed,
+                    &cancellation_token,
+                )
+                .await?;
+                if session.is_none() {
+                    return Ok(());
+                }
+            }
         }
+        // Without clients (they may have left during authorization), the
+        // session is kept for later.
+        let current_session = session.take_if(|_| !active_clients.is_empty());
+
         // do capture session
         let cancel_session = CancellationToken::new();
         let cancel_update = CancellationToken::new();
@@ -422,13 +440,7 @@ async fn do_capture(
             cancel_session.cancel();
         };
 
-        if !active_clients.is_empty() {
-            availability.send_replace(false);
-            let session = match session.take() {
-                Some(session) => session,
-                None => return Err(CaptureError::EndOfStream),
-            };
-
+        if let Some(session) = current_session {
             let mut closed = session.receive_closed().await?;
             let capture_session = capture_until_closed(
                 do_capture_session(
@@ -449,12 +461,12 @@ async fn do_capture(
                 &cancel_session,
             );
 
-            let ((capture_result, closed_by_portal), ()) =
-                tokio::join!(capture_session, handle_session_update_request);
+            let (capture_result, ()) = tokio::join!(capture_session, handle_session_update_request);
             log::debug!("capture session + session_update task done!");
             availability.send_replace(false);
 
-            if !closed_by_portal {
+            // a session closed by the portal must not be used anymore
+            if !matches!(capture_result, Err(CaptureError::ActivationClosed)) {
                 log::debug!("disabling input capture");
                 if let Err(e) = input_capture.disable(&session, Default::default()).await {
                     log::warn!("input_capture.disable(&session) {e}");
@@ -530,23 +542,7 @@ async fn do_capture_session(
                     let activated = activated.ok_or(CaptureError::ActivationClosed)?;
                     log::debug!("activated: {activated:?}");
 
-                    // get barrier id from activation
-                    let barrier_id = match activated.barrier_id() {
-                        Some(ActivatedBarrier::Barrier(id)) => id,
-                        // workaround for KDE plasma not reporting barrier ids
-                        Some(ActivatedBarrier::UnknownBarrier) | None => find_corresponding_client(&barriers, activated.cursor_position().expect("no cursor position reported by compositor")),
-                    };
-
-                    // find client corresponding to barrier
-                    let pos = match pos_for_barrier_id.get(&barrier_id) {
-                        Some(id) => *id,
-                        None => {
-                            log::warn!("INVALID BARRIER ID: Id {barrier_id} does not exist!");
-                            let id = find_corresponding_client(&barriers, activated.cursor_position().expect("no cursor position reported by compositor"));
-                            let pos = *pos_for_barrier_id.get(&id).expect("invalid barrier id");
-                            pos
-                        },
-                    };
+                    let pos = client_for_activation(&activated, &barriers, &pos_for_barrier_id)?;
                     current_pos.replace(Some(pos));
 
                     // client entered => send event
@@ -652,7 +648,7 @@ async fn release_capture(
     }
     let (x, y) = activated
         .cursor_position()
-        .expect("compositor did not report cursor position!");
+        .ok_or(CaptureError::NoCursorPosition)?;
     log::debug!("client entered @ ({x}, {y})");
     let (dx, dy) = match current_pos {
         // offset cursor position to not enter again immediately
@@ -670,7 +666,35 @@ async fn release_capture(
     Ok(())
 }
 
-fn find_corresponding_client(barriers: &[ICBarrier], pos: (f32, f32)) -> BarrierID {
+/// determine the client whose barrier was crossed
+fn client_for_activation(
+    activated: &Activated,
+    barriers: &[ICBarrier],
+    pos_for_barrier_id: &HashMap<BarrierID, Position>,
+) -> Result<Position, CaptureError> {
+    let reported = match activated.barrier_id() {
+        Some(ActivatedBarrier::Barrier(id)) => match pos_for_barrier_id.get(&id) {
+            Some(pos) => return Ok(*pos),
+            None => {
+                log::warn!("INVALID BARRIER ID: Id {id} does not exist!");
+                Some(id)
+            }
+        },
+        // workaround for KDE plasma not reporting barrier ids
+        Some(ActivatedBarrier::UnknownBarrier) | None => None,
+    };
+    let cursor = activated
+        .cursor_position()
+        .ok_or(CaptureError::NoCursorPosition)?;
+    let id = find_corresponding_client(barriers, cursor).ok_or(CaptureError::NoMatchingBarrier)?;
+    log::debug!("barrier {reported:?} -> closest barrier {id}");
+    pos_for_barrier_id
+        .get(&id)
+        .copied()
+        .ok_or(CaptureError::NoMatchingBarrier)
+}
+
+fn find_corresponding_client(barriers: &[ICBarrier], pos: (f32, f32)) -> Option<BarrierID> {
     barriers
         .iter()
         .copied()
@@ -679,8 +703,7 @@ fn find_corresponding_client(barriers: &[ICBarrier], pos: (f32, f32)) -> Barrier
             let (x1, y1, x2, y2) = (x1 as f32, y1 as f32, x2 as f32, y2 as f32);
             distance_to_line(((x1, y1), (x2, y2)), pos) as i32
         })
-        .expect("could not find barrier corresponding to client")
-        .barrier_id
+        .map(|b| b.barrier_id)
 }
 
 fn distance_to_line(line: ((f32, f32), (f32, f32)), p: (f32, f32)) -> f32 {
@@ -839,14 +862,14 @@ mod tests {
             pending::<Result<(), CaptureError>>().await
         };
         let cancel_update = CancellationToken::new();
-        let (result, closed) = capture_until_closed(
+        let result = capture_until_closed(
             capture,
             ready(()),
             &cancel_update,
             &CancellationToken::new(),
         )
         .await;
-        assert!(matches!(result, Err(CaptureError::ActivationClosed)) && closed);
+        assert!(matches!(result, Err(CaptureError::ActivationClosed)));
         assert!(dropped.load(Ordering::SeqCst));
         assert!(cancel_update.is_cancelled());
     }
@@ -855,14 +878,14 @@ mod tests {
     async fn closure_wins_over_a_concurrent_stale_session_error() {
         let cancel_update = CancellationToken::new();
         let stale_session = CaptureError::Portal(ashpd::Error::NoResponse);
-        let (result, closed) = capture_until_closed(
+        let result = capture_until_closed(
             ready(Err(stale_session)),
             ready(()),
             &cancel_update,
             &CancellationToken::new(),
         )
         .await;
-        assert!(matches!(result, Err(CaptureError::ActivationClosed)) && closed);
+        assert!(matches!(result, Err(CaptureError::ActivationClosed)));
     }
 
     #[tokio::test]
@@ -871,14 +894,13 @@ mod tests {
         let denied = CaptureError::Portal(ashpd::Error::Response(
             ashpd::desktop::ResponseError::Cancelled,
         ));
-        let (result, closed) = capture_until_closed(
+        let result = capture_until_closed(
             ready(Err(denied)),
             pending::<()>(),
             &cancel_update,
             &CancellationToken::new(),
         )
         .await;
-        assert!(!closed);
         assert!(matches!(
             result,
             Err(CaptureError::Portal(ashpd::Error::Response(
@@ -951,7 +973,7 @@ mod tests {
             &cancel,
             &update,
         );
-        let (result, _) = capture_until_closed(capture, pending::<()>(), &update, &cancel).await;
+        let result = capture_until_closed(capture, pending::<()>(), &update, &cancel).await;
         assert!(matches!(result, Err(CaptureError::EndOfStream)));
         assert!(update.is_cancelled());
     }
@@ -969,8 +991,8 @@ mod tests {
         tokio::pin!(capture);
         assert!(capture.as_mut().now_or_never().is_none());
         cancel.cancel();
-        let (result, closed) = capture.await;
-        assert!(result.is_ok() && !closed && update.is_cancelled());
+        assert!(capture.await.is_ok());
+        assert!(update.is_cancelled());
     }
 
     #[tokio::test]

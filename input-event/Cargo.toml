@@ -1,10 +1,15 @@
 [package]
 name = "input-event"
 description = "cross-platform input-event types for input-capture / input-emulation"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/feschber/lan-mouse"
+
+# Only the lan-mouse release is tagged: GitHub fires no workflow events
+# when more than three tags are pushed at once.
+[package.metadata.release]
+tag = false
 
 [dependencies]
 futures-core = "0.3.30"

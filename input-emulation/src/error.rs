@@ -9,6 +9,8 @@ pub enum InputEmulationError {
 #[cfg(any(libei, rdp))]
 use ashpd::{Error::Response, desktop::ResponseError};
 use std::io;
+#[cfg(libei)]
+use std::time::Duration;
 use thiserror::Error;
 
 #[cfg(wlroots)]
@@ -33,6 +35,21 @@ pub enum EmulationError {
     Ashpd(#[from] ashpd::Error),
     #[error("io error: `{0}`")]
     Io(#[from] io::Error),
+    #[cfg(libei)]
+    #[error("libei socket did not accept data for {0:?}")]
+    LibeiStalled(Duration),
+}
+
+impl EmulationError {
+    /// The established session is unusable, but a new one can replace it.
+    pub fn is_session_loss(&self) -> bool {
+        match self {
+            Self::EndOfStream => true,
+            #[cfg(libei)]
+            Self::LibeiStalled(_) => true,
+            _ => false,
+        }
+    }
 }
 
 #[derive(Debug, Error)]

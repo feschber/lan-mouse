@@ -1,5 +1,6 @@
 use std::{
     future::{Future, poll_fn},
+    sync::{Arc, Mutex},
     task::{Context, Poll},
 };
 
@@ -10,18 +11,23 @@ use input_event::{
     KeyboardEvent, PointerEvent,
 };
 
-use crate::{error::EmulationError, portal::RemoteDesktopSession};
+use crate::{WindowIdentifier, error::EmulationError, portal::RemoteDesktopSession};
 
+use super::scroll_accumulator::Scroll120Accumulator;
 use super::{Emulation, EmulationHandle, error::XdpEmulationCreationError};
 
 pub(crate) struct DesktopPortalEmulation {
     portal: RemoteDesktopSession,
+    scroll_accumulator: Scroll120Accumulator,
 }
 
 impl DesktopPortalEmulation {
-    pub(crate) async fn new() -> Result<DesktopPortalEmulation, XdpEmulationCreationError> {
+    pub(crate) async fn new(
+        window_identifier: Arc<Mutex<Option<WindowIdentifier>>>,
+    ) -> Result<DesktopPortalEmulation, XdpEmulationCreationError> {
         Ok(Self {
-            portal: RemoteDesktopSession::new().await?,
+            portal: RemoteDesktopSession::new(window_identifier).await?,
+            scroll_accumulator: Default::default(),
         })
     }
 }
@@ -39,6 +45,7 @@ impl Emulation for DesktopPortalEmulation {
             closed,
             ..
         } = &mut self.portal;
+        let scroll_accumulator = &mut self.scroll_accumulator;
         let notify = async {
             match event {
                 Pointer(p) => match p {
@@ -66,18 +73,24 @@ impl Emulation for DesktopPortalEmulation {
                             .await?;
                     }
                     PointerEvent::AxisDiscrete120 { axis, value } => {
-                        let axis = match axis {
-                            0 => Axis::Vertical,
-                            _ => Axis::Horizontal,
-                        };
-                        proxy
-                            .notify_pointer_axis_discrete(
-                                session,
-                                axis,
-                                value / 120,
-                                Default::default(),
-                            )
-                            .await?;
+                        // `value / 120` silently rounds a high-resolution wheel's
+                        // sub-detent deltas (16, 24, ...) down to zero, so scrolling
+                        // does nothing at all. Accumulate them into whole steps.
+                        let steps = scroll_accumulator.accumulate(axis, value);
+                        if steps != 0 {
+                            let axis = match axis {
+                                0 => Axis::Vertical,
+                                _ => Axis::Horizontal,
+                            };
+                            proxy
+                                .notify_pointer_axis_discrete(
+                                    session,
+                                    axis,
+                                    steps,
+                                    Default::default(),
+                                )
+                                .await?;
+                        }
                     }
                     PointerEvent::Axis {
                         time: _,

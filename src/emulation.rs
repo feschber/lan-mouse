@@ -1,10 +1,11 @@
 use crate::config::local_commit;
 use crate::listen::{LanMouseListener, ListenEvent, ListenerCreationError};
 use futures::StreamExt;
-use input_emulation::{EmulationError, EmulationHandle, InputEmulation, InputEmulationError};
+use input_emulation::{EmulationHandle, InputEmulation, InputEmulationError, WindowIdentifier};
 use input_event::Event;
 use lan_mouse_proto::{Position, ProtoEvent};
 use local_channel::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
 use std::{
     cell::Cell,
     collections::HashMap,
@@ -16,6 +17,7 @@ use tokio::{
     select,
     task::{JoinHandle, spawn_local},
 };
+use tokio_util::sync::CancellationToken;
 
 /// emulation handling events received from a listener
 pub(crate) struct Emulation {
@@ -77,8 +79,10 @@ impl Emulation {
     pub(crate) fn new(
         backend: Option<input_emulation::Backend>,
         listener: LanMouseListener,
+        window_id: Arc<Mutex<Option<WindowIdentifier>>>,
+        notify_startup: Option<CancellationToken>,
     ) -> Self {
-        let emulation_proxy = EmulationProxy::new(backend);
+        let emulation_proxy = EmulationProxy::new(backend, window_id, notify_startup);
         let (request_tx, request_rx) = channel();
         let (event_tx, event_rx) = channel();
         let emulation_task = ListenTask {
@@ -162,25 +166,21 @@ impl ListenTask {
                             }
                             ProtoEvent::Input(event) => self.emulation_proxy.consume(event, addr),
                             ProtoEvent::Ping => self.listener.reply(addr, ProtoEvent::Pong(self.emulation_proxy.emulation_active.get())).await,
-                            // Peer's version handshake. Echo our own
-                            // commit back so the peer's connect-side
-                            // receive_loop populates its `peer_commit`,
-                            // AND publish a PeerHello upward so our
-                            // service can populate ours from the listen
-                            // side too — the connect side is the primary
-                            // path, but if the outbound direction is
-                            // broken (one-way setup, NAT, peer's TCP
-                            // listener down) the version display would
-                            // otherwise silently say "unknown" while
-                            // the peer is in fact happily talking to us.
+                            // Peer's version handshake reply (or proactive Hello
+                            // from an older main build). We already sent our own
+                            // Hello on Accept, so record the peer's commit without
+                            // echoing again.
                             ProtoEvent::Hello { commit } => {
-                                self.listener.reply(addr, ProtoEvent::Hello { commit: local_commit() }).await;
                                 self.event_tx.send(EmulationEvent::PeerHello { addr, commit }).expect("channel closed");
                             }
                             _ => {}
                         }
                     }
                     Some(ListenEvent::Accept { addr, fingerprint }) => {
+                        // Initiate the version handshake from the listen side: v0.11.0
+                        // connect-side receive_loop silently skips unknown EventType::Hello,
+                        // whereas v0.11.0 listeners would drop the connection (#559).
+                        self.listener.reply(addr, ProtoEvent::Hello { commit: local_commit() }).await;
                         self.event_tx.send(EmulationEvent::Connected { addr, fingerprint }).expect("channel closed");
                     }
                     Some(ListenEvent::Rejected { fingerprint }) => {
@@ -243,7 +243,11 @@ enum ProxyRequest {
 }
 
 impl EmulationProxy {
-    fn new(backend: Option<input_emulation::Backend>) -> Self {
+    fn new(
+        backend: Option<input_emulation::Backend>,
+        window_id: Arc<Mutex<Option<WindowIdentifier>>>,
+        notify_startup: Option<CancellationToken>,
+    ) -> Self {
         let (request_tx, request_rx) = channel();
         let (event_tx, event_rx) = channel();
         let emulation_active = Rc::new(Cell::new(false));
@@ -255,6 +259,8 @@ impl EmulationProxy {
             event_tx,
             handles: Default::default(),
             next_id: 0,
+            window_id,
+            notify_startup,
         };
         let task = spawn_local(emulation_task.run());
         Self {
@@ -314,44 +320,57 @@ struct EmulationTask {
     event_tx: Sender<EmulationEvent>,
     handles: HashMap<SocketAddr, EmulationHandle>,
     next_id: EmulationHandle,
+    window_id: Arc<Mutex<Option<input_emulation::WindowIdentifier>>>,
+    notify_startup: Option<CancellationToken>,
 }
+
+/// delay before a lost emulation session is recreated
+const RECOVERY_DELAY: Duration = Duration::from_secs(1);
 
 impl EmulationTask {
     async fn run(mut self) {
-        loop {
-            let result = self.do_emulation().await;
-            if let Err(e) = &result {
-                log::warn!("input emulation exited: {e}");
+        if let Some(startup) = self.notify_startup.clone() {
+            tokio::select! {
+                _ = startup.cancelled() => {}
+                // emulation is not active yet -> only termination matters
+                _ = async { while self.wait_for_reenable().await {} } => return,
             }
-            if self.exit_requested.get() || !self.wait_for_recovery(result.err()).await {
+        }
+        // `do_emulation` only succeeds when terminated
+        while let Err(e) = self.do_emulation().await {
+            log::warn!("input emulation exited: {e}");
+            if self.exit_requested.get() || !self.wait_for_recovery(e).await {
                 break;
             }
         }
     }
 
-    async fn wait_for_recovery(&mut self, error: Option<InputEmulationError>) -> bool {
-        // A closed established session can be restored after unlocking. Creation
-        // failures (including denied permission) still require explicit consent.
-        let session_closed = matches!(
+    /// Waits until emulation should be recreated.
+    /// Returns `false` if the task was terminated instead.
+    async fn wait_for_recovery(&mut self, error: InputEmulationError) -> bool {
+        // A lost session is recreated automatically. Creation failures (including
+        // denied permission) still require explicit consent.
+        let session_lost = matches!(
             error,
-            Some(InputEmulationError::Emulate(EmulationError::EndOfStream))
+            InputEmulationError::Emulate(e) if e.is_session_loss()
         );
-        let retry = tokio::time::sleep(Duration::from_secs(1));
-        tokio::pin!(retry);
+        select! {
+            reenable = self.wait_for_reenable() => reenable,
+            _ = tokio::time::sleep(RECOVERY_DELAY), if session_lost => true,
+        }
+    }
+
+    /// Handles requests while there is no backend until emulation is reenabled.
+    /// Returns `false` if the task was terminated instead.
+    async fn wait_for_reenable(&mut self) -> bool {
         loop {
-            select! {
-                request = self.request_rx.recv() => match request.expect("channel closed") {
-                    ProxyRequest::Reenable => return true,
-                    ProxyRequest::Terminate => return false,
-                    ProxyRequest::Input(..) => { /* do not replay input from an expired session */ }
-                    ProxyRequest::Remove(addr) => {
-                        self.handles.remove(&addr);
-                    }
-                },
-                _ = &mut retry, if session_closed => {
-                    log::info!("recreating input emulation after session closed");
-                    return true;
-                },
+            match self.request_rx.recv().await.expect("channel closed") {
+                ProxyRequest::Reenable => return true,
+                ProxyRequest::Terminate => return false,
+                ProxyRequest::Input(..) => { /* never replayed into a later session */ }
+                ProxyRequest::Remove(addr) => {
+                    self.handles.remove(&addr);
+                }
             }
         }
     }
@@ -359,19 +378,18 @@ impl EmulationTask {
     async fn do_emulation(&mut self) -> Result<(), InputEmulationError> {
         let mut emulation = loop {
             log::info!("creating input emulation ...");
+            let create = InputEmulation::new(self.backend, self.window_id.clone());
             tokio::select! {
-                result = InputEmulation::new(self.backend) => break result?,
-                restart = wait_for_creation_control(&mut self.request_rx, &mut self.handles) => {
-                    if !restart {
-                        return Ok(());
-                    }
-                }
+                result = create => break result?,
+                reenable = self.wait_for_reenable() => if !reenable {
+                    return Ok(());
+                },
             }
         };
 
-        if !self.create_clients(&mut emulation).await {
-            emulation.terminate().await;
-            return Ok(());
+        // create active handles
+        for &handle in self.handles.values() {
+            emulation.create(handle).await;
         }
 
         // used to send enabled and disabled events
@@ -386,36 +404,6 @@ impl EmulationTask {
         // FIXME replace with async drop when stabilized
         emulation.terminate().await;
         res
-    }
-
-    async fn create_clients(&mut self, emulation: &mut InputEmulation) -> bool {
-        // Keep a stable setup snapshot while accepting peer removals.
-        let handles: Vec<_> = self.handles.iter().map(|(&addr, &id)| (addr, id)).collect();
-        for &(addr, handle) in &handles {
-            if !self.handles.contains_key(&addr) {
-                continue;
-            }
-            let create = emulation.create(handle);
-            tokio::pin!(create);
-            loop {
-                tokio::select! {
-                    _ = &mut create => break,
-                    request = self.request_rx.recv() => match request.expect("channel closed") {
-                        ProxyRequest::Terminate => return false,
-                        ProxyRequest::Remove(addr) => {
-                            self.handles.remove(&addr);
-                        }
-                        ProxyRequest::Input(..) | ProxyRequest::Reenable => {}
-                    }
-                }
-            }
-        }
-        for (addr, handle) in handles {
-            if !self.handles.contains_key(&addr) {
-                emulation.destroy(handle).await;
-            }
-        }
-        true
     }
 
     async fn do_emulation_session(
@@ -461,22 +449,6 @@ fn to_ipc_pos(pos: Position) -> lan_mouse_ipc::Position {
     }
 }
 
-async fn wait_for_creation_control(
-    rx: &mut Receiver<ProxyRequest>,
-    handles: &mut HashMap<SocketAddr, EmulationHandle>,
-) -> bool {
-    loop {
-        match rx.recv().await.expect("channel closed") {
-            ProxyRequest::Terminate => return false,
-            ProxyRequest::Reenable => return true,
-            ProxyRequest::Remove(addr) => {
-                handles.remove(&addr);
-            }
-            ProxyRequest::Input(..) => {}
-        }
-    }
-}
-
 struct DropGuard<T> {
     tx: Sender<T>,
     on_drop: Option<T>,
@@ -502,7 +474,7 @@ impl<T> Drop for DropGuard<T> {
 mod tests {
     use super::*;
     use futures::FutureExt;
-    use input_emulation::EmulationCreationError;
+    use input_emulation::{EmulationCreationError, EmulationError};
 
     fn recovery_task() -> (EmulationTask, Sender<ProxyRequest>) {
         let (request_tx, request_rx) = channel();
@@ -515,13 +487,15 @@ mod tests {
                 event_tx,
                 handles: HashMap::new(),
                 next_id: 0,
+                window_id: Default::default(),
+                notify_startup: None,
             },
             request_tx,
         )
     }
 
-    fn closed_session() -> Option<InputEmulationError> {
-        Some(EmulationError::EndOfStream.into())
+    fn closed_session() -> InputEmulationError {
+        EmulationError::EndOfStream.into()
     }
 
     #[tokio::test(start_paused = true)]
@@ -540,7 +514,7 @@ mod tests {
     async fn creation_failure_waits_for_manual_reenable() {
         let (mut task, tx) = recovery_task();
         let error = EmulationCreationError::NoAvailableBackend.into();
-        let recovery = task.wait_for_recovery(Some(error));
+        let recovery = task.wait_for_recovery(error);
         tokio::pin!(recovery);
         assert!(recovery.as_mut().now_or_never().is_none());
         tokio::time::advance(Duration::from_secs(10)).await;
@@ -554,7 +528,7 @@ mod tests {
     async fn other_runtime_errors_do_not_trigger_automatic_recovery() {
         let (mut task, tx) = recovery_task();
         let error = EmulationError::Io(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
-        let recovery = task.wait_for_recovery(Some(error.into()));
+        let recovery = task.wait_for_recovery(error.into());
         tokio::pin!(recovery);
         assert!(recovery.as_mut().now_or_never().is_none());
         tokio::time::advance(Duration::from_secs(10)).await;
@@ -592,7 +566,7 @@ mod tests {
         task.handles.insert(addr, 7);
         tx.send(ProxyRequest::Remove(addr)).unwrap();
         {
-            let control = wait_for_creation_control(&mut task.request_rx, &mut task.handles);
+            let control = task.wait_for_reenable();
             tokio::pin!(control);
             assert!(control.as_mut().now_or_never().is_none());
             tx.send(ProxyRequest::Terminate).unwrap();
@@ -605,6 +579,6 @@ mod tests {
     async fn manual_reenable_restarts_pending_authorization() {
         let (mut task, tx) = recovery_task();
         tx.send(ProxyRequest::Reenable).unwrap();
-        assert!(wait_for_creation_control(&mut task.request_rx, &mut task.handles).await);
+        assert!(task.wait_for_reenable().await);
     }
 }

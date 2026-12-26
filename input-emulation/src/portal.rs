@@ -1,6 +1,7 @@
 use std::{
     env, fs, io,
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
     task::{Context, Poll},
 };
 
@@ -13,6 +14,8 @@ use ashpd::{
     zbus::{self, zvariant},
 };
 use futures::{StreamExt, stream::BoxStream};
+
+use crate::WindowIdentifier;
 
 pub(super) struct RemoteDesktopSession {
     pub(super) proxy: RemoteDesktop,
@@ -63,7 +66,10 @@ impl SessionClosed {
 }
 
 impl RemoteDesktopSession {
-    pub(super) async fn new() -> Result<Self, ashpd::Error> {
+    /// `window_identifier` is the window that permission dialogs are attached to
+    pub(super) async fn new(
+        window_identifier: Arc<Mutex<Option<WindowIdentifier>>>,
+    ) -> Result<Self, ashpd::Error> {
         // Cancellation drops this private connection and its portal resources,
         // including a lock-state monitor or a pending authorization request.
         let connection = zbus::Connection::session().await?;
@@ -110,8 +116,10 @@ impl RemoteDesktopSession {
         };
 
         log::info!("requesting permission for input emulation");
+        let window_identifier: Option<ashpd::WindowIdentifier> =
+            window_identifier.lock().unwrap().clone().map(Into::into);
         let response = proxy
-            .start(&session, None, Default::default())
+            .start(&session, window_identifier.as_ref(), Default::default())
             .await?
             .response()?;
         // Restore tokens are single-use; persist the replacement, not the old token.
