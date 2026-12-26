@@ -397,6 +397,19 @@ systemctl --user enable --now lan-mouse.service
 To automatically load clients on startup, the file `$XDG_CONFIG_HOME/lan-mouse/config.toml` is parsed.
 `$XDG_CONFIG_HOME` defaults to `~/.config/`.
 
+Configure incoming keyboard shortcuts per peer on the receiving machine. In the example below,
+the peer labeled `iridium` gets copy, paste, and undo shortcuts plus Super+Left mapped to Home.
+Each source needs at least one modifier, and each target can be a single key or a shortcut.
+Supported modifiers are Super (also Cmd, Command, Meta, or Win), Ctrl, Alt (also Option or Opt),
+and Shift. A source matches when its modifiers are held exactly, ignoring Caps Lock.
+
+Use an authorized peer's label or quote its full fingerprint in the table name. Lan Mouse trims
+both identifiers and compares them without regard to ASCII case. Rules for the fingerprint take
+precedence over rules for the label on matching shortcuts. Edits take effect while Lan Mouse runs.
+
+The `LAN_MOUSE_REMAP_SUPER_CV_FINGERPRINTS` environment variable still accepts a comma-separated
+list of peer fingerprints as shorthand for Super+C → Ctrl+C and Super+V → Ctrl+V. Rules in
+`config.toml` take precedence over the shorthand.
 To create this file you can copy the following example config:
 
 ### Example config
@@ -418,6 +431,12 @@ port = 4242
 # are accepted for incoming traffic
 [authorized_fingerprints]
 "bc:05:ab:7a:a4:de:88:8c:2f:92:ac:bc:b8:49:b8:24:0d:44:b3:e6:a4:ef:d7:0b:6c:69:6d:77:53:0b:14:80" = "iridium"
+
+[incoming_key_remaps.iridium]
+"Super+C" = "Ctrl+C"
+"Super+V" = "Ctrl+V"
+"Super+Shift+Z" = "Ctrl+Shift+Z"
+"Super+Left" = "Home"
 
 # define a client on the right side with host name "iridium"
 [[clients]]
