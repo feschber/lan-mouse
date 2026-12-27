@@ -211,6 +211,7 @@ async fn connect_to_handle(
 
         // poll connection for active
         spawn_local(ping_pong(
+            client_manager.clone(),
             (handle, addr),
             conn.clone(),
             ping_response.clone(),
@@ -233,16 +234,22 @@ async fn connect_to_handle(
 }
 
 async fn ping_pong(
+    client_manager: ClientManager,
     key: ConnectionKey,
     conn: Arc<dyn Conn + Send + Sync>,
     ping_response: Rc<RefCell<HashSet<ConnectionKey>>>,
 ) {
-    let (_, addr) = key;
+    let (handle, addr) = key;
     loop {
         let (buf, len) = ProtoEvent::Ping.into();
 
         // send 4 pings, at least one must be answered
         for _ in 0..4 {
+            if !client_manager.contains(handle) {
+                log::info!("client {handle} was removed, closing connection to {addr}");
+                let _ = conn.close().await;
+                return;
+            }
             if let Err(e) = conn.send(&buf[..len]).await {
                 log::warn!("{addr}: send error `{e}`, closing connection");
                 let _ = conn.close().await;
@@ -333,6 +340,7 @@ mod tests {
     use futures::StreamExt;
     use lan_mouse_proto::Position;
     use std::{
+        future::Future,
         net::{IpAddr, Ipv4Addr},
         sync::RwLock,
     };
@@ -357,6 +365,36 @@ mod tests {
         }
     }
 
+    /// Starts a device that accepts `cert` and returns the port it listens on.
+    async fn start_device(cert: &Certificate) -> u16 {
+        let fingerprint = crypto::certificate_fingerprint(cert);
+        let authorized = HashMap::from([(fingerprint, "test".to_owned())]);
+        let port = std::net::UdpSocket::bind((LOCALHOST, 0))
+            .and_then(|s| s.local_addr())
+            .unwrap()
+            .port();
+        let listener =
+            LanMouseListener::new(port, certificate(), Arc::new(RwLock::new(authorized)))
+                .await
+                .unwrap();
+        spawn_local(run_device(listener));
+        port
+    }
+
+    fn add_client(clients: &ClientManager, port: u16) -> ClientHandle {
+        let handle = clients.add_client();
+        clients.set_fix_ips(handle, vec![LOCALHOST]);
+        clients.set_port(handle, port);
+        handle
+    }
+
+    async fn run(test: impl Future<Output = ()>) {
+        LocalSet::new()
+            .run_until(timeout(Duration::from_secs(20), test))
+            .await
+            .expect("timed out");
+    }
+
     async fn enter(connection: &LanMouseConnection, handle: ClientHandle) {
         while connection
             .send(ProtoEvent::Enter(Position::Left), handle)
@@ -377,27 +415,12 @@ mod tests {
 
     #[tokio::test]
     async fn clients_with_the_same_address_get_their_own_replies() {
-        let test = async {
+        run(async {
             let cert = certificate();
-            let fingerprint = crypto::certificate_fingerprint(&cert);
-            let authorized = HashMap::from([(fingerprint, "test".to_owned())]);
-            let port = std::net::UdpSocket::bind((LOCALHOST, 0))
-                .and_then(|s| s.local_addr())
-                .unwrap()
-                .port();
-            let listener =
-                LanMouseListener::new(port, certificate(), Arc::new(RwLock::new(authorized)))
-                    .await
-                    .unwrap();
-            spawn_local(run_device(listener));
-
+            let port = start_device(&cert).await;
             let clients = ClientManager::default();
-            let [left, right] = [(); 2].map(|_| {
-                let handle = clients.add_client();
-                clients.set_fix_ips(handle, vec![LOCALHOST]);
-                clients.set_port(handle, port);
-                handle
-            });
+            let left = add_client(&clients, port);
+            let right = add_client(&clients, port);
             let mut connection = LanMouseConnection::new(cert, clients);
 
             // `left` again once `right` is connected as well
@@ -405,10 +428,33 @@ mod tests {
                 enter(&connection, handle).await;
                 assert_eq!(acknowledged_client(&mut connection).await, handle);
             }
-        };
-        LocalSet::new()
-            .run_until(timeout(Duration::from_secs(20), test))
-            .await
-            .expect("timed out");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn new_client_does_not_use_the_connection_of_a_removed_one() {
+        run(async {
+            let cert = certificate();
+            let old_port = start_device(&cert).await;
+            let new_port = start_device(&cert).await;
+            let clients = ClientManager::default();
+            let removed = add_client(&clients, old_port);
+            let connection = LanMouseConnection::new(cert, clients.clone());
+            enter(&connection, removed).await;
+
+            clients.remove_client(removed);
+            let new = add_client(&clients, new_port);
+            // the removed client's connection is still being pinged
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+            enter(&connection, new).await;
+
+            let addr = clients.active_addr(new).unwrap();
+            assert_eq!(addr.port(), new_port);
+            // the connection of the removed client is closed
+            let conns = connection.conns.lock().await;
+            assert_eq!(conns.keys().collect::<Vec<_>>(), [&(new, addr)]);
+        })
+        .await;
     }
 }
