@@ -22,6 +22,7 @@ use evdev::{AttributeSet, EventType, InputEvent, KeyCode, RelativeAxisCode};
 use input_event::{Event, KeyboardEvent, PointerEvent};
 
 use super::error::{EmulationError, UinputEmulationCreationError};
+use super::scroll_accumulator::Scroll120Accumulator;
 use super::{Emulation, EmulationHandle};
 
 /// The highest key code the keyboard offers (`KEY_MICMUTE` is 0xf8; the range
@@ -40,8 +41,8 @@ struct Devices {
     pointer: VirtualDevice,
     /// Sub-pixel motion not yet sent.
     rest: (f64, f64),
-    /// Hi-res scroll not yet worth a whole notch (vertical, horizontal).
-    notch_rest: [i32; 2],
+    /// Hi-res scroll not yet worth a whole notch.
+    notches: Scroll120Accumulator,
 }
 
 pub(crate) struct UinputEmulation {
@@ -111,7 +112,7 @@ fn make_devices(handle: EmulationHandle) -> io::Result<Devices> {
         keyboard,
         pointer,
         rest: (0.0, 0.0),
-        notch_rest: [0, 0],
+        notches: Scroll120Accumulator::default(),
     })
 }
 
@@ -121,7 +122,7 @@ fn make_devices(handle: EmulationHandle) -> io::Result<Devices> {
 pub(crate) fn translate(
     event: Event,
     rest: &mut (f64, f64),
-    notch_rest: &mut [i32; 2],
+    notches: &mut Scroll120Accumulator,
 ) -> Option<(bool, Vec<InputEvent>)> {
     let rel = |code: RelativeAxisCode, v: i32| InputEvent::new(EventType::RELATIVE.0, code.0, v);
     match event {
@@ -147,10 +148,10 @@ pub(crate) fn translate(
         }
         Event::Pointer(PointerEvent::Axis { axis, value, .. }) => {
             let hi_res = (value / AXIS_PER_NOTCH * f64::from(NOTCH)).round() as i32;
-            Some((true, scroll(axis, hi_res, notch_rest)))
+            Some((true, scroll(axis, hi_res, notches)))
         }
         Event::Pointer(PointerEvent::AxisDiscrete120 { axis, value }) => {
-            Some((true, scroll(axis, value, notch_rest)))
+            Some((true, scroll(axis, value, notches)))
         }
         Event::Keyboard(KeyboardEvent::Key { key, state, .. }) => Some((
             false,
@@ -167,11 +168,10 @@ pub(crate) fn translate(
 /// A scroll of `hi_res` units (120 a notch; Wayland's direction: positive is
 /// down or right) on `axis` (0 vertical, 1 horizontal): the hi-res event, and a
 /// whole notch each time the rest reaches one. evdev's vertical wheel counts up.
-fn scroll(axis: u8, hi_res: i32, notch_rest: &mut [i32; 2]) -> Vec<InputEvent> {
+fn scroll(axis: u8, hi_res: i32, notches: &mut Scroll120Accumulator) -> Vec<InputEvent> {
     let rel = |code: RelativeAxisCode, v: i32| InputEvent::new(EventType::RELATIVE.0, code.0, v);
     let vertical = axis == 0;
     let v = if vertical { -hi_res } else { hi_res };
-    let i = usize::from(!vertical);
     let (hi, notch) = if vertical {
         (
             RelativeAxisCode::REL_WHEEL_HI_RES,
@@ -184,10 +184,8 @@ fn scroll(axis: u8, hi_res: i32, notch_rest: &mut [i32; 2]) -> Vec<InputEvent> {
         )
     };
     let mut out = vec![rel(hi, v)];
-    notch_rest[i] += v;
-    let whole = notch_rest[i] / NOTCH;
+    let whole = notches.accumulate(axis, v);
     if whole != 0 {
-        notch_rest[i] -= whole * NOTCH;
         out.push(rel(notch, whole));
     }
     out
@@ -201,7 +199,7 @@ impl Emulation for UinputEmulation {
         handle: EmulationHandle,
     ) -> Result<(), EmulationError> {
         let d = self.devices(handle)?;
-        if let Some((pointer, events)) = translate(event, &mut d.rest, &mut d.notch_rest) {
+        if let Some((pointer, events)) = translate(event, &mut d.rest, &mut d.notches) {
             let device = if pointer {
                 &mut d.pointer
             } else {
@@ -223,7 +221,7 @@ impl Emulation for UinputEmulation {
         // The devices stay for the next entry, see the module documentation.
         if let Some(d) = self.devices.get_mut(&handle) {
             d.rest = (0.0, 0.0);
-            d.notch_rest = [0, 0];
+            d.notches = Scroll120Accumulator::default();
         }
     }
 
@@ -249,7 +247,7 @@ mod tests {
 
     #[test]
     fn keys_go_to_the_keyboard_as_they_are() {
-        let (mut r, mut n) = ((0.0, 0.0), [0, 0]);
+        let (mut r, mut n) = ((0.0, 0.0), Scroll120Accumulator::default());
         let ev = Event::Keyboard(KeyboardEvent::Key {
             time: 0,
             key: 125,
@@ -269,7 +267,7 @@ mod tests {
 
     #[test]
     fn motion_keeps_its_fractions() {
-        let (mut r, mut n) = ((0.0, 0.0), [0, 0]);
+        let (mut r, mut n) = ((0.0, 0.0), Scroll120Accumulator::default());
         let m = |dx, dy| Event::Pointer(PointerEvent::Motion { time: 0, dx, dy });
         assert!(translate(m(0.6, 0.0), &mut r, &mut n).is_none());
         let (_, out) = translate(m(0.6, -2.5), &mut r, &mut n).unwrap();
@@ -279,7 +277,7 @@ mod tests {
 
     #[test]
     fn buttons_and_wheels() {
-        let (mut r, mut n) = ((0.0, 0.0), [0, 0]);
+        let (mut r, mut n) = ((0.0, 0.0), Scroll120Accumulator::default());
         let b = Event::Pointer(PointerEvent::Button {
             time: 0,
             button: 0x110,
@@ -307,6 +305,16 @@ mod tests {
         assert_eq!(
             codes(&translate(half, &mut r, &mut n).unwrap().1),
             [(REL, 0x0c, 60), (REL, 0x06, 1)]
+        );
+        // Reversing discards the rest: a notch back counts immediately.
+        let v = |value| Event::Pointer(PointerEvent::AxisDiscrete120 { axis: 0, value });
+        assert_eq!(
+            codes(&translate(v(100), &mut r, &mut n).unwrap().1),
+            [(REL, 0x0b, -100)]
+        );
+        assert_eq!(
+            codes(&translate(v(-120), &mut r, &mut n).unwrap().1),
+            [(REL, 0x0b, 120), (REL, 0x08, 1)]
         );
         // A touchpad's continuous scroll: 15 units a notch.
         let smooth = Event::Pointer(PointerEvent::Axis {

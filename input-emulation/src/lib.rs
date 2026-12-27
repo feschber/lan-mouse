@@ -35,7 +35,7 @@ mod dummy;
 mod error;
 
 /// accumulates high-resolution scroll deltas into whole steps
-#[cfg(any(rdp, x11, target_os = "macos"))]
+#[cfg(any(rdp, x11, uinput, target_os = "macos"))]
 mod scroll_accumulator;
 
 pub type EmulationHandle = u64;
