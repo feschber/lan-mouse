@@ -224,12 +224,26 @@ fn get_events(
     result: &mut Vec<CaptureEvent>,
     modifier_state: &mut XMods,
 ) -> Result<(), CaptureError> {
+    /// Send the device's motion before pointer speed and acceleration: the
+    /// receiving machine applies its own, as it does for a local mouse.
     fn map_pointer_event(ev: &CGEvent) -> PointerEvent {
-        PointerEvent::Motion {
-            time: 0,
-            dx: ev.get_double_value_field(EventField::MOUSE_EVENT_DELTA_X),
-            dy: ev.get_double_value_field(EventField::MOUSE_EVENT_DELTA_Y),
-        }
+        // kCGEventUnacceleratedPointerMovementX/Y (macOS 10.15.1+), not in the
+        // core-graphics crate.
+        const UNACCELERATED_POINTER_MOVEMENT_X: CGEventField = 170;
+        const UNACCELERATED_POINTER_MOVEMENT_Y: CGEventField = 171;
+        let dx = ev.get_integer_value_field(UNACCELERATED_POINTER_MOVEMENT_X);
+        let dy = ev.get_integer_value_field(UNACCELERATED_POINTER_MOVEMENT_Y);
+        let (dx, dy) = if dx != 0 || dy != 0 {
+            (dx as f64, dy as f64)
+        } else {
+            // Older macOS, or an event without device motion (synthetic):
+            // the accelerated delta is all there is.
+            (
+                ev.get_double_value_field(EventField::MOUSE_EVENT_DELTA_X),
+                ev.get_double_value_field(EventField::MOUSE_EVENT_DELTA_Y),
+            )
+        };
+        PointerEvent::Motion { time: 0, dx, dy }
     }
 
     fn map_key(ev: &CGEvent) -> Result<u32, CaptureError> {
