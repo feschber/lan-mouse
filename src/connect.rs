@@ -92,14 +92,20 @@ async fn connect_any(
     }
 }
 
+/// Several clients may share an address, e.g. to reach the same device from two
+/// sides. Each has its own connection, as replies are attributed to the client
+/// that owns the connection they arrive on.
+type ConnectionKey = (ClientHandle, SocketAddr);
+type Connections = HashMap<ConnectionKey, Arc<dyn Conn + Send + Sync>>;
+
 pub(crate) struct LanMouseConnection {
     cert: Certificate,
     client_manager: ClientManager,
-    conns: Rc<Mutex<HashMap<SocketAddr, Arc<dyn Conn + Send + Sync>>>>,
+    conns: Rc<Mutex<Connections>>,
     connecting: Rc<Mutex<HashSet<ClientHandle>>>,
     recv_rx: Receiver<(ClientHandle, ProtoEvent)>,
     recv_tx: Sender<(ClientHandle, ProtoEvent)>,
-    ping_response: Rc<RefCell<HashSet<SocketAddr>>>,
+    ping_response: Rc<RefCell<HashSet<ConnectionKey>>>,
 }
 
 impl LanMouseConnection {
@@ -130,7 +136,7 @@ impl LanMouseConnection {
         if let Some(addr) = self.client_manager.active_addr(handle) {
             let conn = {
                 let conns = self.conns.lock().await;
-                conns.get(&addr).cloned()
+                conns.get(&(handle, addr)).cloned()
             };
             if let Some(conn) = conn {
                 if !self.client_manager.alive(handle) {
@@ -171,10 +177,10 @@ async fn connect_to_handle(
     client_manager: ClientManager,
     cert: Certificate,
     handle: ClientHandle,
-    conns: Rc<Mutex<HashMap<SocketAddr, Arc<dyn Conn + Send + Sync>>>>,
+    conns: Rc<Mutex<Connections>>,
     connecting: Rc<Mutex<HashSet<ClientHandle>>>,
     tx: Sender<(ClientHandle, ProtoEvent)>,
-    ping_response: Rc<RefCell<HashSet<SocketAddr>>>,
+    ping_response: Rc<RefCell<HashSet<ConnectionKey>>>,
 ) -> Result<(), LanMouseConnectionError> {
     log::info!("client {handle} connecting ...");
     // sending did not work, figure out active conn.
@@ -195,7 +201,7 @@ async fn connect_to_handle(
         };
         log::info!("client ({handle}) connected @ {addr}");
         client_manager.set_active_addr(handle, Some(addr));
-        conns.lock().await.insert(addr, conn.clone());
+        conns.lock().await.insert((handle, addr), conn.clone());
         connecting.lock().await.remove(&handle);
 
         // Do not initiate Hello from the connect side: v0.11.0 listeners break
@@ -204,7 +210,11 @@ async fn connect_to_handle(
         // `receive_loop` replies with our commit hash once it receives one.
 
         // poll connection for active
-        spawn_local(ping_pong(addr, conn.clone(), ping_response.clone()));
+        spawn_local(ping_pong(
+            (handle, addr),
+            conn.clone(),
+            ping_response.clone(),
+        ));
 
         // receiver
         spawn_local(receive_loop(
@@ -223,10 +233,11 @@ async fn connect_to_handle(
 }
 
 async fn ping_pong(
-    addr: SocketAddr,
+    key: ConnectionKey,
     conn: Arc<dyn Conn + Send + Sync>,
-    ping_response: Rc<RefCell<HashSet<SocketAddr>>>,
+    ping_response: Rc<RefCell<HashSet<ConnectionKey>>>,
 ) {
+    let (_, addr) = key;
     loop {
         let (buf, len) = ProtoEvent::Ping.into();
 
@@ -242,7 +253,7 @@ async fn ping_pong(
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
 
-        if !ping_response.borrow_mut().remove(&addr) {
+        if !ping_response.borrow_mut().remove(&key) {
             log::warn!("{addr} did not respond, closing connection");
             let _ = conn.close().await;
             return;
@@ -255,9 +266,9 @@ async fn receive_loop(
     handle: ClientHandle,
     addr: SocketAddr,
     conn: Arc<dyn Conn + Send + Sync>,
-    conns: Rc<Mutex<HashMap<SocketAddr, Arc<dyn Conn + Send + Sync>>>>,
+    conns: Rc<Mutex<Connections>>,
     tx: Sender<(ClientHandle, ProtoEvent)>,
-    ping_response: Rc<RefCell<HashSet<SocketAddr>>>,
+    ping_response: Rc<RefCell<HashSet<ConnectionKey>>>,
 ) {
     let mut buf = [0u8; MAX_EVENT_SIZE];
     let mut sent_hello = false;
@@ -269,7 +280,7 @@ async fn receive_loop(
                     ProtoEvent::Pong(b) => {
                         client_manager.set_active_addr(handle, Some(addr));
                         client_manager.set_alive(handle, b);
-                        ping_response.borrow_mut().insert(addr);
+                        ping_response.borrow_mut().insert((handle, addr));
                     }
                     ProtoEvent::Hello { commit } => {
                         client_manager.set_peer_commit(handle, Some(commit));
@@ -302,12 +313,102 @@ async fn disconnect(
     client_manager: &ClientManager,
     handle: ClientHandle,
     addr: SocketAddr,
-    conns: &Mutex<HashMap<SocketAddr, Arc<dyn Conn + Send + Sync>>>,
+    conns: &Mutex<Connections>,
 ) {
     log::warn!("client ({handle}) @ {addr} connection closed");
-    conns.lock().await.remove(&addr);
+    conns.lock().await.remove(&(handle, addr));
     client_manager.set_active_addr(handle, None);
     client_manager.set_peer_commit(handle, None);
-    let active: Vec<SocketAddr> = conns.lock().await.keys().copied().collect();
+    let active: Vec<ConnectionKey> = conns.lock().await.keys().copied().collect();
     log::info!("active connections: {active:?}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        crypto,
+        listen::{LanMouseListener, ListenEvent},
+    };
+    use futures::StreamExt;
+    use lan_mouse_proto::Position;
+    use std::{
+        net::{IpAddr, Ipv4Addr},
+        sync::RwLock,
+    };
+    use tokio::{task::LocalSet, time::timeout};
+
+    const LOCALHOST: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+
+    fn certificate() -> Certificate {
+        Certificate::generate_self_signed(["ignored".to_owned()]).unwrap()
+    }
+
+    /// Answers like a device with active emulation.
+    async fn run_device(mut listener: LanMouseListener) {
+        while let Some(event) = listener.next().await {
+            if let ListenEvent::Msg { event, addr, .. } = event {
+                match event {
+                    ProtoEvent::Ping => listener.reply(addr, ProtoEvent::Pong(true)).await,
+                    ProtoEvent::Enter(_) => listener.reply(addr, ProtoEvent::Ack(0)).await,
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    async fn enter(connection: &LanMouseConnection, handle: ClientHandle) {
+        while connection
+            .send(ProtoEvent::Enter(Position::Left), handle)
+            .await
+            .is_err()
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    async fn acknowledged_client(connection: &mut LanMouseConnection) -> ClientHandle {
+        loop {
+            if let (handle, ProtoEvent::Ack(_)) = connection.recv().await {
+                return handle;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn clients_with_the_same_address_get_their_own_replies() {
+        let test = async {
+            let cert = certificate();
+            let fingerprint = crypto::certificate_fingerprint(&cert);
+            let authorized = HashMap::from([(fingerprint, "test".to_owned())]);
+            let port = std::net::UdpSocket::bind((LOCALHOST, 0))
+                .and_then(|s| s.local_addr())
+                .unwrap()
+                .port();
+            let listener =
+                LanMouseListener::new(port, certificate(), Arc::new(RwLock::new(authorized)))
+                    .await
+                    .unwrap();
+            spawn_local(run_device(listener));
+
+            let clients = ClientManager::default();
+            let [left, right] = [(); 2].map(|_| {
+                let handle = clients.add_client();
+                clients.set_fix_ips(handle, vec![LOCALHOST]);
+                clients.set_port(handle, port);
+                handle
+            });
+            let mut connection = LanMouseConnection::new(cert, clients);
+
+            // `left` again once `right` is connected as well
+            for handle in [left, right, left] {
+                enter(&connection, handle).await;
+                assert_eq!(acknowledged_client(&mut connection).await, handle);
+            }
+        };
+        LocalSet::new()
+            .run_until(timeout(Duration::from_secs(20), test))
+            .await
+            .expect("timed out");
+    }
 }
