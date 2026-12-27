@@ -167,6 +167,6 @@ pub enum WindowsEmulationCreationError {}
 #[cfg(uinput)]
 #[derive(Debug, Error)]
 pub enum UinputEmulationCreationError {
-    #[error("cannot open /dev/uinput (the uinput group?): `{0}`")]
+    #[error("cannot open /dev/uinput (missing udev rule? see README): `{0}`")]
     Open(io::Error),
 }

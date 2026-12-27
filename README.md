@@ -487,7 +487,27 @@ The following sections detail the emulation and capture backends provided by lan
 - `x11`: Backend for X11 sessions.
 - `windows`: Backend for Windows.
 - `macos`: Backend for MacOS.
-- `uinput`: Creates a virtual keyboard and pointer through the kernel's `/dev/uinput`, which the compositor treats like real hardware, so its own key bindings (e.g. `Super+1` on niri, which does not run bindings for virtual-keyboard protocol input) work for remote input too. Never chosen automatically: enable it with `--emulation-backend uinput` (or `emulation_backend = "uinput"`); built by default (cargo feature `uinput_emulation`). Needs write access to `/dev/uinput` (usually membership in the `uinput` or `input` group). Tested on niri and Hyprland; any Linux session should work, since the devices sit below the compositor.
+- `uinput`: Creates a virtual keyboard and pointer through the kernel's `/dev/uinput`, which the compositor treats like real hardware, so its own key bindings (e.g. `Super+1` on niri, which does not run bindings for virtual-keyboard protocol input) work for remote input too. Never chosen automatically: enable it with `--emulation-backend uinput` (or `emulation_backend = "uinput"`); built by default (cargo feature `uinput_emulation`). Needs write access to `/dev/uinput` (see [below](#uinput-permissions)). Tested on niri and Hyprland; any Linux session should work, since the devices sit below the compositor.
+
+#### uinput permissions
+
+On many distributions only root can open `/dev/uinput`. To give the user of the active local session access, install a udev rule:
+
+```sh
+echo 'KERNEL=="uinput", SUBSYSTEM=="misc", OPTIONS+="static_node=uinput", TAG+="uaccess"' \
+    | sudo tee /etc/udev/rules.d/60-lan-mouse-uinput.rules
+
+# load the module now and on every boot, then apply the rule
+echo uinput | sudo tee /etc/modules-load.d/lan-mouse-uinput.conf
+sudo modprobe uinput
+sudo udevadm control --reload
+sudo udevadm trigger --action=add /dev/uinput
+```
+
+The file name has to sort before `73-seat-late.rules`, otherwise `uaccess` has no effect.
+
+> [!WARNING]
+> This allows every program running as that user to emulate keyboard and mouse input, not just Lan Mouse.
 
 
 
