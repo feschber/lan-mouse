@@ -98,7 +98,7 @@ impl State {
 
         let keyboard: Vk = self.vkm.create_virtual_keyboard(&self.seat, &self.qh, ());
 
-        // TODO: use server side keymap
+        // required by the protocol before any key event, this is the seat's own keymap
         let Some((format, fd, size)) = self.keymap.as_ref() else {
             panic!("no keymap");
         };
