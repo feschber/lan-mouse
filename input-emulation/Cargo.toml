@@ -12,10 +12,6 @@ repository = "https://github.com/feschber/lan-mouse"
 tag = false
 
 [[example]]
-name = "keymap_fd_churn"
-required-features = ["wlroots"]
-
-[[example]]
 name = "double_click"
 required-features = ["wlroots"]
 
