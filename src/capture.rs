@@ -32,10 +32,10 @@ pub(crate) enum ICaptureEvent {
     CaptureDisabled,
     /// capture disabled
     CaptureEnabled,
-    /// A (new) client was entered.
+    /// A (new) client was entered and acknowledged the connection.
     /// In contrast to [`ICaptureEvent::CaptureBegin`] this
-    /// event is only triggered when the capture was
-    /// explicitly released in the meantime by
+    /// event is not triggered for unreachable clients and only
+    /// when the capture was explicitly released in the meantime by
     /// either the remote client leaving its device region,
     /// a new device entering the screen or the release bind.
     ClientEntered(u64),
@@ -44,7 +44,8 @@ pub(crate) enum ICaptureEvent {
     /// [`ICaptureEvent::ClientEntered`] for the leave side
     /// and fires on every release path (release-bind chord,
     /// remote `Leave`, explicit `Release` request, send
-    /// failure, or destroy of the active capture).
+    /// failure, or destroy of the active capture), provided
+    /// that the client was entered before.
     ClientLeft(u64),
 }
 
@@ -302,11 +303,15 @@ impl CaptureTask {
 
                     match event {
                         // connection acknowlegded => set state to Sending
+                        // (a late `Ack` may arrive after the client was already left)
                         ProtoEvent::Ack(_) => {
-                            if self.state != State::Sending {
+                            if self.active_client.is_some() && self.state != State::Sending {
                                 log::info!("client {handle} acknowledged the connection!");
+                                self.state = State::Sending;
+                                self.event_tx
+                                    .send(ICaptureEvent::ClientEntered(handle))
+                                    .expect("channel closed");
                             }
-                            self.state = State::Sending;
                         }
                         // client disconnected
                         ProtoEvent::Leave(_) => {
@@ -382,11 +387,6 @@ impl CaptureTask {
 
         // activated a new client
         if event == CaptureEvent::Begin && Some(handle) != self.active_client {
-            if self.state != State::WaitingForAck {
-                self.event_tx
-                    .send(ICaptureEvent::ClientEntered(handle))
-                    .expect("channel closed");
-            }
             self.state = State::WaitingForAck;
             self.active_client.replace(handle);
         }
@@ -423,20 +423,20 @@ impl CaptureTask {
     async fn release_capture_with(
         &mut self,
         capture: &mut InputCapture,
-        connected: bool,
+        notify_peer: bool,
     ) -> Result<(), CaptureError> {
         // If we have an active client, notify them we're leaving
         if let Some(handle) = self.active_client.take() {
             // Surface the leave to the service layer so it can fire
             // the per-client leave_hook. Sent before the network
             // teardown below so we never race against the peer
-            // disappearing.
-            if connected {
+            // disappearing. Without an `Ack` it was never entered.
+            if std::mem::take(&mut self.state) == State::Sending {
                 self.event_tx
                     .send(ICaptureEvent::ClientLeft(handle))
                     .expect("channel closed");
             }
-            if !connected {
+            if !notify_peer {
                 capture.take_pressed_keys();
                 return capture.release().await;
             }
