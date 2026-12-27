@@ -28,8 +28,6 @@ use super::{Emulation, EmulationHandle};
 /// The highest key code the keyboard offers (`KEY_MICMUTE` is 0xf8; the range
 /// past it holds the multimedia keys some keyboards send).
 const MAX_KEY: u16 = 0x2ff;
-/// The first button code; codes from here are mouse and other buttons.
-const BTN_MISC: u16 = 0x100;
 /// Hi-res wheel units per notch (the kernel's convention).
 const NOTCH: i32 = 120;
 /// Wayland's continuous axis units per notch, as libinput reports a wheel click.
@@ -67,10 +65,22 @@ impl UinputEmulation {
     }
 }
 
+/// Whether `code` is a `BTN_*` rather than a `KEY_*` code. A keyboard must not
+/// offer these: older udev versions take it for a joystick, whose events every
+/// program of the logged-in user may read.
+fn is_button(code: u16) -> bool {
+    matches!(
+        code,
+        0x100..=0x15f // BTN_MISC up to KEY_OK
+            | 0x220..=0x223 // BTN_DPAD_*
+            | 0x2c0..=0x2e7 // BTN_TRIGGER_HAPPY*
+    )
+}
+
 fn make_devices(handle: EmulationHandle) -> io::Result<Devices> {
     let mut keys = AttributeSet::<KeyCode>::new();
     for code in 1..=MAX_KEY {
-        if !(BTN_MISC..0x160).contains(&code) {
+        if !is_button(code) {
             keys.insert(KeyCode::new(code));
         }
     }
@@ -244,6 +254,30 @@ mod tests {
 
     const REL: u16 = EventType::RELATIVE.0;
     const KEY: u16 = EventType::KEY.0;
+
+    #[test]
+    fn keyboard_has_keys_but_no_buttons() {
+        for key in [
+            KeyCode::KEY_ESC,
+            KeyCode::KEY_MICMUTE,
+            KeyCode::KEY_OK,
+            KeyCode::KEY_ALS_TOGGLE,
+        ] {
+            assert!(!is_button(key.0), "{key:?}");
+        }
+        for button in [
+            KeyCode::BTN_0,
+            KeyCode::BTN_LEFT,
+            KeyCode::BTN_TRIGGER,
+            KeyCode::BTN_SOUTH,
+            KeyCode::BTN_DPAD_UP,
+            KeyCode::BTN_DPAD_RIGHT,
+            KeyCode::BTN_TRIGGER_HAPPY1,
+            KeyCode::BTN_TRIGGER_HAPPY40,
+        ] {
+            assert!(is_button(button.0), "{button:?}");
+        }
+    }
 
     #[test]
     fn keys_go_to_the_keyboard_as_they_are() {
