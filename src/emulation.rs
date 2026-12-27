@@ -177,6 +177,9 @@ impl ListenTask {
                         }
                     }
                     Some(ListenEvent::Accept { addr, handle, fingerprint }) => {
+                        // release what the peer still held when its last connection
+                        // dropped, its timeout no longer does once this one is active
+                        self.emulation_proxy.remove(handle);
                         // some backends need time to set up a client's devices
                         self.emulation_proxy.create(handle);
                         // Initiate the version handshake from the listen side: v0.11.0
