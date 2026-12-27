@@ -310,7 +310,9 @@ impl CaptureTask {
                         }
                         // client disconnected
                         ProtoEvent::Leave(_) => {
-                            log::info!("releasing capture: left remote client device region");
+                            if capture.active_pos().is_some() {
+                                log::info!("releasing capture: left remote client device region");
+                            }
                             self.release_capture(capture).await?;
                         },
                         _ => {}

@@ -128,6 +128,8 @@ pub struct InputCapture {
     id_map: HashMap<CaptureHandle, Position>,
     /// pending events
     pending: VecDeque<(CaptureHandle, CaptureEvent)>,
+    /// currently active capture (if any)
+    active: Option<Position>,
 }
 
 /// identifies the window that portal dialogs are attached to
@@ -155,6 +157,10 @@ impl InputCapture {
         }
     }
 
+    pub fn active_pos(&self) -> Option<Position> {
+        self.active
+    }
+
     /// destroy the client with the given id, if it exists
     pub async fn destroy(&mut self, id: CaptureHandle) -> Result<(), CaptureError> {
         let pos = self
@@ -177,6 +183,7 @@ impl InputCapture {
 
     /// release mouse
     pub async fn release(&mut self) -> Result<(), CaptureError> {
+        self.active.take();
         self.pressed_keys.clear();
         self.capture.release().await
     }
@@ -206,6 +213,7 @@ impl InputCapture {
     ) -> Result<Self, CaptureCreationError> {
         let capture = create(backend, window_identifier).await?;
         Ok(Self {
+            active: None,
             capture,
             id_map: Default::default(),
             pending: Default::default(),
@@ -259,6 +267,11 @@ impl Stream for InputCapture {
         // handle key presses
         if let CaptureEvent::Input(Event::Keyboard(KeyboardEvent::Key { key, state, .. })) = event {
             self.update_pressed_keys(key, state);
+        }
+
+        // note active capture
+        if let CaptureEvent::Begin = event {
+            self.active = Some(pos);
         }
 
         let len = self
