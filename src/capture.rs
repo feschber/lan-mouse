@@ -303,7 +303,9 @@ impl CaptureTask {
                     match event {
                         // connection acknowlegded => set state to Sending
                         ProtoEvent::Ack(_) => {
-                            log::info!("client {handle} acknowledged the connection!");
+                            if self.state != State::Sending {
+                                log::info!("client {handle} acknowledged the connection!");
+                            }
                             self.state = State::Sending;
                         }
                         // client disconnected
@@ -486,8 +488,10 @@ thread_local! {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum State {
+    /// waiting for connection
     #[default]
     WaitingForAck,
+    /// connected
     Sending,
 }
 
