@@ -278,7 +278,7 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
 impl Dispatch<WlKeyboard, ()> for State {
     fn event(
         state: &mut Self,
-        _: &WlKeyboard,
+        keyboard: &WlKeyboard,
         event: <WlKeyboard as wayland_client::Proxy>::Event,
         _: &(),
         _: &Connection,
@@ -286,6 +286,10 @@ impl Dispatch<WlKeyboard, ()> for State {
     ) {
         if let wl_keyboard::Event::Keymap { format, fd, size } = event {
             state.keymap = Some((u32::from(format), fd, size));
+            // The queue is not dispatched after startup. The compositor sends a new
+            // keymap fd whenever the active keymap changes, and unread ones count
+            // towards the user's limit of fds in flight (ETOOMANYREFS).
+            keyboard.release();
         }
     }
 }
