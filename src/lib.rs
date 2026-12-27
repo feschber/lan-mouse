@@ -13,3 +13,8 @@ mod listen;
 #[cfg(windows)]
 pub mod logging;
 pub mod service;
+#[cfg(all(feature = "tray", unix, not(target_os = "macos")))]
+mod tray;
+#[cfg(not(all(feature = "tray", unix, not(target_os = "macos"))))]
+#[path = "tray_stub.rs"]
+mod tray;
