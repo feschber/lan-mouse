@@ -487,7 +487,7 @@ The following sections detail the emulation and capture backends provided by lan
 - `x11`: Backend for X11 sessions.
 - `windows`: Backend for Windows.
 - `macos`: Backend for MacOS.
-- `uinput`: Creates a virtual keyboard and pointer through the kernel's `/dev/uinput`, which the compositor treats like real hardware, so its own key bindings (e.g. `Super+1` on niri, which does not run bindings for virtual-keyboard protocol input) work for remote input too. Never chosen automatically: enable it with `--emulation-backend uinput` (or `emulation_backend = "uinput"`); built by default (cargo feature `uinput_emulation`). Needs write access to `/dev/uinput` (see [below](#uinput-permissions)). Tested on niri and Hyprland; any Linux session should work, since the devices sit below the compositor.
+- `uinput`: Creates a virtual keyboard and pointer through the kernel's `/dev/uinput`, which the compositor treats like real hardware, so its own key bindings (e.g. `Super+1` on niri, which does not run bindings for virtual-keyboard protocol input) work for remote input too. Never chosen automatically: enable it with `--emulation-backend uinput` (or `emulation_backend = "uinput"`); built by default (cargo feature `uinput_emulation`). Every client gets its own devices, `lan-mouse keyboard <id>` and `lan-mouse pointer <id>`, where `<id>` is the first 16 hex digits of the client's certificate fingerprint (without colons), so they can be configured separately in the compositor. Needs write access to `/dev/uinput` (see [below](#uinput-permissions)). Tested on niri and Hyprland; any Linux session should work, since the devices sit below the compositor.
 
 #### uinput permissions
 
