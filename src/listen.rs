@@ -1,4 +1,5 @@
 use futures::{Stream, StreamExt};
+use input_emulation::EmulationHandle;
 use lan_mouse_proto::{MAX_EVENT_SIZE, ProtoEvent};
 use local_channel::mpsc::{Receiver, Sender, channel};
 use rustls::pki_types::CertificateDer;
@@ -38,9 +39,11 @@ pub(crate) enum ListenEvent {
     Msg {
         event: ProtoEvent,
         addr: SocketAddr,
+        handle: EmulationHandle,
     },
     Accept {
         addr: SocketAddr,
+        handle: EmulationHandle,
         fingerprint: String,
     },
     Rejected {
@@ -144,8 +147,9 @@ impl LanMouseListener {
                                 let certs = dtls_conn.connection_state().await.peer_certificates;
                                 let cert = certs.first().expect("cert");
                                 let fingerprint = crypto::generate_fingerprint(cert);
-                                listen_tx.send(ListenEvent::Accept { addr, fingerprint }).expect("channel closed");
-                                spawn_local(read_loop(conns_clone.clone(), addr, conn, listen_tx.clone()));
+                                let handle = emulation_handle(&fingerprint);
+                                listen_tx.send(ListenEvent::Accept { addr, handle, fingerprint }).expect("channel closed");
+                                spawn_local(read_loop(conns_clone.clone(), addr, handle, conn, listen_tx.clone()));
                             },
                             Err(e) => {
                                 if let Error::Std(ref e) = e {
@@ -255,9 +259,21 @@ impl Stream for LanMouseListener {
     }
 }
 
+/// The first 8 bytes of the peer's certificate fingerprint. Unlike its address,
+/// this identifies the peer across reconnects and restarts, so backends can
+/// expose it, e.g. in device names.
+fn emulation_handle(fingerprint: &str) -> EmulationHandle {
+    fingerprint
+        .chars()
+        .filter_map(|c| c.to_digit(16))
+        .take(16)
+        .fold(0, |handle, digit| handle << 4 | u64::from(digit))
+}
+
 async fn read_loop(
     conns: Rc<AsyncMutex<Vec<(SocketAddr, ArcConn)>>>,
     addr: SocketAddr,
+    handle: EmulationHandle,
     conn: ArcConn,
     dtls_tx: Sender<ListenEvent>,
 ) -> Result<(), Error> {
@@ -266,7 +282,11 @@ async fn read_loop(
     while conn.recv(&mut b).await.is_ok() {
         match b.try_into() {
             Ok(event) => dtls_tx
-                .send(ListenEvent::Msg { event, addr })
+                .send(ListenEvent::Msg {
+                    event,
+                    addr,
+                    handle,
+                })
                 .expect("channel closed"),
             Err(e) => {
                 // Skip the malformed/unknown datagram and keep
@@ -290,4 +310,16 @@ async fn read_loop(
         .expect("connection not found");
     conns.remove(index);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn emulation_handle_is_the_fingerprint_prefix() {
+        let fingerprint = crypto::generate_fingerprint(b"certificate");
+        let handle = format!("{:016x}", emulation_handle(&fingerprint));
+        assert!(fingerprint.replace(':', "").starts_with(&handle));
+    }
 }

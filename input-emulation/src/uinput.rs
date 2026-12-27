@@ -3,10 +3,16 @@
 //! keyboard protocols, its key bindings (workspace switching, closing windows)
 //! then run for the keys a client sends.
 //!
+//! The devices are named after the client's handle, so the compositor can be
+//! configured per client. They are kept when a client leaves: the kernel does not
+//! replay events to readers that open a device later, so recreating them on every
+//! entry would lose input until the compositor has picked them up.
+//!
 //! Needs write access to `/dev/uinput` (usually the `uinput` group). Chosen
 //! explicitly (`--emulation-backend uinput`), never by default.
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::io;
 
 use async_trait::async_trait;
@@ -44,14 +50,18 @@ pub(crate) struct UinputEmulation {
 
 impl UinputEmulation {
     pub(crate) fn new() -> Result<Self, UinputEmulationCreationError> {
-        // Fail at creation, not at the first event: without access the next
-        // backend (or the error) is chosen now.
-        std::fs::OpenOptions::new()
-            .write(true)
-            .open("/dev/uinput")
-            .map_err(UinputEmulationCreationError::Open)?;
+        // Fail at creation, not at the first event, if there is no access.
+        VirtualDevice::builder().map_err(UinputEmulationCreationError::Open)?;
         Ok(Self {
             devices: HashMap::new(),
+        })
+    }
+
+    /// The devices of a client, created if it does not have any yet.
+    fn devices(&mut self, handle: EmulationHandle) -> io::Result<&mut Devices> {
+        Ok(match self.devices.entry(handle) {
+            Entry::Occupied(e) => e.into_mut(),
+            Entry::Vacant(e) => e.insert(make_devices(handle)?),
         })
     }
 }
@@ -64,7 +74,7 @@ fn make_devices(handle: EmulationHandle) -> io::Result<Devices> {
         }
     }
     let keyboard = VirtualDevice::builder()?
-        .name(&format!("lan-mouse keyboard {handle}"))
+        .name(&format!("lan-mouse keyboard {handle:016x}"))
         .with_keys(&keys)?
         .build()?;
 
@@ -93,7 +103,7 @@ fn make_devices(handle: EmulationHandle) -> io::Result<Devices> {
         axes.insert(a);
     }
     let pointer = VirtualDevice::builder()?
-        .name(&format!("lan-mouse pointer {handle}"))
+        .name(&format!("lan-mouse pointer {handle:016x}"))
         .with_keys(&buttons)?
         .with_relative_axes(&axes)?
         .build()?;
@@ -190,9 +200,7 @@ impl Emulation for UinputEmulation {
         event: Event,
         handle: EmulationHandle,
     ) -> Result<(), EmulationError> {
-        let Some(d) = self.devices.get_mut(&handle) else {
-            return Ok(());
-        };
+        let d = self.devices(handle)?;
         if let Some((pointer, events)) = translate(event, &mut d.rest, &mut d.notch_rest) {
             let device = if pointer {
                 &mut d.pointer
@@ -205,20 +213,22 @@ impl Emulation for UinputEmulation {
     }
 
     async fn create(&mut self, handle: EmulationHandle) {
-        match make_devices(handle) {
-            Ok(d) => {
-                self.devices.insert(handle, d);
-            }
-            Err(e) => log::error!("uinput: could not make the devices for client {handle}: {e}"),
+        // `consume` tries again and reports the error.
+        if let Err(e) = self.devices(handle) {
+            log::error!("uinput: could not create the devices for client {handle:016x}: {e}");
         }
     }
 
     async fn destroy(&mut self, handle: EmulationHandle) {
-        // Dropping a VirtualDevice destroys it in the kernel.
-        self.devices.remove(&handle);
+        // The devices stay for the next entry, see the module documentation.
+        if let Some(d) = self.devices.get_mut(&handle) {
+            d.rest = (0.0, 0.0);
+            d.notch_rest = [0, 0];
+        }
     }
 
     async fn terminate(&mut self) {
+        // Dropping a VirtualDevice destroys it in the kernel.
         self.devices.clear();
     }
 }
