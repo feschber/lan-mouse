@@ -378,11 +378,13 @@ impl CaptureTask {
 
         // activated a new client
         if event == CaptureEvent::Begin && Some(handle) != self.active_client {
+            if self.state != State::WaitingForAck {
+                self.event_tx
+                    .send(ICaptureEvent::ClientEntered(handle))
+                    .expect("channel closed");
+            }
             self.state = State::WaitingForAck;
             self.active_client.replace(handle);
-            self.event_tx
-                .send(ICaptureEvent::ClientEntered(handle))
-                .expect("channel closed");
         }
 
         let opposite_pos = to_proto_pos(self.get_pos(handle).opposite());
@@ -417,7 +419,7 @@ impl CaptureTask {
     async fn release_capture_with(
         &mut self,
         capture: &mut InputCapture,
-        notify_peer: bool,
+        connected: bool,
     ) -> Result<(), CaptureError> {
         // If we have an active client, notify them we're leaving
         if let Some(handle) = self.active_client.take() {
@@ -425,10 +427,12 @@ impl CaptureTask {
             // the per-client leave_hook. Sent before the network
             // teardown below so we never race against the peer
             // disappearing.
-            self.event_tx
-                .send(ICaptureEvent::ClientLeft(handle))
-                .expect("channel closed");
-            if !notify_peer {
+            if connected {
+                self.event_tx
+                    .send(ICaptureEvent::ClientLeft(handle))
+                    .expect("channel closed");
+            }
+            if !connected {
                 capture.take_pressed_keys();
                 return capture.release().await;
             }
