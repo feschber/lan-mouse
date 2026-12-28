@@ -218,9 +218,10 @@ fn system_button_down_count() -> i64 {
 ///
 /// Mouse down, drag and up events of one click share an event number that
 /// increases with every click. Synthetic events default to 0, in which case
-/// macOS 27 no longer raises inactive windows when their content is clicked.
-/// The number must also exceed the ones already used by the system, or the
-/// first click is still ignored.
+/// the macOS 27.0 betas did not raise inactive windows when their content was
+/// clicked (no longer reproducible on 27.0.1). There, the number also had to
+/// exceed the ones already used by the system, or the first click was still
+/// ignored.
 /// See lan-mouse#464 and https://github.com/deskflow/deskflow/pull/9978
 fn next_mouse_event_number(previous: i64, system_count: i64) -> i64 {
     previous.max(system_count) + 1
@@ -549,8 +550,8 @@ impl Emulation for MacOSEmulation {
                                 return Ok(());
                             }
                         };
-                        // without the number of the button down event,
-                        // windows can not be dragged on macOS 27
+                        // must match the number of the button down event,
+                        // otherwise windows can not be dragged on macOS 27
                         if let Some((_, &event_number)) = dragged {
                             event.set_integer_value_field(
                                 EventField::MOUSE_EVENT_NUMBER,
