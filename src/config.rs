@@ -533,12 +533,10 @@ impl Config {
 
     /// set configured clients
     pub fn set_clients(&mut self, clients: Vec<ConfigClient>) {
-        if clients.is_empty() {
-            return;
-        }
         if self.config_toml.is_none() {
             self.config_toml = Some(Default::default());
         }
+        // an empty list has to be stored too, otherwise removed clients come back
         self.config_toml.as_mut().expect("config").clients =
             Some(clients.into_iter().map(|c| c.into()).collect::<Vec<_>>());
     }
@@ -651,5 +649,28 @@ mod tests {
             config.authorized_fingerprints(),
             HashMap::from([("bc:05:ab:7a".to_string(), "laptop".to_string())])
         );
+    }
+
+    #[test]
+    fn removing_the_last_client_is_saved() {
+        let config_toml = toml::from_str("[[clients]]\nhostname = \"iridium\"\n").unwrap();
+        let (_tx, watch_rx) = tokio::sync::mpsc::channel(1);
+        let mut config = Config {
+            args: Args::parse_from(["lan-mouse"]),
+            cert_path: PathBuf::new(),
+            config_path: PathBuf::new(),
+            config_dir: PathBuf::new(),
+            config_toml: Some(config_toml),
+            watcher: RecommendedWatcher::new(
+                |_: notify::Result<notify::Event>| {},
+                notify::Config::default(),
+            )
+            .unwrap(),
+            watch_rx,
+        };
+
+        config.set_clients(Vec::new());
+
+        assert!(config.clients().is_empty());
     }
 }
