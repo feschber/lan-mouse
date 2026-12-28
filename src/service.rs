@@ -296,10 +296,12 @@ impl Service {
                 self.save_config();
             }
             FrontendRequest::UpdateEnterHook(handle, enter_hook) => {
-                self.update_enter_hook(handle, enter_hook)
+                self.update_enter_hook(handle, enter_hook);
+                self.save_config();
             }
             FrontendRequest::UpdateLeaveHook(handle, leave_hook) => {
-                self.update_leave_hook(handle, leave_hook)
+                self.update_leave_hook(handle, leave_hook);
+                self.save_config();
             }
             FrontendRequest::SaveConfiguration => self.save_config(),
             FrontendRequest::WindowIdentifier(handle) => {
