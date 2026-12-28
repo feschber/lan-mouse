@@ -23,7 +23,7 @@ use webrtc_dtls::{
 };
 use webrtc_util::{Conn, Error, conn::Listener};
 
-use crate::crypto;
+use crate::{connect::recv_datagram, crypto};
 
 #[derive(Error, Debug)]
 pub enum ListenerCreationError {
@@ -277,10 +277,8 @@ async fn read_loop(
     conn: ArcConn,
     dtls_tx: Sender<ListenEvent>,
 ) -> Result<(), Error> {
-    let mut b = [0u8; MAX_EVENT_SIZE];
-
-    while conn.recv(&mut b).await.is_ok() {
-        match b.try_into() {
+    while let Ok(buf) = recv_datagram(&*conn).await {
+        match buf.try_into() {
             Ok(event) => dtls_tx
                 .send(ListenEvent::Msg {
                     event,

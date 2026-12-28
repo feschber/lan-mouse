@@ -268,6 +268,18 @@ async fn ping_pong(
     }
 }
 
+/// Receives one datagram, padded with zeros.
+///
+/// Older peers may send shorter events than we expect. The buffer must not be
+/// reused, or the missing bytes are taken from the previous datagram.
+pub(crate) async fn recv_datagram(
+    conn: &(dyn Conn + Send + Sync),
+) -> Result<[u8; MAX_EVENT_SIZE], webrtc_util::Error> {
+    let mut buf = [0u8; MAX_EVENT_SIZE];
+    conn.recv(&mut buf).await?;
+    Ok(buf)
+}
+
 async fn receive_loop(
     client_manager: ClientManager,
     handle: ClientHandle,
@@ -277,9 +289,8 @@ async fn receive_loop(
     tx: Sender<(ClientHandle, ProtoEvent)>,
     ping_response: Rc<RefCell<HashSet<ConnectionKey>>>,
 ) {
-    let mut buf = [0u8; MAX_EVENT_SIZE];
     let mut sent_hello = false;
-    while conn.recv(&mut buf).await.is_ok() {
+    while let Ok(buf) = recv_datagram(&*conn).await {
         match buf.try_into() {
             Ok(event) => {
                 log::trace!("{addr} <==<==<== {event}");
@@ -411,6 +422,30 @@ mod tests {
                 return handle;
             }
         }
+    }
+
+    #[tokio::test]
+    async fn short_datagram_is_padded_with_zeros() {
+        run(async {
+            let sender = UdpSocket::bind((LOCALHOST, 0)).await.unwrap();
+            let receiver = UdpSocket::bind((LOCALHOST, 0)).await.unwrap();
+            sender
+                .connect(receiver.local_addr().unwrap())
+                .await
+                .unwrap();
+            receiver
+                .connect(sender.local_addr().unwrap())
+                .await
+                .unwrap();
+
+            for datagram in [&[0xff; MAX_EVENT_SIZE][..], &[1, 2]] {
+                sender.send(datagram).await.unwrap();
+                let mut expected = [0; MAX_EVENT_SIZE];
+                expected[..datagram.len()].copy_from_slice(datagram);
+                assert_eq!(recv_datagram(&receiver).await.unwrap(), expected);
+            }
+        })
+        .await;
     }
 
     #[tokio::test]
