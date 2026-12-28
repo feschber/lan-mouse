@@ -1,7 +1,7 @@
 use crate::capture_test::TestCaptureArgs;
 use crate::emulation_test::TestEmulationArgs;
 use clap::{Parser, Subcommand, ValueEnum};
-use notify::event::ModifyKind;
+use notify::event::{ModifyKind, RenameMode};
 use notify::{EventKind, RecommendedWatcher, Watcher};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -445,11 +445,13 @@ impl Config {
         loop {
             let event = self.watch_rx.recv().await.expect("channel closed");
             let event = event.expect("filesystem event");
+            // `Name` is a new file renamed over the config, as many editors save it
             if event.paths.contains(&self.config_path)
                 && matches!(
                     event.kind,
                     EventKind::Create(_)
                         | EventKind::Modify(ModifyKind::Data(_))
+                        | EventKind::Modify(ModifyKind::Name(RenameMode::To | RenameMode::Any))
                         | EventKind::Remove(_)
                 )
                 && self.read_from_disk()?
@@ -627,6 +629,45 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn config_is_reloaded_when_replaced_by_rename() {
+        let dir = env::temp_dir().join(format!("lan-mouse-reload-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join(CONFIG_FILE_NAME);
+        let new_path = dir.join("config.toml.new");
+        fs::write(&config_path, "port = 4242\n").unwrap();
+        fs::write(&new_path, "port = 4243\n").unwrap();
+
+        let (tx, watch_rx) = tokio::sync::mpsc::channel(16);
+        let watcher = RecommendedWatcher::new(
+            move |res| {
+                let _ = tx.blocking_send(res);
+            },
+            notify::Config::default(),
+        )
+        .unwrap();
+        let mut config = Config {
+            args: Args::parse_from(["lan-mouse"]),
+            cert_path: PathBuf::new(),
+            config_path: config_path.clone(),
+            config_dir: dir.clone(),
+            config_toml: Some(toml::from_str("port = 4242\n").unwrap()),
+            watcher,
+            watch_rx,
+        };
+        config.watch().unwrap();
+
+        fs::rename(&new_path, &config_path).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), config.changed())
+            .await
+            .expect("config not reloaded")
+            .unwrap();
+
+        assert_eq!(config.port(), 4243);
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn authorized_fingerprints_ignore_case() {
