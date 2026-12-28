@@ -730,9 +730,24 @@ impl Service {
     }
 }
 
-#[derive(Default)]
+/// how long later hooks wait for a hook to exit
+const HOOK_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Runs hooks one after the other, in the order they were spawned.
 struct HookCommands {
     last: Option<tokio::task::JoinHandle<()>>,
+    /// A hook that takes longer keeps running, but does not hold up later hooks:
+    /// a leave hook may be what stops the program started by an enter hook.
+    timeout: Duration,
+}
+
+impl Default for HookCommands {
+    fn default() -> Self {
+        Self {
+            last: None,
+            timeout: HOOK_TIMEOUT,
+        }
+    }
 }
 
 impl HookCommands {
@@ -740,6 +755,7 @@ impl HookCommands {
         // Capture the predecessor before spawning so execution follows event order,
         // including leave/enter transitions between different clients.
         let previous = self.last.take();
+        let timeout = self.timeout;
         self.last = Some(tokio::task::spawn_local(async move {
             if let Some(previous) = previous {
                 if let Err(e) = previous.await {
@@ -761,17 +777,36 @@ impl HookCommands {
                     return;
                 }
             };
-            match child.wait().await {
-                Ok(s) => {
-                    if s.success() {
-                        log::info!("{kind} hook for client {handle} ({cmd}) exited successfully");
-                    } else {
-                        log::warn!("{kind} hook for client {handle} ({cmd}) exited with {s}");
-                    }
+            match tokio::time::timeout(timeout, child.wait()).await {
+                Ok(status) => log_hook_exit(handle, kind, &cmd, status),
+                Err(_) => {
+                    log::warn!(
+                        "{kind} hook for client {handle} ({cmd}) is still running after {timeout:?}, \
+                         no longer waiting for it. Add `&` to the command if it is meant to keep running."
+                    );
+                    // still log its exit
+                    tokio::task::spawn_local(async move {
+                        let status = child.wait().await;
+                        log_hook_exit(handle, kind, &cmd, status);
+                    });
                 }
-                Err(e) => log::warn!("{kind} hook for client {handle} ({cmd}): {e}"),
             }
         }));
+    }
+}
+
+fn log_hook_exit(
+    handle: ClientHandle,
+    kind: HookKind,
+    cmd: &str,
+    status: io::Result<std::process::ExitStatus>,
+) {
+    match status {
+        Ok(s) if s.success() => {
+            log::info!("{kind} hook for client {handle} ({cmd}) exited successfully")
+        }
+        Ok(s) => log::warn!("{kind} hook for client {handle} ({cmd}) exited with {s}"),
+        Err(e) => log::warn!("{kind} hook for client {handle} ({cmd}): {e}"),
     }
 }
 
@@ -798,6 +833,16 @@ mod hook_tests {
         path::PathBuf,
         sync::atomic::{AtomicUsize, Ordering},
     };
+
+    fn hook_commands(timeout: Duration) -> HookCommands {
+        HookCommands {
+            last: None,
+            timeout,
+        }
+    }
+
+    /// long enough to never be reached, even on a busy machine
+    const NO_TIMEOUT: Duration = Duration::from_secs(60);
 
     struct Output(PathBuf);
 
@@ -833,7 +878,7 @@ mod hook_tests {
         tokio::task::LocalSet::new()
             .run_until(async {
                 let output = Output::new();
-                let mut hooks = HookCommands::default();
+                let mut hooks = hook_commands(NO_TIMEOUT);
                 hooks.spawn(
                     0,
                     HookKind::Enter,
@@ -851,13 +896,42 @@ mod hook_tests {
         tokio::task::LocalSet::new()
             .run_until(async {
                 let output = Output::new();
-                let mut hooks = HookCommands::default();
+                let mut hooks = hook_commands(NO_TIMEOUT);
                 hooks.spawn(0, HookKind::Enter, "exit 1".into());
-                hooks.spawn(0, HookKind::Leave, output.command("printf leave0"));
+                hooks.spawn(
+                    0,
+                    HookKind::Leave,
+                    output.command("sleep 0.2; printf leave0"),
+                );
                 hooks.spawn(1, HookKind::Enter, output.command("printf enter1"));
                 hooks.spawn(1, HookKind::Leave, output.command("printf leave1"));
                 hooks.last.take().unwrap().await.unwrap();
                 assert_eq!(output.read(), "leave0enter1leave1");
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn long_running_hook_does_not_block_later_hooks() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let output = Output::new();
+                let dir = output.0.display();
+                let mut hooks = hook_commands(Duration::from_millis(50));
+                // only exits once the leave hook ran (or the test is over)
+                hooks.spawn(
+                    0,
+                    HookKind::Enter,
+                    format!("while [ -d '{dir}' ] && [ ! -e '{dir}/events' ]; do sleep 0.05; done"),
+                );
+                hooks.spawn(0, HookKind::Leave, output.command("printf leave"));
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    while !output.0.join("events").exists() {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .expect("leave hook did not run");
             })
             .await;
     }
