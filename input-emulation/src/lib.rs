@@ -8,7 +8,7 @@ use std::{
 use input_event::{Event, KeyboardEvent, PointerEvent};
 
 pub use self::error::{EmulationCreationError, EmulationError, InputEmulationError};
-pub use self::proxy::{EmulationProxy, EmulationProxyEvent};
+pub use self::proxy::{EmulationProxyEvent, InputEmulationProxy};
 
 #[cfg(windows)]
 mod windows;
