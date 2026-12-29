@@ -1,6 +1,9 @@
 use futures::{Stream, StreamExt};
 use input_emulation::EmulationHandle;
-use lan_mouse_proto::{MAX_EVENT_SIZE, ProtoEvent};
+use lan_mouse_proto::{
+    MAX_EVENT_SIZE, ProtoEvent,
+    reliable::{Inbox, MAX_PACKET_SIZE},
+};
 use local_channel::mpsc::{Receiver, Sender, channel};
 use rustls::pki_types::CertificateDer;
 use std::{
@@ -277,15 +280,31 @@ async fn read_loop(
     conn: ArcConn,
     dtls_tx: Sender<ListenEvent>,
 ) -> Result<(), Error> {
-    while let Ok(buf) = recv_datagram(&*conn).await {
-        match buf.try_into() {
-            Ok(event) => dtls_tx
-                .send(ListenEvent::Msg {
-                    event,
-                    addr,
-                    handle,
-                })
-                .expect("channel closed"),
+    let forward = |event| {
+        dtls_tx
+            .send(ListenEvent::Msg {
+                event,
+                addr,
+                handle,
+            })
+            .expect("channel closed")
+    };
+    let mut inbox = Inbox::default();
+    while let Ok((buf, len)) = recv_datagram::<MAX_PACKET_SIZE>(&*conn).await {
+        if let Some(events) = inbox.receive(&buf[..len]) {
+            events.into_iter().for_each(forward);
+            let _ = conn.send(&inbox.acknowledgement()).await;
+            continue;
+        }
+        let event: &[u8; MAX_EVENT_SIZE] = buf.first_chunk().expect("larger than an event");
+        match (*event).try_into() {
+            Ok(event) => {
+                if event == ProtoEvent::Ping {
+                    // let the peer know that we understand its `Outbox`
+                    let _ = conn.send(&inbox.acknowledgement()).await;
+                }
+                forward(event)
+            }
             Err(e) => {
                 // Skip the malformed/unknown datagram and keep
                 // listening. Each DTLS recv returns one full

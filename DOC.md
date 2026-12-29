@@ -31,6 +31,13 @@ to the correct client.
 The receiver receives events over the network and deserializes them into
 the standardized event format.
 
+### Packet loss
+Events are sent via UDP (DTLS), so they may get lost. Lost motion and scrolling leave
+nothing in the wrong state and are not repeated. Keys, buttons, `Enter` and `Leave` are
+numbered and repeated until the receiver acknowledges them, unless it runs an older
+version (see `lan-mouse-proto/src/reliable.rs`). Later events are not held back while an
+earlier one is missing, as each packet contains the unacknowledged ones as well.
+
 ### Dispatcher
 The dispatcher component takes events from the event receiver and passes them
 to the correct backend corresponding to the type of client.

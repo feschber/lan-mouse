@@ -1,10 +1,10 @@
 use crate::client::ClientManager;
 use crate::config::local_commit;
 use lan_mouse_ipc::{ClientHandle, DEFAULT_PORT};
-use lan_mouse_proto::{MAX_EVENT_SIZE, ProtoEvent};
+use lan_mouse_proto::{MAX_EVENT_SIZE, ProtoEvent, reliable::Outbox};
 use local_channel::mpsc::{Receiver, Sender, channel};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
     io,
     net::SocketAddr,
@@ -42,6 +42,8 @@ pub(crate) enum LanMouseConnectionError {
 }
 
 const DEFAULT_CONNECTION_TIMEOUT: Duration = Duration::from_secs(5);
+/// Longer than a usual round trip, but too short to notice that a key was late.
+const RESEND_INTERVAL: Duration = Duration::from_millis(30);
 
 async fn connect(
     addr: SocketAddr,
@@ -96,7 +98,15 @@ async fn connect_any(
 /// sides. Each has its own connection, as replies are attributed to the client
 /// that owns the connection they arrive on.
 type ConnectionKey = (ClientHandle, SocketAddr);
-type Connections = HashMap<ConnectionKey, Arc<dyn Conn + Send + Sync>>;
+type Connections = HashMap<ConnectionKey, Connection>;
+
+#[derive(Clone)]
+struct Connection {
+    conn: Arc<dyn Conn + Send + Sync>,
+    outbox: Rc<RefCell<Outbox>>,
+    /// whether `resend` is running
+    resending: Rc<Cell<bool>>,
+}
 
 pub(crate) struct LanMouseConnection {
     cert: Certificate,
@@ -138,14 +148,20 @@ impl LanMouseConnection {
                 let conns = self.conns.lock().await;
                 conns.get(&(handle, addr)).cloned()
             };
-            if let Some(conn) = conn {
+            if let Some(connection) = conn {
                 if !self.client_manager.alive(handle) {
                     return Err(LanMouseConnectionError::TargetEmulationDisabled);
                 }
-                match conn.send(buf).await {
+                let packet = connection.outbox.borrow_mut().push(event);
+                if packet.is_some() && !connection.resending.replace(true) {
+                    spawn_local(resend(connection.clone()));
+                }
+                match connection.conn.send(packet.as_deref().unwrap_or(buf)).await {
                     Ok(_) => {}
                     Err(e) => {
                         log::warn!("client {handle} failed to send: {e}");
+                        // the next connection must not compete with repeated events
+                        connection.outbox.take();
                         disconnect(&self.client_manager, handle, addr, &self.conns).await;
                     }
                 }
@@ -201,7 +217,15 @@ async fn connect_to_handle(
         };
         log::info!("client ({handle}) connected @ {addr}");
         client_manager.set_active_addr(handle, Some(addr));
-        conns.lock().await.insert((handle, addr), conn.clone());
+        let connection = Connection {
+            conn: conn.clone(),
+            outbox: Default::default(),
+            resending: Default::default(),
+        };
+        conns
+            .lock()
+            .await
+            .insert((handle, addr), connection.clone());
         connecting.lock().await.remove(&handle);
 
         // Do not initiate Hello from the connect side: v0.11.0 listeners break
@@ -213,7 +237,7 @@ async fn connect_to_handle(
         spawn_local(ping_pong(
             client_manager.clone(),
             (handle, addr),
-            conn.clone(),
+            conn,
             ping_response.clone(),
         ));
 
@@ -222,7 +246,7 @@ async fn connect_to_handle(
             client_manager,
             handle,
             addr,
-            conn,
+            connection,
             conns,
             tx,
             ping_response.clone(),
@@ -231,6 +255,19 @@ async fn connect_to_handle(
     }
     connecting.lock().await.remove(&handle);
     Err(LanMouseConnectionError::NotConnected)
+}
+
+/// Repeats events until the peer has them all.
+async fn resend(connection: Connection) {
+    loop {
+        tokio::time::sleep(RESEND_INTERVAL).await;
+        let Some(packet) = connection.outbox.borrow().unacknowledged() else {
+            break;
+        };
+        // `ping_pong` notices if the connection failed for good
+        let _ = connection.conn.send(&packet).await;
+    }
+    connection.resending.set(false);
 }
 
 async fn ping_pong(
@@ -268,29 +305,32 @@ async fn ping_pong(
     }
 }
 
-/// Receives one datagram, padded with zeros.
+/// Receives one datagram, padded with zeros, and its length.
 ///
 /// Older peers may send shorter events than we expect. The buffer must not be
 /// reused, or the missing bytes are taken from the previous datagram.
-pub(crate) async fn recv_datagram(
+pub(crate) async fn recv_datagram<const SIZE: usize>(
     conn: &(dyn Conn + Send + Sync),
-) -> Result<[u8; MAX_EVENT_SIZE], webrtc_util::Error> {
-    let mut buf = [0u8; MAX_EVENT_SIZE];
-    conn.recv(&mut buf).await?;
-    Ok(buf)
+) -> Result<([u8; SIZE], usize), webrtc_util::Error> {
+    let mut buf = [0u8; SIZE];
+    let len = conn.recv(&mut buf).await?;
+    Ok((buf, len))
 }
 
 async fn receive_loop(
     client_manager: ClientManager,
     handle: ClientHandle,
     addr: SocketAddr,
-    conn: Arc<dyn Conn + Send + Sync>,
+    Connection { conn, outbox, .. }: Connection,
     conns: Rc<Mutex<Connections>>,
     tx: Sender<(ClientHandle, ProtoEvent)>,
     ping_response: Rc<RefCell<HashSet<ConnectionKey>>>,
 ) {
     let mut sent_hello = false;
-    while let Ok(buf) = recv_datagram(&*conn).await {
+    while let Ok((buf, len)) = recv_datagram::<MAX_EVENT_SIZE>(&*conn).await {
+        if outbox.borrow_mut().acknowledge(&buf[..len]) {
+            continue;
+        }
         match buf.try_into() {
             Ok(event) => {
                 log::trace!("{addr} <==<==<== {event}");
@@ -324,6 +364,8 @@ async fn receive_loop(
         }
     }
     log::warn!("recv error");
+    // nothing left to repeat
+    outbox.take();
     disconnect(&client_manager, handle, addr, &conns).await;
 }
 
@@ -349,6 +391,7 @@ mod tests {
         listen::{LanMouseListener, ListenEvent},
     };
     use futures::StreamExt;
+    use input_event::{Event, KeyboardEvent};
     use lan_mouse_proto::Position;
     use std::{
         future::Future,
@@ -376,18 +419,28 @@ mod tests {
         }
     }
 
-    /// Starts a device that accepts `cert` and returns the port it listens on.
-    async fn start_device(cert: &Certificate) -> u16 {
+    /// Accepts `cert`. Also returns the port it listens on.
+    async fn listen(cert: &Certificate) -> (u16, LanMouseListener) {
         let fingerprint = crypto::certificate_fingerprint(cert);
         let authorized = HashMap::from([(fingerprint, "test".to_owned())]);
-        let port = std::net::UdpSocket::bind((LOCALHOST, 0))
-            .and_then(|s| s.local_addr())
-            .unwrap()
-            .port();
-        let listener =
-            LanMouseListener::new(port, certificate(), Arc::new(RwLock::new(authorized)))
-                .await
-                .unwrap();
+        let authorized = Arc::new(RwLock::new(authorized));
+        loop {
+            let port = std::net::UdpSocket::bind((LOCALHOST, 0))
+                .and_then(|s| s.local_addr())
+                .unwrap()
+                .port();
+            // another test may have taken the port in the meantime
+            if let Ok(listener) =
+                LanMouseListener::new(port, certificate(), authorized.clone()).await
+            {
+                return (port, listener);
+            }
+        }
+    }
+
+    /// Starts a device that accepts `cert` and returns the port it listens on.
+    async fn start_device(cert: &Certificate) -> u16 {
+        let (port, listener) = listen(cert).await;
         spawn_local(run_device(listener));
         port
     }
@@ -442,7 +495,8 @@ mod tests {
                 sender.send(datagram).await.unwrap();
                 let mut expected = [0; MAX_EVENT_SIZE];
                 expected[..datagram.len()].copy_from_slice(datagram);
-                assert_eq!(recv_datagram(&receiver).await.unwrap(), expected);
+                let received = recv_datagram(&receiver).await.unwrap();
+                assert_eq!(received, (expected, datagram.len()));
             }
         })
         .await;
@@ -489,6 +543,144 @@ mod tests {
             // the connection of the removed client is closed
             let conns = connection.conns.lock().await;
             assert_eq!(conns.keys().collect::<Vec<_>>(), [&(new, addr)]);
+        })
+        .await;
+    }
+
+    /// A listener that answers pings and forwards all other events, a network to
+    /// reach it by and a connection to it.
+    async fn connected() -> (
+        Network,
+        Receiver<ProtoEvent>,
+        LanMouseConnection,
+        ClientHandle,
+    ) {
+        let cert = certificate();
+        let (port, mut listener) = listen(&cert).await;
+        let network = Network::default();
+        let port = network.start(port).await;
+        let (tx, received) = channel();
+        spawn_local(async move {
+            while let Some(event) = listener.next().await {
+                if let ListenEvent::Msg { event, addr, .. } = event {
+                    match event {
+                        ProtoEvent::Ping => listener.reply(addr, ProtoEvent::Pong(true)).await,
+                        ProtoEvent::Enter(_) => {}
+                        _ => tx.send(event).unwrap(),
+                    }
+                }
+            }
+        });
+        let clients = ClientManager::default();
+        let handle = add_client(&clients, port);
+        let connection = LanMouseConnection::new(cert, clients);
+        enter(&connection, handle).await;
+        // the first ping is answered
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        (network, received, connection, handle)
+    }
+
+    /// Forwards datagrams between a client and a device.
+    #[derive(Clone, Default)]
+    struct Network {
+        /// how many of ten datagrams get lost
+        lost: Rc<Cell<u32>>,
+        /// number of datagrams sent by the client
+        sent: Rc<Cell<u32>>,
+    }
+
+    impl Network {
+        /// Returns the port that leads to `port`.
+        async fn start(&self, port: u16) -> u16 {
+            let outside = UdpSocket::bind((LOCALHOST, 0)).await.unwrap();
+            let inside = UdpSocket::bind((LOCALHOST, 0)).await.unwrap();
+            inside.connect((LOCALHOST, port)).await.unwrap();
+            let outside_port = outside.local_addr().unwrap().port();
+            let network = self.clone();
+            spawn_local(async move {
+                let (mut a, mut b) = ([0; 2048], [0; 2048]);
+                let mut client = None;
+                for i in 0u32.. {
+                    let lost = || (i.wrapping_mul(2_654_435_761) >> 16) % 10 < network.lost.get();
+                    tokio::select! {
+                        Ok((len, addr)) = outside.recv_from(&mut a) => {
+                            client = Some(addr);
+                            network.sent.set(network.sent.get() + 1);
+                            if !lost() {
+                                let _ = inside.send(&a[..len]).await;
+                            }
+                        }
+                        Ok(len) = inside.recv(&mut b) => {
+                            if let (false, Some(addr)) = (lost(), client) {
+                                let _ = outside.send_to(&b[..len], addr).await;
+                            }
+                        }
+                    }
+                }
+            });
+            outside_port
+        }
+    }
+
+    fn key(time: u32) -> ProtoEvent {
+        ProtoEvent::Input(Event::Keyboard(KeyboardEvent::Key {
+            time,
+            key: 30,
+            state: (time % 2) as u8,
+        }))
+    }
+
+    #[tokio::test]
+    async fn keys_arrive_once_and_in_order_despite_packet_loss() {
+        run(async {
+            let (network, mut received, connection, handle) = connected().await;
+            network.lost.set(3);
+            for i in 0..100 {
+                connection.send(key(i), handle).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            for i in 0..100 {
+                let next = timeout(Duration::from_secs(1), received.recv()).await;
+                assert_eq!(next.expect("event was lost"), Some(key(i)));
+            }
+            // nothing arrives twice
+            let next = timeout(Duration::from_millis(200), received.recv()).await;
+            assert!(next.is_err());
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn key_is_repeated_without_a_next_one() {
+        run(async {
+            let (network, mut received, connection, handle) = connected().await;
+            network.lost.set(10);
+            connection.send(key(0), handle).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            network.lost.set(0);
+            let next = timeout(Duration::from_millis(200), received.recv()).await;
+            assert_eq!(next.expect("event was lost"), Some(key(0)));
+        })
+        .await;
+    }
+
+    /// A held key must not start more and more repetitions.
+    #[tokio::test]
+    async fn events_are_repeated_by_a_single_task() {
+        run(async {
+            let (network, _received, connection, handle) = connected().await;
+            // each is acknowledged before the next one
+            for i in 0..20 {
+                connection.send(key(i), handle).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            network.lost.set(10);
+            connection.send(key(20), handle).await.unwrap();
+            let before = network.sent.get();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            // ten repetitions and a ping
+            let sent = network.sent.get() - before;
+            assert!(sent < 20, "{sent} datagrams");
         })
         .await;
     }
