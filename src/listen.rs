@@ -279,13 +279,16 @@ async fn read_loop(
 ) -> Result<(), Error> {
     while let Ok(buf) = recv_datagram(&*conn).await {
         match buf.try_into() {
-            Ok(event) => dtls_tx
-                .send(ListenEvent::Msg {
+            Ok(event) => {
+                let msg = ListenEvent::Msg {
                     event,
                     addr,
                     handle,
-                })
-                .expect("channel closed"),
+                };
+                if dtls_tx.send(msg).is_err() {
+                    break; // the listener was terminated
+                }
+            }
             Err(e) => {
                 // Skip the malformed/unknown datagram and keep
                 // listening. Each DTLS recv returns one full
@@ -313,6 +316,26 @@ async fn read_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::net::UdpSocket;
+
+    #[tokio::test]
+    async fn events_received_while_exiting_are_ignored() {
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = peer.local_addr().unwrap();
+        socket.connect(addr).await.unwrap();
+        peer.connect(socket.local_addr().unwrap()).await.unwrap();
+        let (event, len): ([u8; MAX_EVENT_SIZE], usize) = ProtoEvent::Ping.into();
+        peer.send(&event[..len]).await.unwrap();
+
+        let conn: ArcConn = socket;
+        let conns = Rc::new(AsyncMutex::new(vec![(addr, conn.clone())]));
+        let (tx, _) = channel();
+        tokio::time::timeout(Duration::from_secs(1), read_loop(conns, addr, 0, conn, tx))
+            .await
+            .expect("stops at the first event")
+            .unwrap();
+    }
 
     #[test]
     fn emulation_handle_is_the_fingerprint_prefix() {
