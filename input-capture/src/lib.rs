@@ -1,7 +1,6 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     fmt::Display,
-    mem::swap,
     sync::{Arc, Mutex},
     task::{Poll, ready},
 };
@@ -13,8 +12,10 @@ use futures_core::Stream;
 use input_event::{Event, KeyboardEvent, scancode};
 
 pub use error::{CaptureCreationError, CaptureError, InputCaptureError};
+pub use proxy::{CaptureProxyEvent, InputCaptureProxy};
 
 pub mod error;
+mod proxy;
 
 #[cfg(libei)]
 mod libei;
@@ -171,6 +172,7 @@ impl InputCapture {
         log::debug!("destroying capture {id} @ {pos}");
         let remaining = self.position_map.get_mut(&pos).expect("id vector");
         remaining.retain(|&i| i != id);
+        self.pending.retain(|&(i, _)| i != id);
 
         log::debug!("remaining ids @ {pos}: {remaining:?}");
         if remaining.is_empty() {
@@ -185,6 +187,7 @@ impl InputCapture {
     pub async fn release(&mut self) -> Result<(), CaptureError> {
         self.active.take();
         self.pressed_keys.clear();
+        self.pending.clear();
         self.capture.release().await
     }
 
@@ -249,58 +252,40 @@ impl Stream for InputCapture {
             return Poll::Ready(Some(Ok(e)));
         }
 
-        // ready
-        let event = ready!(self.capture.poll_next_unpin(cx));
+        loop {
+            // ready
+            let event = ready!(self.capture.poll_next_unpin(cx));
 
-        // stream closed
-        let event = match event {
-            Some(e) => e,
-            None => return Poll::Ready(None),
-        };
+            // stream closed
+            let event = match event {
+                Some(e) => e,
+                None => return Poll::Ready(None),
+            };
 
-        // error occurred
-        let (pos, event) = match event {
-            Ok(e) => e,
-            Err(e) => return Poll::Ready(Some(Err(e))),
-        };
+            // error occurred
+            let (pos, event) = match event {
+                Ok(e) => e,
+                Err(e) => return Poll::Ready(Some(Err(e))),
+            };
 
-        // handle key presses
-        if let CaptureEvent::Input(Event::Keyboard(KeyboardEvent::Key { key, state, .. })) = event {
-            self.update_pressed_keys(key, state);
-        }
-
-        // note active capture
-        if let CaptureEvent::Begin = event {
-            self.active = Some(pos);
-        }
-
-        let len = self
-            .position_map
-            .get(&pos)
-            .map(|ids| ids.len())
-            .unwrap_or(0);
-
-        match len {
-            0 => {
-                // the backend was ready, so it did not register the waker
-                cx.waker().wake_by_ref();
-                Poll::Pending
-            }
-            1 => Poll::Ready(Some(Ok((
-                self.position_map.get(&pos).expect("no id")[0],
-                event,
-            )))),
-            _ => {
-                let mut position_map = HashMap::new();
-                swap(&mut self.position_map, &mut position_map);
-                {
-                    for &id in position_map.get(&pos).expect("position") {
-                        self.pending.push_back((id, event));
-                    }
+            match event {
+                // note active capture
+                CaptureEvent::Begin => self.active = Some(pos),
+                // backends may still have queued events when the capture is released
+                CaptureEvent::Input(_) if self.active != Some(pos) => continue,
+                // handle key presses
+                CaptureEvent::Input(Event::Keyboard(KeyboardEvent::Key { key, state, .. })) => {
+                    self.update_pressed_keys(key, state)
                 }
-                swap(&mut self.position_map, &mut position_map);
+                CaptureEvent::Input(_) => {}
+            }
 
-                Poll::Ready(Some(Ok(self.pending.pop_front().expect("event"))))
+            // every capture at this position receives the event
+            let this = &mut *self;
+            let ids = this.position_map.get(&pos).into_iter().flatten();
+            this.pending.extend(ids.map(|&id| (id, event)));
+            if let Some(e) = this.pending.pop_front() {
+                return Poll::Ready(Some(Ok(e)));
             }
         }
     }
