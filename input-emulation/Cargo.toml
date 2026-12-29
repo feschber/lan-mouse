@@ -33,6 +33,8 @@ tokio = { version = "1.32.0", features = [
     "time"
 ] }
 once_cell = "1.19.0"
+local-channel = "0.1.5"
+tokio-util = "0.7.11"
 
 [target.'cfg(all(unix, not(target_os="macos")))'.dependencies]
 bitflags = "2.6.0"

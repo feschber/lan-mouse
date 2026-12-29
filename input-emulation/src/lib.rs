@@ -8,6 +8,7 @@ use std::{
 use input_event::{Event, KeyboardEvent, PointerEvent};
 
 pub use self::error::{EmulationCreationError, EmulationError, InputEmulationError};
+pub use self::proxy::{EmulationProxy, EmulationProxyEvent};
 
 #[cfg(windows)]
 mod windows;
@@ -33,6 +34,7 @@ mod macos;
 /// fallback input emulation (logs events)
 mod dummy;
 mod error;
+mod proxy;
 
 /// accumulates high-resolution scroll deltas into whole steps
 #[cfg(any(rdp, x11, uinput, target_os = "macos"))]
