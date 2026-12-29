@@ -313,7 +313,11 @@ async fn receive_loop(
                             }
                         }
                     }
-                    event => tx.send((handle, event)).expect("channel closed"),
+                    event => {
+                        if tx.send((handle, event)).is_err() {
+                            return; // the connection was dropped, we are exiting
+                        }
+                    }
                 }
             }
             // Skip undecodable datagrams without dropping the
@@ -444,6 +448,26 @@ mod tests {
                 expected[..datagram.len()].copy_from_slice(datagram);
                 assert_eq!(recv_datagram(&receiver).await.unwrap(), expected);
             }
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn events_received_while_exiting_are_ignored() {
+        run(async {
+            let socket = Arc::new(UdpSocket::bind((LOCALHOST, 0)).await.unwrap());
+            let peer = UdpSocket::bind((LOCALHOST, 0)).await.unwrap();
+            let addr = peer.local_addr().unwrap();
+            socket.connect(addr).await.unwrap();
+            peer.connect(socket.local_addr().unwrap()).await.unwrap();
+            let (event, len): ([u8; MAX_EVENT_SIZE], usize) = ProtoEvent::Ack(0).into();
+            peer.send(&event[..len]).await.unwrap();
+
+            let (tx, _) = channel();
+            let clients = ClientManager::default();
+            let handle = clients.add_client();
+            let (conns, pings) = Default::default();
+            receive_loop(clients, handle, addr, socket, conns, tx, pings).await;
         })
         .await;
     }
