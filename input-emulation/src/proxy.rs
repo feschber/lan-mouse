@@ -24,12 +24,12 @@ pub enum EmulationProxyEvent {
 /// the user denied the request or the backend failed.
 ///
 /// Input is discarded while emulation is disabled. Errors disable the
-/// emulation until [`EmulationProxy::reenable`] is called.
+/// emulation until [`InputEmulationProxy::reenable`] is called.
 ///
 /// The emulation runs in its own task, so that a slow backend does not block
 /// the caller. Must be created within a [`tokio::task::LocalSet`].
-pub struct EmulationProxy {
-    /// updated by [`EmulationProxy::event`]
+pub struct InputEmulationProxy {
+    /// updated by [`InputEmulationProxy::event`]
     enabled: bool,
     exit_requested: Rc<Cell<bool>>,
     request_tx: Sender<ProxyRequest>,
@@ -45,7 +45,7 @@ enum ProxyRequest {
     Reenable,
 }
 
-impl EmulationProxy {
+impl InputEmulationProxy {
     /// Creates a new proxy and requests input emulation,
     /// once `notify_startup` is cancelled (immediately if it is `None`).
     pub fn new(
@@ -83,7 +83,7 @@ impl EmulationProxy {
     }
 
     /// whether input emulation is currently available,
-    /// according to the last [`EmulationProxy::event`]
+    /// according to the last [`InputEmulationProxy::event`]
     pub fn is_enabled(&self) -> bool {
         self.enabled
     }
@@ -282,7 +282,7 @@ mod tests {
     async fn waits_for_startup() {
         let test = async {
             let startup = CancellationToken::new();
-            let mut proxy = EmulationProxy::new(
+            let mut proxy = InputEmulationProxy::new(
                 Some(Backend::Dummy),
                 Default::default(),
                 Some(startup.clone()),
@@ -305,7 +305,8 @@ mod tests {
     async fn terminates_while_waiting_for_startup() {
         let test = async {
             let startup = Some(CancellationToken::new());
-            let mut proxy = EmulationProxy::new(Some(Backend::Dummy), Default::default(), startup);
+            let mut proxy =
+                InputEmulationProxy::new(Some(Backend::Dummy), Default::default(), startup);
             timeout(Duration::from_secs(1), proxy.terminate())
                 .await
                 .expect("terminated");

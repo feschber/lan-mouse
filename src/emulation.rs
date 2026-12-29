@@ -1,7 +1,7 @@
 use crate::config::local_commit;
 use crate::listen::{LanMouseListener, ListenEvent, ListenerCreationError};
 use futures::StreamExt;
-use input_emulation::{EmulationProxy, EmulationProxyEvent, WindowIdentifier};
+use input_emulation::{EmulationProxyEvent, InputEmulationProxy, WindowIdentifier};
 use lan_mouse_proto::{Position, ProtoEvent};
 use local_channel::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -79,7 +79,7 @@ impl Emulation {
         window_id: Arc<Mutex<Option<WindowIdentifier>>>,
         notify_startup: Option<CancellationToken>,
     ) -> Self {
-        let emulation_proxy = EmulationProxy::new(backend, window_id, notify_startup);
+        let emulation_proxy = InputEmulationProxy::new(backend, window_id, notify_startup);
         let (request_tx, request_rx) = channel();
         let (event_tx, event_rx) = channel();
         let emulation_task = ListenTask {
@@ -132,7 +132,7 @@ impl Emulation {
 
 struct ListenTask {
     listener: LanMouseListener,
-    emulation_proxy: EmulationProxy,
+    emulation_proxy: InputEmulationProxy,
     request_rx: Receiver<EmulationRequest>,
     event_tx: Sender<EmulationEvent>,
 }
