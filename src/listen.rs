@@ -5,7 +5,8 @@ use local_channel::mpsc::{Receiver, Sender, channel};
 use rustls::pki_types::CertificateDer;
 use std::{
     collections::{HashMap, VecDeque},
-    net::SocketAddr,
+    io,
+    net::{IpAddr, SocketAddr},
     rc::Rc,
     sync::{Arc, Mutex, RwLock},
     time::Duration,
@@ -31,6 +32,31 @@ pub enum ListenerCreationError {
     WebrtcUtil(#[from] webrtc_util::Error),
     #[error(transparent)]
     WebrtcDtls(#[from] webrtc_dtls::Error),
+    /// binding the UDP socket failed; names the address and the setting
+    #[error(
+        "failed to bind listener to {addr}: {source} (check the listen_addr setting in config.toml)"
+    )]
+    Bind {
+        addr: SocketAddr,
+        #[source]
+        source: webrtc_dtls::Error,
+    },
+}
+
+/// how long to keep retrying while the listen address is not available yet
+/// (e.g. a VPN interface that is still coming up)
+const BIND_RETRY_TIMEOUT: Duration = Duration::from_secs(60);
+const BIND_RETRY_INITIAL_DELAY: Duration = Duration::from_secs(1);
+const BIND_RETRY_MAX_DELAY: Duration = Duration::from_secs(5);
+
+/// whether a bind error means the address is not assigned to a local interface
+fn is_addr_not_available(e: &webrtc_dtls::Error) -> bool {
+    let io_err = match e {
+        webrtc_dtls::Error::Io(e) => Some(&e.0),
+        webrtc_dtls::Error::Util(webrtc_util::Error::Io(e)) => Some(&e.0),
+        _ => None,
+    };
+    io_err.is_some_and(|e| e.kind() == io::ErrorKind::AddrNotAvailable)
 }
 
 type ArcConn = Arc<dyn Conn + Send + Sync>;
@@ -68,6 +94,7 @@ type VerifyPeerCertificateFn = Arc<
 
 impl LanMouseListener {
     pub(crate) async fn new(
+        listen_ip: IpAddr,
         port: u16,
         cert: Certificate,
         authorized_keys: Arc<RwLock<HashMap<String, String>>>,
@@ -122,8 +149,54 @@ impl LanMouseListener {
             ..Default::default()
         };
 
-        let listen_addr = SocketAddr::new("0.0.0.0".parse().expect("invalid ip"), port);
-        let mut listener = listen(listen_addr, cfg.clone()).await?;
+        let listen_addr = SocketAddr::new(listen_ip, port);
+        // retry with backoff while the address is not available yet (e.g. a VPN
+        // interface that is still coming up), for up to BIND_RETRY_TIMEOUT
+        let start = tokio::time::Instant::now();
+        let mut delay = BIND_RETRY_INITIAL_DELAY;
+        let mut attempt = 1;
+        let mut listener = loop {
+            let e = match listen(listen_addr, cfg.clone()).await {
+                Ok(listener) => {
+                    if attempt > 1 {
+                        log::info!("listening on {listen_addr} after {attempt} attempts");
+                    }
+                    break listener;
+                }
+                Err(e) => e,
+            };
+            if !is_addr_not_available(&e) {
+                return Err(ListenerCreationError::Bind {
+                    addr: listen_addr,
+                    source: e,
+                });
+            }
+            if start.elapsed() + delay > BIND_RETRY_TIMEOUT {
+                log::error!(
+                    "cannot bind listener to {listen_addr}: {e} (attempt {attempt}, giving up after {:?})",
+                    start.elapsed()
+                );
+                return Err(ListenerCreationError::Bind {
+                    addr: listen_addr,
+                    source: e,
+                });
+            }
+            log::warn!(
+                "cannot bind listener to {listen_addr}: {e} (attempt {attempt}); the address may not be available yet, retrying in {delay:?}"
+            );
+            tokio::select! {
+                _ = tokio::time::sleep(delay) => {}
+                _ = tokio::signal::ctrl_c() => {
+                    log::info!("interrupted while waiting to bind {listen_addr}");
+                    return Err(ListenerCreationError::Bind {
+                        addr: listen_addr,
+                        source: e,
+                    });
+                }
+            }
+            delay = (delay * 2).min(BIND_RETRY_MAX_DELAY);
+            attempt += 1;
+        };
 
         let conns: Rc<AsyncMutex<Vec<(SocketAddr, ArcConn)>>> =
             Rc::new(AsyncMutex::new(Vec::new()));
@@ -172,7 +245,7 @@ impl LanMouseListener {
                         },
                         port = request_port_change_rx.recv() => {
                             let port = port.expect("channel closed");
-                            let listen_addr = SocketAddr::new("0.0.0.0".parse().expect("invalid ip"), port);
+                            let listen_addr = SocketAddr::new(listen_ip, port);
                             match listen(listen_addr, cfg.clone()).await {
                                 Ok(new_listener) => {
                                     let _ = listener.close().await;
@@ -180,8 +253,12 @@ impl LanMouseListener {
                                     port_changed_tx.send(Ok(port)).expect("channel closed");
                                 }
                                 Err(e) => {
+                                    let e = ListenerCreationError::Bind {
+                                        addr: listen_addr,
+                                        source: e,
+                                    };
                                     log::warn!("unable to change port: {e}");
-                                    port_changed_tx.send(Err(e.into())).expect("channel closed");
+                                    port_changed_tx.send(Err(e)).expect("channel closed");
                                 }
                             };
                         },

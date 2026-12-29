@@ -384,10 +384,14 @@ mod tests {
             .and_then(|s| s.local_addr())
             .unwrap()
             .port();
-        let listener =
-            LanMouseListener::new(port, certificate(), Arc::new(RwLock::new(authorized)))
-                .await
-                .unwrap();
+        let listener = LanMouseListener::new(
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            port,
+            certificate(),
+            Arc::new(RwLock::new(authorized)),
+        )
+        .await
+        .unwrap();
         spawn_local(run_device(listener));
         port
     }
