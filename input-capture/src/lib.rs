@@ -281,7 +281,11 @@ impl Stream for InputCapture {
             .unwrap_or(0);
 
         match len {
-            0 => Poll::Pending,
+            0 => {
+                // the backend was ready, so it did not register the waker
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            }
             1 => Poll::Ready(Some(Ok((
                 self.position_map.get(&pos).expect("no id")[0],
                 event,
@@ -372,4 +376,74 @@ async fn create(
         }
     }
     Err(CaptureCreationError::NoAvailableBackend)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{pin::Pin, task::Context, time::Duration};
+    use tokio::{
+        sync::mpsc,
+        task::{LocalSet, spawn_local},
+        time::timeout,
+    };
+
+    struct TestCapture(mpsc::Receiver<(Position, CaptureEvent)>);
+
+    impl Stream for TestCapture {
+        type Item = Result<(Position, CaptureEvent), CaptureError>;
+
+        fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            self.0.poll_recv(cx).map(|e| e.map(Ok))
+        }
+    }
+
+    #[async_trait]
+    impl Capture for TestCapture {
+        async fn create(&mut self, _: Position) -> Result<(), CaptureError> {
+            Ok(())
+        }
+        async fn destroy(&mut self, _: Position) -> Result<(), CaptureError> {
+            Ok(())
+        }
+        async fn release(&mut self) -> Result<(), CaptureError> {
+            Ok(())
+        }
+        async fn terminate(&mut self) -> Result<(), CaptureError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn event_without_capture_does_not_stall_the_stream() {
+        let (tx, rx) = mpsc::channel(10);
+        let mut capture = InputCapture {
+            capture: Box::new(TestCapture(rx)),
+            pressed_keys: Default::default(),
+            position_map: Default::default(),
+            id_map: Default::default(),
+            pending: Default::default(),
+            active: None,
+        };
+        capture.create(1, Position::Left).await.unwrap();
+        capture.create(2, Position::Right).await.unwrap();
+        capture.destroy(1).await.unwrap();
+
+        // still queued by the backend when the capture was destroyed
+        tx.send((Position::Left, CaptureEvent::Begin))
+            .await
+            .unwrap();
+        let test = async {
+            // in its own task, so that only the stream can wake it
+            let next = spawn_local(async move { capture.next().await });
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            tx.send((Position::Right, CaptureEvent::Begin))
+                .await
+                .unwrap();
+            let event = timeout(Duration::from_secs(1), next).await;
+            let event = event.expect("stalled").unwrap().unwrap().unwrap();
+            assert_eq!(event, (2, CaptureEvent::Begin));
+        };
+        LocalSet::new().run_until(test).await;
+    }
 }
