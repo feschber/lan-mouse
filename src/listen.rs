@@ -279,13 +279,18 @@ async fn read_loop(
 ) -> Result<(), Error> {
     while let Ok(buf) = recv_datagram(&*conn).await {
         match buf.try_into() {
-            Ok(event) => dtls_tx
-                .send(ListenEvent::Msg {
+            Ok(event) => {
+                let msg = ListenEvent::Msg {
                     event,
                     addr,
                     handle,
-                })
-                .expect("channel closed"),
+                };
+                // the listener was terminated
+                if dtls_tx.send(msg).is_err() {
+                    log::debug!("no longer receiving events from {addr}");
+                    return Ok(());
+                }
+            }
             Err(e) => {
                 // Skip the malformed/unknown datagram and keep
                 // listening. Each DTLS recv returns one full
@@ -319,5 +324,25 @@ mod tests {
         let fingerprint = crypto::generate_fingerprint(b"certificate");
         let handle = format!("{:016x}", emulation_handle(&fingerprint));
         assert!(fingerprint.replace(':', "").starts_with(&handle));
+    }
+
+    #[tokio::test]
+    async fn receiving_after_termination_does_not_panic() {
+        let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let conn = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = peer.local_addr().unwrap();
+        conn.connect(addr).await.unwrap();
+        peer.connect(conn.local_addr().unwrap()).await.unwrap();
+
+        // like `LanMouseListener::terminate()`
+        let (mut tx, _rx) = channel();
+        let read_loop = read_loop(Default::default(), addr, 0, Arc::new(conn), tx.clone());
+        tx.close();
+        let (ping, len): ([u8; MAX_EVENT_SIZE], usize) = ProtoEvent::Ping.into();
+        peer.send(&ping[..len]).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), read_loop)
+            .await
+            .expect("still receiving")
+            .unwrap();
     }
 }
