@@ -366,13 +366,15 @@ impl LayerShellInputCapture {
     }
 
     fn delete_client(&mut self, pos: Position) {
-        let inner = self.0.get_mut();
-        inner.state.active_positions.remove(&pos);
-        // remove all windows corresponding to this client
-        while let Some(i) = inner.state.active_windows.iter().position(|w| w.pos == pos) {
-            inner.state.active_windows.remove(i);
-            inner.state.focused = None;
+        let state = &mut self.0.get_mut().state;
+        state.active_positions.remove(&pos);
+        // another position may currently be captured
+        if state.focused.as_ref().is_some_and(|w| w.pos == pos) {
+            state.ungrab();
+            state.focused = None;
         }
+        // remove all windows corresponding to this client
+        state.active_windows.retain(|w| w.pos != pos);
     }
 }
 
@@ -479,17 +481,13 @@ impl State {
     }
 
     fn ungrab(&mut self) {
-        // get focused client
-        let window = match self.focused.as_ref() {
-            Some(focused) => focused,
-            None => return,
-        };
-
         // ungrab surface
-        window
-            .layer_surface
-            .set_keyboard_interactivity(KeyboardInteractivity::None);
-        window.surface.commit();
+        if let Some(window) = &self.focused {
+            window
+                .layer_surface
+                .set_keyboard_interactivity(KeyboardInteractivity::None);
+            window.surface.commit();
+        }
 
         // destroy pointer lock
         if let Some(pointer_lock) = &self.pointer_lock {
@@ -764,7 +762,9 @@ impl Dispatch<WlPointer, ()> for State {
                 button,
                 state,
             } => {
-                let window = app.focused.as_ref().unwrap();
+                let Some(window) = &app.focused else {
+                    return;
+                };
                 app.pending_events.push_back((
                     window.pos,
                     CaptureEvent::Input(Event::Pointer(PointerEvent::Button {
@@ -775,7 +775,9 @@ impl Dispatch<WlPointer, ()> for State {
                 ));
             }
             wl_pointer::Event::Axis { time, axis, value } => {
-                let window = app.focused.as_ref().unwrap();
+                let Some(window) = &app.focused else {
+                    return;
+                };
                 if app.scroll_discrete_pending {
                     // each axisvalue120 event is coupled with
                     // a corresponding axis event, which needs to
@@ -793,7 +795,9 @@ impl Dispatch<WlPointer, ()> for State {
                 }
             }
             wl_pointer::Event::AxisValue120 { axis, value120 } => {
-                let window = app.focused.as_ref().unwrap();
+                let Some(window) = &app.focused else {
+                    return;
+                };
                 app.scroll_discrete_pending = true;
                 app.pending_events.push_back((
                     window.pos,
