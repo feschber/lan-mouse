@@ -113,6 +113,10 @@ impl InputCaptureProxy {
     }
 
     /// Next event. This method is cancel safe.
+    ///
+    /// Every capture at the entered position receives [`CaptureEvent::Begin`],
+    /// even if the mouse was released in the meantime, e.g. in response to the
+    /// `Begin` of another one. [`InputCaptureProxy::is_active`] is `false` then.
     pub async fn event(&mut self) -> CaptureProxyEvent {
         loop {
             let (request, event) = self.events.pop().await;
@@ -125,15 +129,15 @@ impl InputCaptureProxy {
                     self.pressed_keys.clear();
                 }
                 CaptureProxyEvent::Capture(handle, event) => {
-                    // captured before the last release / the creation of this capture
-                    let outdated = self
-                        .captures
-                        .get(&handle)
-                        .is_none_or(|&created| request < created.max(self.released));
-                    if outdated {
+                    // captured before this capture was created
+                    if self.captures.get(&handle).is_none_or(|&c| request < c) {
                         continue;
                     }
-                    self.update_state(event);
+                    if request >= self.released {
+                        self.update_state(event);
+                    } else if event != CaptureEvent::Begin {
+                        continue;
+                    }
                 }
             }
             return event;
@@ -184,7 +188,7 @@ impl InputCaptureProxy {
         }
     }
 
-    /// Release the mouse. Events captured until then are discarded.
+    /// Release the mouse. Input captured until then is discarded.
     pub fn release(&mut self) {
         self.active = false;
         self.pressed_keys.clear();
@@ -353,6 +357,9 @@ where
         let cancellation_token = self.cancellation_token.clone();
         loop {
             tokio::select! {
+                // hand out an event to all captures before handling a release
+                biased;
+                _ = cancellation_token.cancelled() => return Ok(()),
                 event = capture.next() => match event {
                     Some(event) => {
                         let (handle, event) = event?;
@@ -372,7 +379,6 @@ where
                     }
                     CaptureRequest::Release => capture.release().await?,
                 },
-                _ = cancellation_token.cancelled() => return Ok(()),
             }
         }
     }
@@ -602,6 +608,31 @@ mod tests {
             assert_eq!(proxy.event().await, event);
             let event = CaptureProxyEvent::Capture(1, motion(3.));
             assert_eq!(proxy.event().await, event);
+            proxy.terminate().await;
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn release_does_not_hide_begin_from_other_captures() {
+        local(async {
+            let (mut proxy, tx, _) = proxy();
+            proxy.create(1, Position::Left);
+            proxy.create(2, Position::Left);
+            assert_eq!(proxy.event().await, CaptureProxyEvent::Enabled);
+            settle().await;
+            send(&tx, CaptureEvent::Begin);
+            send(&tx, motion(1.));
+            let event = CaptureProxyEvent::Capture(1, CaptureEvent::Begin);
+            assert_eq!(proxy.event().await, event);
+            assert!(proxy.is_active());
+            proxy.release();
+
+            let event = CaptureProxyEvent::Capture(2, CaptureEvent::Begin);
+            let received = timeout(Duration::from_secs(1), proxy.event()).await;
+            assert_eq!(received, Ok(event));
+            assert!(!proxy.is_active());
+            assert!(is_idle(&mut proxy).await);
             proxy.terminate().await;
         })
         .await

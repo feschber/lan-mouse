@@ -297,6 +297,10 @@ impl CaptureTask {
 
         if event == CaptureEvent::Begin {
             self.send_event(ICaptureEvent::CaptureBegin(handle));
+            // already released, e.g. by another capture at this position
+            if !self.capture.is_active() {
+                return;
+            }
         }
 
         // enter only capture (for incoming connections)
