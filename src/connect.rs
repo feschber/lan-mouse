@@ -313,7 +313,13 @@ async fn receive_loop(
                             }
                         }
                     }
-                    event => tx.send((handle, event)).expect("channel closed"),
+                    event => {
+                        // `LanMouseConnection` was dropped, e.g. on exit
+                        if tx.send((handle, event)).is_err() {
+                            log::debug!("no longer receiving events from {addr}");
+                            return;
+                        }
+                    }
                 }
             }
             // Skip undecodable datagrams without dropping the
@@ -444,6 +450,34 @@ mod tests {
                 expected[..datagram.len()].copy_from_slice(datagram);
                 assert_eq!(recv_datagram(&receiver).await.unwrap(), expected);
             }
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn receiving_after_the_connection_was_dropped_does_not_panic() {
+        run(async {
+            let peer = UdpSocket::bind((LOCALHOST, 0)).await.unwrap();
+            let conn = UdpSocket::bind((LOCALHOST, 0)).await.unwrap();
+            let addr = peer.local_addr().unwrap();
+            conn.connect(addr).await.unwrap();
+            peer.connect(conn.local_addr().unwrap()).await.unwrap();
+
+            let connection = LanMouseConnection::new(certificate(), ClientManager::default());
+            let tx = connection.recv_tx.clone();
+            drop(connection);
+            let (ack, len): ([u8; MAX_EVENT_SIZE], usize) = ProtoEvent::Ack(0).into();
+            peer.send(&ack[..len]).await.unwrap();
+            receive_loop(
+                ClientManager::default(),
+                0,
+                addr,
+                Arc::new(conn),
+                Default::default(),
+                tx,
+                Default::default(),
+            )
+            .await;
         })
         .await;
     }
