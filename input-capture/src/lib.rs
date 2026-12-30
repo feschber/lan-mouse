@@ -272,7 +272,7 @@ impl Stream for InputCapture {
                 // note active capture
                 CaptureEvent::Begin => self.active = Some(pos),
                 // backends may still have queued events when the capture is released
-                CaptureEvent::Input(_) if self.active != Some(pos) => continue,
+                CaptureEvent::Input(_) if self.active.is_none() => continue,
                 // handle key presses
                 CaptureEvent::Input(Event::Keyboard(KeyboardEvent::Key { key, state, .. })) => {
                     self.update_pressed_keys(key, state)
@@ -430,5 +430,54 @@ mod tests {
             assert_eq!(event, (2, CaptureEvent::Begin));
         };
         LocalSet::new().run_until(test).await;
+    }
+
+    #[tokio::test]
+    async fn only_input_after_a_release_is_ignored() {
+        let (tx, rx) = mpsc::channel(10);
+        let mut capture = InputCapture {
+            capture: Box::new(TestCapture(rx)),
+            pressed_keys: Default::default(),
+            position_map: Default::default(),
+            id_map: Default::default(),
+            pending: Default::default(),
+            active: None,
+        };
+        capture.create(1, Position::Left).await.unwrap();
+        capture.create(2, Position::Top).await.unwrap();
+        let key = |state| {
+            CaptureEvent::Input(Event::Keyboard(KeyboardEvent::Key {
+                time: 0,
+                key: scancode::Linux::KeyA as u32,
+                state,
+            }))
+        };
+
+        // macOS may report a second position in a corner, but keep the first one
+        for event in [
+            (Position::Left, CaptureEvent::Begin),
+            (Position::Top, CaptureEvent::Begin),
+            (Position::Left, key(1)),
+        ] {
+            tx.send(event).await.unwrap();
+        }
+        for expected in [
+            (1, CaptureEvent::Begin),
+            (2, CaptureEvent::Begin),
+            (1, key(1)),
+        ] {
+            let event = timeout(Duration::from_secs(1), capture.next()).await;
+            assert_eq!(event.expect("ignored").unwrap().unwrap(), expected);
+        }
+        assert!(capture.keys_pressed(&[scancode::Linux::KeyA]));
+
+        capture.release().await.unwrap();
+        tx.send((Position::Left, key(0))).await.unwrap();
+        tx.send((Position::Left, CaptureEvent::Begin))
+            .await
+            .unwrap();
+        let event = timeout(Duration::from_secs(1), capture.next()).await;
+        let expected = (1, CaptureEvent::Begin);
+        assert_eq!(event.expect("stalled").unwrap().unwrap(), expected);
     }
 }
