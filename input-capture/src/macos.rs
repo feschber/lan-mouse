@@ -134,6 +134,9 @@ impl InputCaptureState {
     fn start_capture(&mut self, event: &CGEvent, position: Position) -> Result<(), CaptureError> {
         self.hide_cursor()?;
         self.current_pos = Some(position);
+        // not updated while nothing is captured, e.g. when the keys of the
+        // release bind are released
+        self.modifier_state = pressed_modifiers(event);
         let mut location = event.location();
         let edge_offset = 1.0;
         // move cursor location to display bounds
@@ -216,6 +219,28 @@ impl InputCaptureState {
     }
 }
 
+/// the modifiers that are held or locked at the time of the event
+fn pressed_modifiers(ev: &CGEvent) -> XMods {
+    let cg_flags = ev.get_flags();
+    let mut depressed = XMods::empty();
+    if cg_flags.contains(CGEventFlags::CGEventFlagShift) {
+        depressed |= XMods::ShiftMask;
+    }
+    if cg_flags.contains(CGEventFlags::CGEventFlagControl) {
+        depressed |= XMods::ControlMask;
+    }
+    if cg_flags.contains(CGEventFlags::CGEventFlagAlternate) {
+        depressed |= XMods::Mod1Mask;
+    }
+    if cg_flags.contains(CGEventFlags::CGEventFlagCommand) {
+        depressed |= XMods::Mod4Mask;
+    }
+    if cg_flags.contains(CGEventFlags::CGEventFlagAlphaShift) {
+        depressed |= XMods::LockMask;
+    }
+    depressed
+}
+
 fn get_events(
     ev_type: &CGEventType,
     ev: &CGEvent,
@@ -270,26 +295,8 @@ fn get_events(
             })));
         }
         CGEventType::FlagsChanged => {
-            let mut depressed = XMods::empty();
-            let mut mods_locked = XMods::empty();
-            let cg_flags = ev.get_flags();
-
-            if cg_flags.contains(CGEventFlags::CGEventFlagShift) {
-                depressed |= XMods::ShiftMask;
-            }
-            if cg_flags.contains(CGEventFlags::CGEventFlagControl) {
-                depressed |= XMods::ControlMask;
-            }
-            if cg_flags.contains(CGEventFlags::CGEventFlagAlternate) {
-                depressed |= XMods::Mod1Mask;
-            }
-            if cg_flags.contains(CGEventFlags::CGEventFlagCommand) {
-                depressed |= XMods::Mod4Mask;
-            }
-            if cg_flags.contains(CGEventFlags::CGEventFlagAlphaShift) {
-                depressed |= XMods::LockMask;
-                mods_locked |= XMods::LockMask;
-            }
+            let depressed = pressed_modifiers(ev);
+            let mods_locked = depressed & XMods::LockMask;
 
             // check if pressed or released
             let state = if depressed > *modifier_state { 1 } else { 0 };
