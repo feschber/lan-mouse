@@ -9,12 +9,15 @@ use std::io;
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::FileExt;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::unix::AsyncFd;
+use tokio::sync::Notify;
 use tokio::task::JoinHandle;
+use tokio::time::{sleep, timeout};
 use wayland_client::WEnum;
 use wayland_client::backend::WaylandError;
 
+use wayland_client::protocol::wl_callback::{self, WlCallback};
 use wayland_client::protocol::wl_keyboard::{self, KeymapFormat, WlKeyboard};
 use wayland_client::protocol::wl_pointer::{Axis, AxisSource, ButtonState};
 use wayland_client::protocol::wl_seat::WlSeat;
@@ -66,6 +69,9 @@ impl Keymap {
         keyboard.keymap(self.format, self.fd.as_fd(), self.size);
     }
 }
+
+/// how long to wait for the compositor to handle all requests on termination
+const SYNC_TIMEOUT: Duration = Duration::from_secs(1);
 
 struct State {
     keymap: Option<Keymap>,
@@ -178,6 +184,24 @@ impl WlrootsEmulation {
             event_task,
         })
     }
+
+    /// waits until the compositor has handled all previous requests
+    async fn sync(&self) -> Result<(), WaylandError> {
+        let done = Arc::new(Notify::new());
+        let qh = lock(&self.state).qh.clone();
+        self.conn.display().sync(&qh, done.clone());
+        loop {
+            match self.conn.flush() {
+                Err(WaylandError::Io(e)) if e.kind() == io::ErrorKind::WouldBlock => {
+                    sleep(Duration::from_millis(10)).await
+                }
+                r => break r?,
+            }
+        }
+        // dispatched by `handle_events`
+        done.notified().await;
+        Ok(())
+    }
 }
 
 impl State {
@@ -271,7 +295,13 @@ impl Emulation for WlrootsEmulation {
         }
     }
     async fn terminate(&mut self) {
-        /* nothing to do */
+        // The compositor may drop requests that it has not read yet when the
+        // connection is closed. Buttons would then stay pressed.
+        match timeout(SYNC_TIMEOUT, self.sync()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => log::warn!("could not release all input: {e}"),
+            Err(_) => log::warn!("the compositor does not respond, input may not be released"),
+        }
     }
 }
 
@@ -373,6 +403,21 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
         _: &Connection,
         _: &QueueHandle<State>,
     ) {
+    }
+}
+
+impl Dispatch<WlCallback, Arc<Notify>> for State {
+    fn event(
+        _: &mut Self,
+        _: &WlCallback,
+        event: wl_callback::Event,
+        done: &Arc<Notify>,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_callback::Event::Done { .. } = event {
+            done.notify_one();
+        }
     }
 }
 
