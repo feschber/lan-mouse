@@ -65,7 +65,6 @@ enum ProducerEvent {
     Release,
     Create(Position),
     Destroy(Position),
-    Grab(Position),
     EventTapDisabled,
     DisplayReconfigured,
 }
@@ -128,8 +127,13 @@ impl InputCaptureState {
         Ok(())
     }
 
-    /// start the input capture by
+    /// Start the input capture by hiding the cursor and keeping it at the edge.
+    ///
+    /// Takes effect immediately, so that the next event is already captured
+    /// instead of being checked for crossing a (possibly different) barrier.
     fn start_capture(&mut self, event: &CGEvent, position: Position) -> Result<(), CaptureError> {
+        self.hide_cursor()?;
+        self.current_pos = Some(position);
         let mut location = event.location();
         let edge_offset = 1.0;
         // move cursor location to display bounds
@@ -168,12 +172,6 @@ impl InputCaptureState {
                 if self.current_pos.is_some() {
                     self.show_cursor()?;
                     self.current_pos = None;
-                }
-            }
-            ProducerEvent::Grab(pos) => {
-                if self.current_pos.is_none() {
-                    self.hide_cursor()?;
-                    self.current_pos = Some(pos);
                 }
             }
             ProducerEvent::Create(p) => {
@@ -559,9 +557,6 @@ fn create_event_tap<'a>(
                     .start_capture(cg_ev, new_pos)
                     .unwrap_or_else(|e| log::warn!("{e}"));
                 res_events.push(CaptureEvent::Begin);
-                notify_tx
-                    .blocking_send(ProducerEvent::Grab(new_pos))
-                    .expect("Failed to send notification");
             }
         }
 
