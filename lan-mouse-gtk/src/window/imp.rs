@@ -1,4 +1,5 @@
 use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 
 use adw::subclass::prelude::*;
 use adw::{ActionRow, ComboRow, PreferencesGroup, ToastOverlay, prelude::*};
@@ -57,35 +58,108 @@ pub struct Window {
     pub emulation_active: Cell<bool>,
     pub authorization_window: RefCell<Option<AuthorizationWindow>>,
     capture_backend_handler: RefCell<Option<SignalHandlerId>>,
+    capture_backend_descriptions: Descriptions,
     emulation_backend_handler: RefCell<Option<SignalHandlerId>>,
+    emulation_backend_descriptions: Descriptions,
 }
 
 /// The first entry of a backend row, the available backends follow.
 const AUTOMATIC: &str = "automatic";
+const AUTOMATIC_DESCRIPTION: &str =
+    "Recommended. Uses the backend that is best suited for your desktop environment.";
+
+/// Descriptions of the entries of a backend row.
+type Descriptions = Rc<RefCell<Vec<String>>>;
+
+/// Creates the entries of the dropdown menu, like the default ones but with tooltips.
+///
+/// GTK crashes if the factory of a list that is already in use is replaced, so
+/// this must only be set once per row.
+fn backend_list_factory(row: &ComboRow, descriptions: Descriptions) -> gtk::SignalListItemFactory {
+    let factory = gtk::SignalListItemFactory::new();
+    factory.connect_setup(clone!(
+        #[weak]
+        row,
+        move |_, item| {
+            let item = item.downcast_ref::<gtk::ListItem>().expect("list item");
+            let label = Label::builder().xalign(0.).hexpand(true).build();
+            item.property_expression("item")
+                .chain_property::<gtk::StringObject>("string")
+                .bind(&label, "label", gtk::Widget::NONE);
+            let checkmark = Image::from_icon_name("object-select-symbolic");
+            let content = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            content.append(&label);
+            content.append(&checkmark);
+            // whenever the menu is opened
+            content.connect_map(clone!(
+                #[weak]
+                item,
+                #[strong]
+                descriptions,
+                move |content| {
+                    let selected = item.position() == row.selected();
+                    checkmark.set_opacity(if selected { 1. } else { 0. });
+                    let descriptions = descriptions.borrow();
+                    let description = descriptions.get(item.position() as usize);
+                    // the parent includes the padding around the content
+                    let entry = content.parent().unwrap_or(content.clone().upcast());
+                    entry.set_tooltip_text(description.map(String::as_str));
+                }
+            ));
+            item.set_child(Some(&content));
+        }
+    ));
+    factory
+}
 
 /// Shows `backends` without triggering `handler`.
 fn update_backend_row(
     row: &ComboRow,
     handler: &RefCell<Option<SignalHandlerId>>,
+    descriptions: &Descriptions,
     backends: &Backends,
 ) {
     let handler = handler.borrow();
     let handler = handler.as_ref().expect("signal handler");
     row.block_signal(handler);
 
-    let available = backends.available.iter().map(String::as_str);
+    let available = backends.available.iter().map(|b| b.description.clone());
+    descriptions.replace(
+        std::iter::once(AUTOMATIC_DESCRIPTION.to_owned())
+            .chain(available)
+            .collect(),
+    );
+    let available = backends.available.iter().map(|b| b.name.as_str());
     let items: Vec<&str> = std::iter::once(AUTOMATIC).chain(available).collect();
     row.set_model(Some(&gtk::StringList::new(&items)));
     let selected = backends.selected.as_ref();
-    let index = selected.and_then(|s| backends.available.iter().position(|b| b == s));
+    let index = selected.and_then(|s| backends.available.iter().position(|b| b.name == *s));
     row.set_selected(index.map_or(0, |i| i as u32 + 1));
 
     // otherwise the backend in use is the selected one
     let active = backends.active.as_ref().filter(|_| selected.is_none());
-    row.set_subtitle(&active.map_or(String::new(), |b| format!("using {b}")));
+    row.set_subtitle(&match active.map(String::as_str) {
+        // the fallback for input emulation, discards all input
+        Some("dummy") => "no suitable backend found".to_owned(),
+        Some(b) => format!("recommended: {b}"),
+        None => String::new(),
+    });
     row.set_visible(backends.available.len() > 1);
 
+    row.set_tooltip_text(Some(&descriptions.borrow()[row.selected() as usize]));
+
     row.unblock_signal(handler);
+}
+
+/// Shows why capture / emulation is disabled below the regular subtitle.
+#[cfg(not(target_os = "macos"))]
+fn update_status_row(row: &ActionRow, subtitle: &str, error: Option<&str>) {
+    let subtitle = match error {
+        // subtitles are parsed as markup
+        Some(e) => format!("{subtitle}\n{}", glib::markup_escape_text(e)),
+        None => subtitle.to_owned(),
+    };
+    row.set_subtitle(&subtitle);
 }
 
 fn selected_backend(row: &ComboRow) -> Option<String> {
@@ -230,7 +304,15 @@ impl Window {
         update_backend_row(
             &self.capture_backend_row,
             &self.capture_backend_handler,
+            &self.capture_backend_descriptions,
             backends,
+        );
+        // on macOS the row shows which permission is missing
+        #[cfg(not(target_os = "macos"))]
+        update_status_row(
+            &self.capture_status_row,
+            "required for outgoing and incoming connections",
+            backends.error.as_deref(),
         );
     }
 
@@ -238,11 +320,31 @@ impl Window {
         update_backend_row(
             &self.emulation_backend_row,
             &self.emulation_backend_handler,
+            &self.emulation_backend_descriptions,
             backends,
+        );
+        #[cfg(not(target_os = "macos"))]
+        update_status_row(
+            &self.emulation_status_row,
+            "required for incoming connections",
+            backends.error.as_deref(),
         );
     }
 
     fn setup_backend_rows(&self) {
+        for (row, descriptions) in [
+            (
+                &self.capture_backend_row,
+                &self.capture_backend_descriptions,
+            ),
+            (
+                &self.emulation_backend_row,
+                &self.emulation_backend_descriptions,
+            ),
+        ] {
+            let factory = backend_list_factory(row, descriptions.clone());
+            row.set_list_factory(Some(&factory));
+        }
         let handler = self.capture_backend_row.connect_selected_notify(clone!(
             #[weak(rename_to = window)]
             self,

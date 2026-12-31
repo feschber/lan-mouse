@@ -1,5 +1,6 @@
 use std::{
     collections::HashSet,
+    error::Error,
     future::Future,
     sync::{Arc, Mutex},
 };
@@ -13,12 +14,15 @@ use crate::{
     Backend, EmulationError, EmulationHandle, InputEmulation, InputEmulationError, WindowIdentifier,
 };
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum EmulationProxyEvent {
     /// input emulation is now available, using the given backend
     Enabled(Backend),
     /// input emulation is no longer available
     Disabled,
+    /// The backend could not be created or failed, with the reason.
+    /// Sent after [`EmulationProxyEvent::Disabled`] if input emulation was available.
+    Failed(String),
 }
 
 /// Facade for an [`InputEmulation`] that may not be available, e.g. because
@@ -187,6 +191,9 @@ where
         loop {
             if let Err(e) = self.do_emulation().await {
                 log::warn!("input emulation exited: {e}");
+                // the outer error only tells whether creating or using the backend failed
+                let reason = e.source().map_or(e.to_string(), |e| e.to_string());
+                self.send_event(EmulationProxyEvent::Failed(reason));
             }
             // wait for reenable request
             while !self.restart {
@@ -445,6 +452,8 @@ mod tests {
             proxy.consume(INPUT, 1);
             assert_eq!(proxy.event().await, EmulationProxyEvent::Disabled);
             assert_eq!(take(&calls).last(), Some(&Call::Terminate));
+            let reason = EmulationError::EndOfStream.to_string();
+            assert_eq!(proxy.event().await, EmulationProxyEvent::Failed(reason));
 
             proxy.remove(1);
             proxy.remove(2);

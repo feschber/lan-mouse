@@ -17,7 +17,7 @@ use toml;
 use toml_edit::{self, DocumentMut};
 
 use lan_mouse_cli::CliArgs;
-use lan_mouse_ipc::{Backends, DEFAULT_PORT, Position};
+use lan_mouse_ipc::{BackendInfo, Backends, DEFAULT_PORT, Position};
 
 use input_event::scancode::{
     self,
@@ -271,6 +271,9 @@ pub(crate) trait SelectableBackend: ValueEnum + Serialize + PartialEq + 'static 
     /// whether the backend is offered to the user
     fn is_offered(&self) -> bool;
 
+    /// what the backend uses and where it is supported
+    fn description(&self) -> &'static str;
+
     /// name in the config file
     fn name(&self) -> String {
         match toml::Value::try_from(self) {
@@ -295,10 +298,14 @@ pub(crate) trait SelectableBackend: ValueEnum + Serialize + PartialEq + 'static 
             available: Self::value_variants()
                 .iter()
                 .filter(|&b| b.is_offered() || selected.as_ref() == Some(b))
-                .map(Self::name)
+                .map(|b| BackendInfo {
+                    name: b.name(),
+                    description: b.description().into(),
+                })
                 .collect(),
             selected: selected.map(|b| b.name()),
             active: active.map(|b| b.name()),
+            error: None,
         }
     }
 }
@@ -317,6 +324,28 @@ impl SelectableBackend for CaptureBackend {
             _ => true,
         }
     }
+
+    fn description(&self) -> &'static str {
+        match self {
+            #[cfg(libei_capture)]
+            Self::InputCapturePortal => {
+                "Captures input through the Input Capture desktop portal, using libei. \
+                 Requires a desktop that supports this portal, e.g. GNOME or KDE Plasma."
+            }
+            #[cfg(layer_shell_capture)]
+            Self::LayerShell => {
+                "Captures input with thin windows at the edges of the screen, using the \
+                 layer-shell protocol. Supported by most Wayland compositors, except GNOME."
+            }
+            #[cfg(x11_capture)]
+            Self::X11 => "Not implemented yet.",
+            #[cfg(windows)]
+            Self::Windows => "Captures input with low-level mouse and keyboard hooks.",
+            #[cfg(target_os = "macos")]
+            Self::MacOs => "Captures input with an event tap.",
+            Self::Dummy => "Does not capture any input. Only useful for testing.",
+        }
+    }
 }
 
 impl SelectableBackend for EmulationBackend {
@@ -325,6 +354,39 @@ impl SelectableBackend for EmulationBackend {
     fn is_offered(&self) -> bool {
         // only useful for testing
         *self != Self::Dummy
+    }
+
+    fn description(&self) -> &'static str {
+        match self {
+            #[cfg(wlroots_emulation)]
+            Self::Wlroots => {
+                "Emulates input through the virtual pointer and virtual keyboard Wayland \
+                 protocols. Supported by most wlroots based compositors, e.g. Sway, and by \
+                 some others, e.g. Hyprland."
+            }
+            #[cfg(libei_emulation)]
+            Self::Libei => {
+                "Emulates input with libei, after asking for permission through the Remote \
+                 Desktop portal. Requires a desktop that supports both, e.g. GNOME or KDE Plasma."
+            }
+            #[cfg(rdp_emulation)]
+            Self::Xdp => {
+                "Emulates input through the Remote Desktop portal, without libei. \
+                 Requires a desktop that supports this portal, e.g. GNOME or KDE Plasma."
+            }
+            #[cfg(x11_emulation)]
+            Self::X11 => "Emulates input through the XTest extension. For X11 sessions.",
+            #[cfg(uinput_emulation)]
+            Self::Uinput => {
+                "Creates a virtual mouse and keyboard in the Linux kernel. Works with any \
+                 desktop, but requires write access to /dev/uinput."
+            }
+            #[cfg(windows)]
+            Self::Windows => "Emulates input through the SendInput function.",
+            #[cfg(target_os = "macos")]
+            Self::MacOs => "Emulates input by posting Core Graphics events.",
+            Self::Dummy => "Discards all input. Only useful for testing.",
+        }
     }
 }
 
@@ -797,9 +859,9 @@ mod tests {
     #[test]
     fn hidden_backends_are_offered_if_selected() {
         let backends = CaptureBackend::backends(None, None);
-        assert!(!backends.available.contains(&"dummy".to_owned()));
+        assert!(!backends.available.iter().any(|b| b.name == "dummy"));
         let backends = CaptureBackend::backends(Some(CaptureBackend::Dummy), None);
-        assert!(backends.available.contains(&"dummy".to_owned()));
+        assert!(backends.available.iter().any(|b| b.name == "dummy"));
         assert_eq!(backends.selected.as_deref(), Some("dummy"));
     }
 

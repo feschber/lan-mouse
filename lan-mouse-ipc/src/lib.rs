@@ -189,15 +189,25 @@ pub struct ClientState {
     pub peer_commit: Option<[u8; 8]>,
 }
 
-/// Backends for input capture or input emulation, by their name in the config file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackendInfo {
+    /// name in the config file
+    pub name: String,
+    /// what the backend uses and where it is supported
+    pub description: String,
+}
+
+/// Backends for input capture or input emulation
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Backends {
     /// backends to choose from
-    pub available: Vec<String>,
-    /// configured backend, `None` if it is chosen automatically
+    pub available: Vec<BackendInfo>,
+    /// name of the configured backend, `None` if it is chosen automatically
     pub selected: Option<String>,
-    /// backend in use, `None` if capture / emulation is disabled
+    /// name of the backend in use, `None` if capture / emulation is disabled
     pub active: Option<String>,
+    /// why the backend could not be created or stopped working
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

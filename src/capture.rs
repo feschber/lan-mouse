@@ -27,6 +27,8 @@ pub(crate) enum ICaptureEvent {
     CaptureBegin(CaptureHandle),
     /// capture disabled
     CaptureDisabled,
+    /// the capture backend failed or could not be created, with the reason
+    CaptureFailed(String),
     /// capture enabled, using the given backend
     CaptureEnabled(input_capture::Backend),
     /// A (new) client was entered and is connected.
@@ -235,6 +237,9 @@ impl CaptureTask {
                         self.send_event(ICaptureEvent::CaptureDisabled);
                         // the active client does not notice that capture failed
                         self.release_capture().await;
+                    }
+                    CaptureProxyEvent::Failed(reason) => {
+                        self.send_event(ICaptureEvent::CaptureFailed(reason))
                     }
                     CaptureProxyEvent::Capture(handle, event) => {
                         self.handle_capture_event(handle, event).await
