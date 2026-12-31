@@ -143,6 +143,8 @@ impl InputCaptureProxy {
     fn update_state(&mut self, event: CaptureEvent) {
         match event {
             CaptureEvent::Begin => self.active = true,
+            // pressed keys are kept, so that they can still be released
+            CaptureEvent::End => self.active = false,
             CaptureEvent::Input(Event::Keyboard(KeyboardEvent::Key { key, state, .. })) => {
                 if let Ok(key) = scancode::Linux::try_from(key) {
                     match state {
@@ -568,6 +570,40 @@ mod tests {
             // must still be released on the remote device
             let pressed = proxy.take_pressed_keys();
             assert_eq!(pressed, HashSet::from([scancode::Linux::KeyA]));
+            proxy.terminate().await;
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn end_keeps_pressed_keys_and_ignores_later_input() {
+        local(async {
+            let (mut proxy, tx, _) = proxy();
+            proxy.create(1, Position::Left);
+            assert_eq!(proxy.event().await, CaptureProxyEvent::Enabled);
+            settle().await;
+            send(&tx, CaptureEvent::Begin);
+            send(&tx, key(scancode::Linux::KeyA, 1));
+            send(&tx, CaptureEvent::End);
+            // the keyboard may still be focused
+            send(&tx, key(scancode::Linux::KeyB, 1));
+            for event in [
+                CaptureEvent::Begin,
+                key(scancode::Linux::KeyA, 1),
+                CaptureEvent::End,
+            ] {
+                assert_eq!(proxy.event().await, CaptureProxyEvent::Capture(1, event));
+            }
+            assert!(!proxy.is_active());
+            assert!(is_idle(&mut proxy).await);
+            let pressed = proxy.take_pressed_keys();
+            assert_eq!(pressed, HashSet::from([scancode::Linux::KeyA]));
+
+            // entering again works
+            send(&tx, CaptureEvent::Begin);
+            let event = CaptureProxyEvent::Capture(1, CaptureEvent::Begin);
+            assert_eq!(proxy.event().await, event);
+            assert!(proxy.is_active());
             proxy.terminate().await;
         })
         .await

@@ -43,6 +43,9 @@ pub enum CaptureEvent {
     Begin,
     /// input event coming from capture handle
     Input(Event),
+    /// The capture ended without being released, e.g. because the compositor
+    /// did not lock the pointer. Pressed keys may still have to be released.
+    End,
 }
 
 impl Display for CaptureEvent {
@@ -50,6 +53,7 @@ impl Display for CaptureEvent {
         match self {
             CaptureEvent::Begin => write!(f, "begin capture"),
             CaptureEvent::Input(e) => write!(f, "{e}"),
+            CaptureEvent::End => write!(f, "end capture"),
         }
     }
 }
@@ -272,12 +276,13 @@ impl Stream for InputCapture {
                 // note active capture
                 CaptureEvent::Begin => self.active = Some(pos),
                 // backends may still have queued events when the capture is released
-                CaptureEvent::Input(_) if self.active.is_none() => continue,
+                CaptureEvent::Input(_) | CaptureEvent::End if self.active.is_none() => continue,
                 // handle key presses
                 CaptureEvent::Input(Event::Keyboard(KeyboardEvent::Key { key, state, .. })) => {
                     self.update_pressed_keys(key, state)
                 }
                 CaptureEvent::Input(_) => {}
+                CaptureEvent::End => self.active = None,
             }
 
             // every capture at this position receives the event
