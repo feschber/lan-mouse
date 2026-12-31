@@ -508,6 +508,25 @@ impl State {
         }
     }
 
+    /// The pointer is no longer on one of our surfaces.
+    fn pointer_left(&mut self) {
+        /* There are rare cases, where when a window is opened in
+         * just the wrong moment, the pointer is released, while
+         * still grabbed.
+         * In that case, the pointer must be ungrabbed, otherwise
+         * it is impossible to grab it again (since the pointer
+         * lock, relative pointer,... objects are still in place)
+         */
+        if self.pointer_lock.is_some() {
+            log::warn!("compositor released mouse");
+            if let Some(window) = &self.focused {
+                self.pending_events
+                    .push_back((window.pos, CaptureEvent::End));
+            }
+        }
+        self.ungrab();
+    }
+
     fn add_client(&mut self, pos: Position) {
         self.active_positions.insert(pos);
         let outputs = get_output_configuration(self, pos);
@@ -694,17 +713,23 @@ impl Dispatch<wl_seat::WlSeat, ()> for State {
             capabilities: WEnum::Value(capabilities),
         } = event
         {
-            if capabilities.contains(wl_seat::Capability::Pointer) {
-                if let Some(p) = state.pointer.take() {
-                    p.release();
+            // Sent again whenever any capability changes. The existing objects must
+            // be kept: events of a released pointer may still be queued and using
+            // it to lock the pointer results in a protocol error.
+            if !capabilities.contains(wl_seat::Capability::Pointer) {
+                if let Some(pointer) = state.pointer.take() {
+                    state.pointer_left();
+                    pointer.release();
                 }
-                state.pointer.replace(seat.get_pointer(qh, ()));
+            } else if state.pointer.is_none() {
+                state.pointer = Some(seat.get_pointer(qh, ()));
             }
-            if capabilities.contains(wl_seat::Capability::Keyboard) {
-                if let Some(k) = state.keyboard.take() {
-                    k.release();
+            if !capabilities.contains(wl_seat::Capability::Keyboard) {
+                if let Some(keyboard) = state.keyboard.take() {
+                    keyboard.release();
                 }
-                seat.get_keyboard(qh, ());
+            } else if state.keyboard.is_none() {
+                state.keyboard = Some(seat.get_keyboard(qh, ()));
             }
         }
     }
@@ -744,21 +769,7 @@ impl Dispatch<WlPointer, ()> for State {
                 app.pending_events.push_back((pos, CaptureEvent::Begin));
             }
             wl_pointer::Event::Leave { .. } => {
-                /* There are rare cases, where when a window is opened in
-                 * just the wrong moment, the pointer is released, while
-                 * still grabbed.
-                 * In that case, the pointer must be ungrabbed, otherwise
-                 * it is impossible to grab it again (since the pointer
-                 * lock, relative pointer,... objects are still in place)
-                 */
-                if app.pointer_lock.is_some() {
-                    log::warn!("compositor released mouse");
-                    if let Some(window) = &app.focused {
-                        app.pending_events
-                            .push_back((window.pos, CaptureEvent::End));
-                    }
-                }
-                app.ungrab();
+                app.pointer_left();
             }
             wl_pointer::Event::Button {
                 serial: _,
