@@ -41,8 +41,8 @@ pub(crate) enum ICaptureEvent {
     /// [`ICaptureEvent::ClientEntered`] for the leave side
     /// and fires on every release path (release-bind chord,
     /// remote `Leave`, explicit `Release` request, send
-    /// failure, capture failure, or destroy of the active
-    /// capture), provided that the client was entered before.
+    /// failure, end or failure of the capture, or destroy of
+    /// the active capture), provided that the client was entered before.
     ClientLeft(u64),
 }
 
@@ -328,6 +328,10 @@ impl CaptureTask {
             }
             CaptureEvent::Input(e) => {
                 self.send(ProtoEvent::Input(e), handle).await;
+            }
+            CaptureEvent::End => {
+                log::info!("releasing capture: no longer capturing");
+                self.release_capture().await;
             }
         }
     }
