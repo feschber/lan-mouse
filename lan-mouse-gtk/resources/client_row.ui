@@ -10,14 +10,17 @@
 				<property name="tooltip-text" translatable="yes">enable</property>
 			</object>
 		</child>
+		<!-- ip addresses, filled in by ClientRow::refresh_ips -->
 		<child type="suffix">
-			<object class="GtkButton" id="dns_button">
-				<signal name="clicked" handler="handle_request_dns" swapped="true"/>
-				<!--<property name="icon-name">network-wired-disconnected-symbolic</property>-->
-				<property name="icon-name">network-wired-symbolic</property>
+			<object class="GtkFlowBox" id="ip_list">
+				<property name="selection-mode">none</property>
 				<property name="valign">center</property>
 				<property name="halign">end</property>
-				<property name="tooltip-text" translatable="yes">resolve host</property>
+				<property name="margin-top">6</property>
+				<property name="margin-bottom">6</property>
+				<property name="row-spacing">6</property>
+				<property name="column-spacing">6</property>
+				<style><class name="ip-list"/></style>
 			</object>
 		</child>
 		<child type="suffix">

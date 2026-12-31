@@ -101,19 +101,6 @@ impl ClientRow {
             .sync_create()
             .build();
 
-        // bind ips to tooltip-text
-        let ip_binding = client_object
-            .bind_property("ips", &self.imp().dns_button.get(), "tooltip-text")
-            .transform_to(|_, ips: Vec<String>| {
-                if ips.is_empty() {
-                    Some("no ip addresses associated with this client".into())
-                } else {
-                    Some(ips.join("\n"))
-                }
-            })
-            .sync_create()
-            .build();
-
         bindings.push(active_binding);
         bindings.push(switch_position_binding);
         bindings.push(hostname_binding);
@@ -122,13 +109,13 @@ impl ClientRow {
         bindings.push(subtitle_binding);
         bindings.push(position_binding);
         bindings.push(resolve_binding);
-        bindings.push(ip_binding);
 
         // Render the initial collapsed subtitle from whatever
         // peer_commit the ClientObject was created with. Subsequent
         // changes are pushed by `Window::update_client_state` calling
         // `refresh_version_status` after writing the new property.
         self.refresh_version_status();
+        self.refresh_ips();
     }
 
     pub fn unbind(&self) {
@@ -153,8 +140,14 @@ impl ClientRow {
         self.imp().set_pos(pos);
     }
 
-    pub fn set_dns_state(&self, resolved: bool) {
-        self.imp().set_dns_state(resolved);
+    /// Show the current `ips` of the client and highlight `active-ip`.
+    /// Called by the window after writing these properties.
+    pub fn refresh_ips(&self) {
+        let client_object = self.imp().client_object.borrow();
+        let Some(data) = client_object.as_ref().map(ClientObject::get_data) else {
+            return;
+        };
+        self.imp().set_ips(&data.ips, data.active_ip.as_deref());
     }
 
     /// Recompute the collapsed subtitle (Pango markup) based on the
@@ -162,9 +155,7 @@ impl ClientRow {
     /// Soft-warn semantics: a missing or mismatched peer commit
     /// surfaces as orange text but never blocks traffic. Called by
     /// the window after `update_client_state` writes the new
-    /// `peer-commit`. The dns-status icon is left to its existing
-    /// `set_dns_state` handler so the two indicators don't fight
-    /// for the same CSS class.
+    /// `peer-commit`.
     pub fn refresh_version_status(&self) {
         let peer: Option<String> = self
             .imp()
