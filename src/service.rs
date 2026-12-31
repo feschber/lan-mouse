@@ -240,11 +240,15 @@ impl Service {
 
         log::info!("terminating service ...");
         log::debug!("terminating capture ...");
-        self.capture.terminate().await;
+        for event in self.capture.terminate().await {
+            self.handle_capture_event(event);
+        }
         log::debug!("terminating emulation ...");
         self.emulation.terminate().await;
         log::debug!("terminating dns resolver ...");
         self.resolver.terminate().await;
+        // hooks that did not start yet would be lost
+        self.hooks.finish().await;
 
         Ok(())
     }
@@ -751,6 +755,15 @@ impl Default for HookCommands {
 }
 
 impl HookCommands {
+    /// Waits for the spawned hooks, but no longer than a later hook would.
+    async fn finish(&mut self) {
+        if let Some(last) = self.last.take() {
+            if let Err(e) = last.await {
+                log::warn!("hook task failed: {e}");
+            }
+        }
+    }
+
     fn spawn(&mut self, handle: ClientHandle, kind: HookKind, cmd: String) {
         // Capture the predecessor before spawning so execution follows event order,
         // including leave/enter transitions between different clients.

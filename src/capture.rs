@@ -107,12 +107,18 @@ impl Capture {
             .expect("channel closed");
     }
 
-    pub(crate) async fn terminate(&mut self) {
+    /// Leaves the active client and returns the events that are still to be handled.
+    pub(crate) async fn terminate(&mut self) -> Vec<ICaptureEvent> {
         self.cancellation_token.cancel();
         log::debug!("terminating capture");
         if let Err(e) = (&mut self.task).await {
             log::warn!("{e}");
         }
+        let mut events = vec![];
+        while let Some(event) = self.event_rx.recv().await {
+            events.push(event);
+        }
+        events
     }
 
     pub(crate) fn create(
@@ -228,6 +234,7 @@ impl CaptureTask {
                 _ = self.cancellation_token.cancelled() => break,
             }
         }
+        self.release_capture().await;
         self.capture.terminate().await;
     }
 

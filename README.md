@@ -546,4 +546,5 @@ enter_hook = "my-program &"
 leave_hook = "pkill my-program"
 ```
 
-Hooks that are still waiting when the daemon exits are not run.
+When the daemon exits while a client is entered, the client is left and its
+`leave_hook` is run before exiting.
