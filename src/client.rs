@@ -1,11 +1,12 @@
 use std::{
     cell::{Cell, RefCell},
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     net::{IpAddr, SocketAddr},
     rc::Rc,
 };
 
 use lan_mouse_ipc::{ClientConfig, ClientHandle, ClientState, Position};
+use tokio::sync::Notify;
 
 use crate::config::ConfigClient;
 
@@ -15,6 +16,9 @@ pub struct ClientManager {
     /// Handles are never reused: connections and dns requests of a removed client
     /// may outlive it and would otherwise be attributed to a new one.
     next_handle: Rc<Cell<ClientHandle>>,
+    /// clients whose connection state changed since the last call to `connection_changed`
+    changed: Rc<RefCell<BTreeSet<ClientHandle>>>,
+    change_pending: Rc<Notify>,
 }
 
 impl ClientManager {
@@ -277,7 +281,28 @@ impl ClientManager {
 
     pub(crate) fn set_active_addr(&self, handle: ClientHandle, addr: Option<SocketAddr>) {
         if let Some((_, s)) = self.clients.borrow_mut().get_mut(&handle) {
-            s.active_addr = addr;
+            // called for every pong => only report actual changes
+            if s.active_addr != addr {
+                s.active_addr = addr;
+                self.mark_changed(handle);
+            }
+        }
+    }
+
+    fn mark_changed(&self, handle: ClientHandle) {
+        self.changed.borrow_mut().insert(handle);
+        self.change_pending.notify_one();
+    }
+
+    /// Waits until the active address or peer commit of any client was changed by
+    /// its connection and returns the affected clients.
+    pub(crate) async fn connection_changed(&self) -> BTreeSet<ClientHandle> {
+        loop {
+            let changed = self.changed.take();
+            if !changed.is_empty() {
+                return changed;
+            }
+            self.change_pending.notified().await;
         }
     }
 
@@ -289,7 +314,10 @@ impl ClientManager {
 
     pub(crate) fn set_peer_commit(&self, handle: ClientHandle, commit: Option<[u8; 8]>) {
         if let Some((_, s)) = self.clients.borrow_mut().get_mut(&handle) {
-            s.peer_commit = commit;
+            if s.peer_commit != commit {
+                s.peer_commit = commit;
+                self.mark_changed(handle);
+            }
         }
     }
 
@@ -317,5 +345,31 @@ impl ClientManager {
             .borrow()
             .get(&handle)
             .map(|(_, s)| s.ips.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::FutureExt;
+
+    #[test]
+    fn connection_changes_are_reported_once() {
+        let clients = ClientManager::default();
+        let handle = clients.add_client();
+        let addr = Some("192.168.0.2:4242".parse().unwrap());
+        assert_eq!(clients.connection_changed().now_or_never(), None);
+
+        clients.set_active_addr(handle, addr);
+        let changed = clients.connection_changed().now_or_never();
+        assert_eq!(changed, Some(BTreeSet::from([handle])));
+
+        // unchanged, e.g. on every pong
+        clients.set_active_addr(handle, addr);
+        assert_eq!(clients.connection_changed().now_or_never(), None);
+
+        clients.set_active_addr(handle, None);
+        let changed = clients.connection_changed().now_or_never();
+        assert_eq!(changed, Some(BTreeSet::from([handle])));
     }
 }
