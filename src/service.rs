@@ -459,12 +459,11 @@ impl Service {
                 if let Some(incoming) = self.incoming_conn_info.get(&handle) {
                     self.emulation.send_leave_event(incoming.addr);
                 }
-                // the startup lookup may have failed (e.g. network / mDNS
-                // not ready yet) => retry instead of staying unreachable
-                if let Some((_, s)) = self.client_manager.get_state(handle) {
-                    if s.ips.is_empty() && !s.resolving {
-                        self.resolve(handle);
-                    }
+                // the last lookup may have failed (e.g. network / mDNS not
+                // ready yet) or its result may be outdated (e.g. new DHCP
+                // lease) => retry instead of staying unreachable
+                if self.client_manager.needs_lookup(handle) {
+                    self.resolve(handle);
                 }
             }
             ICaptureEvent::CaptureDisabled => {
@@ -494,11 +493,11 @@ impl Service {
             }
             DnsEvent::Resolved(handle, hostname, ips) => {
                 self.client_manager.set_resolving(handle, false);
-                if let Err(e) = &ips {
-                    log::warn!("could not resolve {hostname}: {e}");
+                match ips {
+                    Ok(ips) => self.client_manager.set_dns_ips(handle, ips),
+                    // keep the previous addresses, they may still be valid
+                    Err(e) => log::warn!("could not resolve {hostname}: {e}"),
                 }
-                let ips = ips.unwrap_or_default();
-                self.client_manager.set_dns_ips(handle, ips);
                 handle
             }
         };
