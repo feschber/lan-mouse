@@ -345,14 +345,14 @@ impl Window {
         /* ip addresses */
         client_object.set_ips(crate::client_object::sorted_ips(state.ips));
         client_object.set_property("active-ip", state.active_addr.map(|a| a.ip().to_string()));
-        row.refresh_ips();
 
-        /* peer build version (drives the version-match indicator) */
+        /* peer build version (drives the version-mismatch warning) */
         client_object.set_property(
             "peer-commit",
             crate::client_object::peer_commit_to_string(state.peer_commit),
         );
-        row.refresh_version_status();
+        row.refresh_subtitle();
+        row.refresh_ips();
     }
 
     fn client_object_for_handle(&self, handle: ClientHandle) -> Option<ClientObject> {

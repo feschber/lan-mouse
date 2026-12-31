@@ -7,6 +7,7 @@ use gtk::glib::{self, Object};
 use lan_mouse_ipc::{DEFAULT_PORT, Position};
 
 use super::ClientObject;
+use crate::client_object::ClientData;
 
 glib::wrapper! {
     pub struct ClientRow(ObjectSubclass<imp::ClientRow>)
@@ -73,12 +74,6 @@ impl ClientRow {
             .sync_create()
             .build();
 
-        // bind port to subtitle
-        let subtitle_binding = client_object
-            .bind_property("port", self, "subtitle")
-            .sync_create()
-            .build();
-
         // bind position to selected position
         let position_binding = client_object
             .bind_property("position", &self.imp().position.get(), "selected")
@@ -91,7 +86,17 @@ impl ClientRow {
             .sync_create()
             .build();
 
-        // bind resolving status to spinner visibility
+        // an idle spinner is invisible but still takes up space
+        let spinner_visible_binding = client_object
+            .bind_property(
+                "resolving",
+                &self.imp().dns_loading_indicator.get(),
+                "visible",
+            )
+            .sync_create()
+            .build();
+
+        // bind resolving status to spinner
         let resolve_binding = client_object
             .bind_property(
                 "resolving",
@@ -106,15 +111,12 @@ impl ClientRow {
         bindings.push(hostname_binding);
         bindings.push(title_binding);
         bindings.push(port_binding);
-        bindings.push(subtitle_binding);
         bindings.push(position_binding);
         bindings.push(resolve_binding);
+        bindings.push(spinner_visible_binding);
 
-        // Render the initial collapsed subtitle from whatever
-        // peer_commit the ClientObject was created with. Subsequent
-        // changes are pushed by `Window::update_client_state` calling
-        // `refresh_version_status` after writing the new property.
-        self.refresh_version_status();
+        // not bound to properties, updated by `Window::update_client_state`
+        self.refresh_subtitle();
         self.refresh_ips();
     }
 
@@ -141,46 +143,45 @@ impl ClientRow {
     }
 
     /// Show the current `ips` of the client and highlight `active-ip`.
-    /// Called by the window after writing these properties.
+    /// Called by the window after writing these properties and `peer-commit`.
     pub fn refresh_ips(&self) {
         let client_object = self.imp().client_object.borrow();
         let Some(data) = client_object.as_ref().map(ClientObject::get_data) else {
             return;
         };
-        self.imp().set_ips(&data.ips, data.active_ip.as_deref());
+        // leave enough space for the version mismatch warning to fit on one line
+        let max_per_line = if peer_mismatch(&data).is_some() { 1 } else { 2 };
+        self.imp()
+            .set_ips(&data.ips, data.active_ip.as_deref(), max_per_line);
     }
 
-    /// Recompute the collapsed subtitle (Pango markup) based on the
-    /// current `peer-commit` property and the local build's commit.
-    /// Soft-warn semantics: a missing or mismatched peer commit
-    /// surfaces as orange text but never blocks traffic. Called by
-    /// the window after `update_client_state` writes the new
-    /// `peer-commit`.
-    pub fn refresh_version_status(&self) {
-        let peer: Option<String> = self
-            .imp()
-            .client_object
-            .borrow()
-            .as_ref()
-            .and_then(|co| co.property::<Option<String>>("peer-commit"));
-        let local = crate::local_commit_str();
-        let markup = match peer.as_deref() {
-            None => format!("Peer version: unknown · Ours: {local}"),
-            Some(p) if p == local.as_str() => {
-                format!("Peer version: {p} · matched")
-            }
-            Some(p) => {
-                format!("Peer version: {p} · Ours: {local}")
-            }
+    /// Show the port of the client or a warning, if the peer runs a different
+    /// version. The version is only known while connected and if the peer is
+    /// recent enough to send it, so an unknown version is not worth a warning.
+    /// Called by the window after writing the `port` and `peer-commit` properties.
+    pub fn refresh_subtitle(&self) {
+        let client_object = self.imp().client_object.borrow();
+        let Some(data) = client_object.as_ref().map(ClientObject::get_data) else {
+            return;
         };
-        self.remove_css_class("peer-mismatch");
-        self.remove_css_class("peer-match");
-        self.remove_css_class("peer-unknown");
-        match peer.as_deref() {
-            Some(p) if p == local.as_str() => self.add_css_class("peer-match"),
-            Some(_) => self.add_css_class("peer-mismatch"),
-            None => self.add_css_class("peer-unknown"),
-        };
-        self.set_subtitle(&markup);
+        match peer_mismatch(&data) {
+            Some(peer) => {
+                let local = crate::local_commit_str();
+                self.add_css_class("peer-mismatch");
+                // subtitles are parsed as markup and `peer` is sent by the other device
+                let text = format!("version mismatch: ({local} => {peer})");
+                self.set_subtitle(&glib::markup_escape_text(&text));
+            }
+            None => {
+                self.remove_css_class("peer-mismatch");
+                self.set_subtitle(&data.port.to_string());
+            }
+        }
     }
+}
+
+/// The version of the peer, if it is known and differs from ours.
+fn peer_mismatch(data: &ClientData) -> Option<&str> {
+    let peer = data.peer_commit.as_deref()?;
+    (peer != crate::local_commit_str()).then_some(peer)
 }
