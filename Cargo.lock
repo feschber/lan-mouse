@@ -1983,6 +1983,7 @@ dependencies = [
  "log",
  "once_cell",
  "reis",
+ "rustix",
  "thiserror 2.0.18",
  "tokio",
  "tokio-util",
