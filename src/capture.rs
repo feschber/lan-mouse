@@ -7,7 +7,7 @@ use std::{
 use input_capture::{
     CaptureEvent, CaptureHandle, CaptureProxyEvent, InputCaptureProxy, Position, WindowIdentifier,
 };
-use input_event::{Event, KeyboardEvent, scancode};
+use input_event::{Event, KeyboardEvent, PointerEvent, scancode};
 use lan_mouse_proto::ProtoEvent;
 use local_channel::mpsc::{Receiver, Sender, channel};
 use tokio::task::{JoinHandle, spawn_local};
@@ -93,6 +93,7 @@ impl Capture {
             request_rx,
             release_bind,
             serial: 0,
+            pending_inset: None,
         };
         let task = spawn_local(capture_task.run());
         Self {
@@ -191,6 +192,7 @@ struct CaptureTask {
     request_rx: Receiver<CaptureRequest>,
     /// serial of the last [`ProtoEvent::Enter`]
     serial: u32,
+    pending_inset: Option<(Position, Instant)>,
 }
 
 impl CaptureTask {
@@ -260,7 +262,11 @@ impl CaptureTask {
                     log::debug!("already capturing, ignoring activate request for {pos}");
                 } else {
                     log::info!("activating capture at {pos}");
-                    self.capture.activate(to_capture_pos(pos));
+                    let capture_pos = to_capture_pos(pos);
+                    if self.capture.can_activate() {
+                        self.pending_inset = Some((capture_pos, Instant::now()));
+                    }
+                    self.capture.activate(capture_pos);
                 }
             }
             CaptureRequest::Create(h, p, t) => {
@@ -291,17 +297,24 @@ impl CaptureTask {
             return;
         }
 
-        // only `Leave` is relevant
-        if let ProtoEvent::Leave(serial) = event {
-            // older versions always send 0
-            if serial == 0 || serial == self.serial {
-                log::info!("releasing capture: left remote client device region");
-                self.release_capture().await;
-            } else {
-                // refers to an earlier entry => `Enter` got lost or did not arrive yet
-                log::debug!("client {handle} does not know that it was entered");
-                self.send(self.enter_event(handle), handle).await;
+        match event {
+            // The peer has torn down its own capture by now, so the pointer is
+            // no longer locked to the barrier. Older versions always send 0.
+            ProtoEvent::Ack(serial) if serial == 0 || serial == self.serial => {
+                self.send_pending_inset(handle).await;
             }
+            ProtoEvent::Leave(serial) => {
+                // older versions always send 0
+                if serial == 0 || serial == self.serial {
+                    log::info!("releasing capture: left remote client device region");
+                    self.release_capture().await;
+                } else {
+                    // refers to an earlier entry => `Enter` got lost or did not arrive yet
+                    log::debug!("client {handle} does not know that it was entered");
+                    self.send(self.enter_event(handle), handle).await;
+                }
+            }
+            _ => {}
         }
     }
 
@@ -377,11 +390,34 @@ impl CaptureTask {
         result.is_ok()
     }
 
+    /// Move the peer's pointer into its screen after an IPC-triggered
+    /// entry is acknowledged.
+    ///
+    /// This must run after the `Ack`, not with the initial `Enter`: the
+    /// peer releases its own capture (and the pointer lock on the 1-px
+    /// barrier) in response to `Enter`, and a motion sent before that is
+    /// clamped to the barrier. Waiting for the acknowledgement gives the
+    /// peer time to tear its capture down, so the pointer ends up inside
+    /// the screen instead of on the edge.
+    async fn send_pending_inset(&mut self, handle: CaptureHandle) {
+        if let Some((pos, at)) = self.pending_inset.take() {
+            if pos == self.get_pos(handle) && at.elapsed() < Duration::from_secs(2) {
+                let (dx, dy) = ipc_enter_inset(pos);
+                let motion =
+                    ProtoEvent::Input(Event::Pointer(PointerEvent::Motion { time: 0, dx, dy }));
+                if let Err(e) = self.conn.send(motion, handle).await {
+                    log::warn!("failed to move client {handle} pointer inside: {e}");
+                }
+            }
+        }
+    }
+
     async fn release_capture(&mut self) {
         self.release_capture_with(true).await
     }
 
     async fn release_capture_with(&mut self, notify_peer: bool) {
+        self.pending_inset = None;
         // If we have an active client, notify them we're leaving
         if let Some(handle) = self.active_client.take() {
             // Surface the leave to the service layer so it can fire
@@ -457,5 +493,50 @@ fn to_proto_pos(pos: input_capture::Position) -> lan_mouse_proto::Position {
         input_capture::Position::Right => lan_mouse_proto::Position::Right,
         input_capture::Position::Top => lan_mouse_proto::Position::Top,
         input_capture::Position::Bottom => lan_mouse_proto::Position::Bottom,
+    }
+}
+
+/// Distance, in the peer's logical screen coordinates, that an
+/// IPC-triggered entry moves the peer's pointer into its screen.
+const IPC_ENTER_INSET: f64 = 540.0;
+
+/// Relative motion that moves the peer's pointer away from the edge it
+/// entered from.
+///
+/// `pos` is the position of the client on this screen, i.e. the side the
+/// pointer crossed towards. The peer is entered through the opposite
+/// edge, so the inward direction is the direction of `pos` itself: a
+/// client on the left is entered from the peer's right edge and the
+/// pointer moves left.
+fn ipc_enter_inset(pos: input_capture::Position) -> (f64, f64) {
+    match pos {
+        input_capture::Position::Left => (-IPC_ENTER_INSET, 0.0),
+        input_capture::Position::Right => (IPC_ENTER_INSET, 0.0),
+        input_capture::Position::Top => (0.0, -IPC_ENTER_INSET),
+        input_capture::Position::Bottom => (0.0, IPC_ENTER_INSET),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ipc_inset_moves_inward_from_the_entry_edge() {
+        // A client to the left is entered through the peer's right edge,
+        // so the pointer has to move left to go inside.
+        assert_eq!(
+            ipc_enter_inset(input_capture::Position::Left),
+            (-540.0, 0.0)
+        );
+        assert_eq!(
+            ipc_enter_inset(input_capture::Position::Right),
+            (540.0, 0.0)
+        );
+        assert_eq!(ipc_enter_inset(input_capture::Position::Top), (0.0, -540.0));
+        assert_eq!(
+            ipc_enter_inset(input_capture::Position::Bottom),
+            (0.0, 540.0)
+        );
     }
 }
