@@ -3,7 +3,7 @@ use ashpd::{
         Session,
         input_capture::{
             Activated, ActivatedBarrier, Barrier, BarrierID, Capabilities, CreateSessionOptions,
-            InputCapture, Region, ReleaseOptions, Zones,
+            Deactivated, InputCapture, Region, ReleaseOptions, Zones,
         },
     },
     enumflags2::BitFlags,
@@ -488,6 +488,7 @@ async fn do_capture_session(
     let capture_session_task = async {
         // receiver for activation tokens
         let mut activated = input_capture.receive_activated().await?;
+        let mut deactivated = input_capture.receive_deactivated().await?;
         let mut ei_devices_changed = false;
         loop {
             tokio::select! {
@@ -505,12 +506,19 @@ async fn do_capture_session(
                         _ = notify_release.notified() => { /* capture release */
                             log::debug!("release session requested");
                         },
+                        _ = wait_for_deactivation(&mut deactivated, activated.activation_id()) => {
+                            log::debug!("deactivated by the compositor");
+                            send_end(event_tx, pos);
+                            continue;
+                        },
                         _ = release_session.notified() => { /* release session */
                             log::debug!("ei devices changed");
+                            send_end(event_tx, pos);
                             ei_devices_changed = true;
                         },
                         _ = cancel_session.cancelled() => { /* kill session notify */
                             log::debug!("session cancel requested");
+                            send_end(event_tx, pos);
                             break
                         },
                     }
@@ -552,6 +560,33 @@ async fn do_capture_session(
     b?;
 
     Ok(())
+}
+
+/// Waits until the compositor ends the given activation.
+///
+/// The signal may also arrive for a previous activation that was already
+/// released, which must not end the current one.
+async fn wait_for_deactivation(
+    deactivated: &mut (impl Stream<Item = Deactivated> + Unpin),
+    activation_id: Option<u32>,
+) {
+    while let Some(deactivated) = deactivated.next().await {
+        log::debug!("deactivated: {deactivated:?}");
+        if activation_id.is_some() && deactivated.activation_id() == activation_id {
+            break;
+        }
+    }
+}
+
+/// Reports that the capture ended without being released.
+///
+/// Does not wait for the event to be received, because no events are read
+/// while captures are created or the backend is terminated.
+fn send_end(event_tx: &Sender<(Position, CaptureEvent)>, pos: Position) {
+    let event_tx = event_tx.clone();
+    tokio::task::spawn_local(async move {
+        let _ = event_tx.send((pos, CaptureEvent::End)).await;
+    });
 }
 
 async fn release_capture(
