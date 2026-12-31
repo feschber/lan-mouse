@@ -46,6 +46,10 @@ pub(crate) enum EmulationEvent {
     Disconnected {
         addr: SocketAddr,
     },
+    /// incoming peer is no longer entered
+    Left {
+        addr: SocketAddr,
+    },
     /// the port of the listener has changed
     PortChanged(Result<u16, ListenerCreationError>),
     /// emulation was disabled
@@ -215,6 +219,9 @@ impl ListenTask {
                             ProtoEvent::Leave(serial) => {
                                 if peer.leave(serial) {
                                     self.emulation_proxy.remove(handle);
+                                    self.event_tx
+                                        .send(EmulationEvent::Left { addr })
+                                        .expect("channel closed");
                                 }
                             }
                             ProtoEvent::Input(event) => {
@@ -236,7 +243,11 @@ impl ListenTask {
                         }
                     }
                     Some(ListenEvent::Accept { addr, handle, fingerprint }) => {
-                        peers.remove(&addr);
+                        if peers.remove(&addr).is_some_and(|peer| peer.entered) {
+                            self.event_tx
+                                .send(EmulationEvent::Left { addr })
+                                .expect("channel closed");
+                        }
                         // release what the peer still held when its last connection
                         // dropped, its timeout no longer does once this one is active
                         self.emulation_proxy.remove(handle);
@@ -272,6 +283,9 @@ impl ListenTask {
                             // its key-up events are no longer accepted
                             if std::mem::take(&mut peer.entered) {
                                 self.emulation_proxy.remove(peer.handle);
+                                self.event_tx
+                                    .send(EmulationEvent::Left { addr })
+                                    .expect("channel closed");
                             }
                             self.listener.reply(addr, peer.rejection()).await;
                         }

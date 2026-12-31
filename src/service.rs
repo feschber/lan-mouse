@@ -403,7 +403,17 @@ impl Service {
                         pos,
                     });
                 } else {
-                    self.update_incoming(addr, pos, fingerprint);
+                    let handle = self.update_incoming(addr, pos, fingerprint);
+                    self.capture.set_incoming_entered(handle, true);
+                }
+            }
+            EmulationEvent::Left { addr } => {
+                if let Some((&handle, _)) = self
+                    .incoming_conn_info
+                    .iter()
+                    .find(|(_, incoming)| incoming.addr == addr)
+                {
+                    self.capture.set_incoming_entered(handle, false);
                 }
             }
             EmulationEvent::Disconnected { addr } => {
@@ -524,7 +534,12 @@ impl Service {
 
     const ENTER_HANDLE_BEGIN: u64 = u64::MAX / 2 + 1;
 
-    fn add_incoming(&mut self, addr: SocketAddr, pos: Position, fingerprint: String) {
+    fn add_incoming(
+        &mut self,
+        addr: SocketAddr,
+        pos: Position,
+        fingerprint: String,
+    ) -> ClientHandle {
         let handle = Self::ENTER_HANDLE_BEGIN + self.next_trigger_handle;
         self.next_trigger_handle += 1;
         self.capture.create(handle, pos, CaptureType::EnterOnly);
@@ -537,33 +552,33 @@ impl Service {
                 pos,
             },
         );
+        handle
     }
 
-    fn update_incoming(&mut self, addr: SocketAddr, pos: Position, fingerprint: String) {
-        let incoming = self
+    fn update_incoming(
+        &mut self,
+        addr: SocketAddr,
+        pos: Position,
+        fingerprint: String,
+    ) -> ClientHandle {
+        let (&handle, incoming) = self
             .incoming_conn_info
-            .iter_mut()
+            .iter()
             .find(|(_, i)| i.addr == addr)
-            .map(|(_, i)| i)
             .expect("no such client");
-        let mut changed = false;
-        if incoming.fingerprint != fingerprint {
-            incoming.fingerprint = fingerprint.clone();
-            changed = true;
-        }
-        if incoming.pos != pos {
-            incoming.pos = pos;
-            changed = true;
-        }
+        let changed = incoming.fingerprint != fingerprint || incoming.pos != pos;
         if changed {
             self.remove_incoming(addr);
-            self.add_incoming(addr, pos, fingerprint.clone());
+            let new_handle = self.add_incoming(addr, pos, fingerprint.clone());
             self.notify_frontend(FrontendEvent::IncomingDisconnected(addr));
             self.notify_frontend(FrontendEvent::DeviceEntered {
                 fingerprint,
                 addr,
                 pos,
             });
+            new_handle
+        } else {
+            handle
         }
     }
 
