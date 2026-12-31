@@ -41,8 +41,8 @@ pub(crate) enum ICaptureEvent {
     /// [`ICaptureEvent::ClientEntered`] for the leave side
     /// and fires on every release path (release-bind chord,
     /// remote `Leave`, explicit `Release` request, send
-    /// failure, or destroy of the active capture), provided
-    /// that the client was entered before.
+    /// failure, capture failure, or destroy of the active
+    /// capture), provided that the client was entered before.
     ClientLeft(u64),
 }
 
@@ -213,15 +213,16 @@ impl CaptureTask {
             tokio::select! {
                 event = self.capture.event() => match event {
                     CaptureProxyEvent::Enabled => self.send_event(ICaptureEvent::CaptureEnabled),
-                    CaptureProxyEvent::Disabled => self.send_event(ICaptureEvent::CaptureDisabled),
+                    CaptureProxyEvent::Disabled => {
+                        self.send_event(ICaptureEvent::CaptureDisabled);
+                        // the active client does not notice that capture failed
+                        self.release_capture().await;
+                    }
                     CaptureProxyEvent::Capture(handle, event) => {
                         self.handle_capture_event(handle, event).await
                     }
                 },
-                // responses are only relevant while we are capturing
-                (handle, event) = self.conn.recv(), if self.capture.is_enabled() => {
-                    self.handle_response(handle, event).await
-                }
+                (handle, event) = self.conn.recv() => self.handle_response(handle, event).await,
                 r = self.request_rx.recv() => self.handle_request(r.expect("channel closed")).await,
                 _ = self.cancellation_token.cancelled() => break,
             }
@@ -350,9 +351,6 @@ impl CaptureTask {
     }
 
     async fn release_capture_with(&mut self, notify_peer: bool) {
-        if !self.capture.is_enabled() {
-            return;
-        }
         // If we have an active client, notify them we're leaving
         if let Some(handle) = self.active_client.take() {
             // Surface the leave to the service layer so it can fire
