@@ -508,6 +508,7 @@ async fn do_capture_session(
                         },
                         _ = wait_for_deactivation(&mut deactivated, activated.activation_id()) => {
                             log::debug!("deactivated by the compositor");
+                            current_pos.take();
                             send_end(event_tx, pos);
                             continue;
                         },
@@ -523,6 +524,9 @@ async fn do_capture_session(
                         },
                     }
 
+                    // input of the next capture may arrive before its activation
+                    // and must not be attributed to this position
+                    current_pos.take();
                     release_capture(input_capture, session, activated, pos).await?;
 
                 }
