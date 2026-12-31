@@ -218,9 +218,8 @@ impl Service {
 
         #[cfg(windows)]
         let close_requested = crate::close_request::listen()?;
-        // other systems send signals
-        #[cfg(not(windows))]
-        let close_requested = CancellationToken::new();
+        #[cfg(unix)]
+        let close_requested = listen_for_sigterm()?;
 
         loop {
             tokio::select! {
@@ -732,6 +731,19 @@ impl Service {
         let Some(cmd) = cmd else { return };
         self.hooks.spawn(handle, kind, cmd);
     }
+}
+
+/// Returns a token that is cancelled on `SIGTERM`, e.g. when systemd stops the service.
+#[cfg(unix)]
+fn listen_for_sigterm() -> io::Result<CancellationToken> {
+    let mut sigterm = signal::unix::signal(signal::unix::SignalKind::terminate())?;
+    let token = CancellationToken::new();
+    let close_requested = token.clone();
+    tokio::task::spawn_local(async move {
+        sigterm.recv().await;
+        close_requested.cancel();
+    });
+    Ok(token)
 }
 
 /// how long later hooks wait for a hook to exit
