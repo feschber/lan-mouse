@@ -17,7 +17,7 @@ use toml;
 use toml_edit::{self, DocumentMut};
 
 use lan_mouse_cli::CliArgs;
-use lan_mouse_ipc::{DEFAULT_PORT, Position};
+use lan_mouse_ipc::{Backends, DEFAULT_PORT, Position};
 
 use input_event::scancode::{
     self,
@@ -260,6 +260,71 @@ impl Display for EmulationBackend {
             EmulationBackend::MacOs => write!(f, "macos"),
             EmulationBackend::Dummy => write!(f, "dummy"),
         }
+    }
+}
+
+/// A backend that can be selected in the config file and by frontends.
+pub(crate) trait SelectableBackend: ValueEnum + Serialize + PartialEq + 'static {
+    /// the corresponding type of the capture / emulation crate
+    type Backend: From<Self> + PartialEq;
+
+    /// whether the backend is offered to the user
+    fn is_offered(&self) -> bool;
+
+    /// name in the config file
+    fn name(&self) -> String {
+        match toml::Value::try_from(self) {
+            Ok(toml::Value::String(name)) => name,
+            _ => unreachable!("backends are serialized as strings"),
+        }
+    }
+
+    fn from_name(name: &str) -> Option<Self> {
+        let mut variants = Self::value_variants().iter();
+        variants.find(|b| b.name() == name).cloned()
+    }
+
+    fn from_backend(backend: Self::Backend) -> Option<Self> {
+        let mut variants = Self::value_variants().iter();
+        variants.find(|&b| backend == b.clone().into()).cloned()
+    }
+
+    /// state of the backends for frontends
+    fn backends(selected: Option<Self>, active: Option<Self>) -> Backends {
+        Backends {
+            available: Self::value_variants()
+                .iter()
+                .filter(|&b| b.is_offered() || selected.as_ref() == Some(b))
+                .map(Self::name)
+                .collect(),
+            selected: selected.map(|b| b.name()),
+            active: active.map(|b| b.name()),
+        }
+    }
+}
+
+impl SelectableBackend for CaptureBackend {
+    type Backend = input_capture::Backend;
+
+    fn is_offered(&self) -> bool {
+        match self {
+            // not implemented yet
+            #[cfg(x11_capture)]
+            Self::X11 => false,
+            // only useful for testing
+            Self::Dummy => false,
+            #[allow(unreachable_patterns)]
+            _ => true,
+        }
+    }
+}
+
+impl SelectableBackend for EmulationBackend {
+    type Backend = input_emulation::Backend;
+
+    fn is_offered(&self) -> bool {
+        // only useful for testing
+        *self != Self::Dummy
     }
 }
 
@@ -554,6 +619,22 @@ impl Config {
             .authorized_fingerprints = Some(fingerprints);
     }
 
+    /// set the capture backend, replaces an override by the command line arguments
+    pub fn set_capture_backend(&mut self, backend: Option<CaptureBackend>) {
+        self.args.capture_backend = None;
+        self.config_toml
+            .get_or_insert_with(Default::default)
+            .capture_backend = backend;
+    }
+
+    /// set the emulation backend, replaces an override by the command line arguments
+    pub fn set_emulation_backend(&mut self, backend: Option<EmulationBackend>) {
+        self.args.emulation_backend = None;
+        self.config_toml
+            .get_or_insert_with(Default::default)
+            .emulation_backend = backend;
+    }
+
     /// set the listen port
     pub fn set_port(&mut self, port: u16) {
         if self.config_toml.is_none() {
@@ -690,6 +771,36 @@ mod tests {
             config.authorized_fingerprints(),
             HashMap::from([("bc:05:ab:7a".to_string(), "laptop".to_string())])
         );
+    }
+
+    #[test]
+    fn backend_names_match_the_config_file() {
+        for backend in CaptureBackend::value_variants() {
+            let config: ConfigToml =
+                toml::from_str(&format!("capture_backend = \"{}\"", backend.name())).unwrap();
+            assert_eq!(config.capture_backend, Some(*backend));
+            assert_eq!(CaptureBackend::from_name(&backend.name()), Some(*backend));
+            let converted = CaptureBackend::from_backend((*backend).into());
+            assert_eq!(converted, Some(*backend));
+        }
+        for backend in EmulationBackend::value_variants() {
+            let config: ConfigToml =
+                toml::from_str(&format!("emulation_backend = \"{}\"", backend.name())).unwrap();
+            assert_eq!(config.emulation_backend, Some(*backend));
+            assert_eq!(EmulationBackend::from_name(&backend.name()), Some(*backend));
+            let converted = EmulationBackend::from_backend((*backend).into());
+            assert_eq!(converted, Some(*backend));
+        }
+        assert_eq!(CaptureBackend::from_name("unknown"), None);
+    }
+
+    #[test]
+    fn hidden_backends_are_offered_if_selected() {
+        let backends = CaptureBackend::backends(None, None);
+        assert!(!backends.available.contains(&"dummy".to_owned()));
+        let backends = CaptureBackend::backends(Some(CaptureBackend::Dummy), None);
+        assert!(backends.available.contains(&"dummy".to_owned()));
+        assert_eq!(backends.selected.as_deref(), Some("dummy"));
     }
 
     #[test]

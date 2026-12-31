@@ -50,8 +50,8 @@ pub(crate) enum EmulationEvent {
     PortChanged(Result<u16, ListenerCreationError>),
     /// emulation was disabled
     EmulationDisabled,
-    /// emulation was enabled
-    EmulationEnabled,
+    /// emulation was enabled, using the given backend
+    EmulationEnabled(input_emulation::Backend),
     /// capture should be released
     ReleaseNotify,
     /// peer sent us a Hello with its build commit hash. Used to
@@ -69,6 +69,7 @@ pub(crate) enum EmulationEvent {
 
 enum EmulationRequest {
     Reenable,
+    SetBackend(Option<input_emulation::Backend>),
     Release(SocketAddr),
     ChangePort(u16),
     Terminate,
@@ -107,6 +108,13 @@ impl Emulation {
     pub(crate) fn reenable(&self) {
         self.request_tx
             .send(EmulationRequest::Reenable)
+            .expect("channel closed");
+    }
+
+    /// switch to another backend, chosen automatically if it is `None`
+    pub(crate) fn set_backend(&self, backend: Option<input_emulation::Backend>) {
+        self.request_tx
+            .send(EmulationRequest::SetBackend(backend))
             .expect("channel closed");
     }
 
@@ -258,7 +266,7 @@ impl ListenTask {
                 }}
                 event = self.emulation_proxy.event() => {
                     let event = match event {
-                        EmulationProxyEvent::Enabled => EmulationEvent::EmulationEnabled,
+                        EmulationProxyEvent::Enabled(backend) => EmulationEvent::EmulationEnabled(backend),
                         EmulationProxyEvent::Disabled => EmulationEvent::EmulationDisabled,
                     };
                     self.event_tx.send(event).expect("channel closed");
@@ -266,6 +274,7 @@ impl ListenTask {
                 request = self.request_rx.recv() => match request.expect("channel closed") {
                     // reenable emulation
                     EmulationRequest::Reenable => self.emulation_proxy.reenable(),
+                    EmulationRequest::SetBackend(backend) => self.emulation_proxy.set_backend(backend),
                     // notify the other end that we hit a barrier (should release capture)
                     EmulationRequest::Release(addr) => {
                         if let Some(peer) = peers.get_mut(&addr) {

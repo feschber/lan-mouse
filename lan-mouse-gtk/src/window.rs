@@ -11,8 +11,8 @@ use gtk::{
 };
 
 use lan_mouse_ipc::{
-    ClientConfig, ClientHandle, ClientState, DEFAULT_PORT, FrontendRequest, FrontendRequestWriter,
-    Position,
+    Backends, ClientConfig, ClientHandle, ClientState, DEFAULT_PORT, FrontendRequest,
+    FrontendRequestWriter, Position,
 };
 
 use crate::{
@@ -441,6 +441,14 @@ impl Window {
     pub(super) fn set_emulation(&self, active: bool) {
         self.imp().emulation_active.replace(active);
         self.update_capture_emulation_status();
+    }
+
+    pub(super) fn set_capture_backends(&self, backends: &Backends) {
+        self.imp().set_capture_backends(backends);
+    }
+
+    pub(super) fn set_emulation_backends(&self, backends: &Backends) {
+        self.imp().set_emulation_backends(backends);
     }
 
     #[cfg(target_os = "macos")]

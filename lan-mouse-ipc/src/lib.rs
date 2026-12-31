@@ -189,6 +189,17 @@ pub struct ClientState {
     pub peer_commit: Option<[u8; 8]>,
 }
 
+/// Backends for input capture or input emulation, by their name in the config file.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Backends {
+    /// backends to choose from
+    pub available: Vec<String>,
+    /// configured backend, `None` if it is chosen automatically
+    pub selected: Option<String>,
+    /// backend in use, `None` if capture / emulation is disabled
+    pub active: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum FrontendEvent {
     /// a client was created
@@ -209,6 +220,10 @@ pub enum FrontendEvent {
     CaptureStatus(Status),
     /// emulation status
     EmulationStatus(Status),
+    /// the input capture backends changed
+    CaptureBackends(Backends),
+    /// the input emulation backends changed
+    EmulationBackends(Backends),
     /// authorized public key fingerprints have been updated
     AuthorizedUpdated(HashMap<String, String>),
     /// public key fingerprint of this device
@@ -256,6 +271,10 @@ pub enum FrontendRequest {
     EnableCapture,
     /// request reenabling input emulation
     EnableEmulation,
+    /// change the input capture backend (`None`: choose automatically)
+    SetCaptureBackend(Option<String>),
+    /// change the input emulation backend (`None`: choose automatically)
+    SetEmulationBackend(Option<String>),
     /// synchronize all state
     Sync,
     /// authorize fingerprint (description, fingerprint)
