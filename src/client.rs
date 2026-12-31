@@ -248,6 +248,15 @@ impl ClientManager {
         }
     }
 
+    /// whether the hostname should be resolved (again) before connecting:
+    /// the known addresses of a disconnected client may be outdated
+    pub(crate) fn needs_lookup(&self, handle: ClientHandle) -> bool {
+        self.clients
+            .borrow()
+            .get(&handle)
+            .is_some_and(|(_, s)| s.active_addr.is_none() && !s.resolving)
+    }
+
     /// get the enter hook command
     pub(crate) fn get_enter_cmd(&self, handle: ClientHandle) -> Option<String> {
         self.clients
@@ -352,6 +361,24 @@ impl ClientManager {
 mod tests {
     use super::*;
     use futures::FutureExt;
+
+    #[test]
+    fn disconnected_clients_are_looked_up_again() {
+        let clients = ClientManager::default();
+        let handle = clients.add_client();
+        clients.set_dns_ips(handle, vec!["192.168.0.2".parse().unwrap()]);
+        assert!(clients.needs_lookup(handle));
+
+        clients.set_resolving(handle, true);
+        assert!(!clients.needs_lookup(handle));
+        clients.set_resolving(handle, false);
+
+        clients.set_active_addr(handle, Some("192.168.0.2:4242".parse().unwrap()));
+        assert!(!clients.needs_lookup(handle));
+
+        clients.remove_client(handle);
+        assert!(!clients.needs_lookup(handle));
+    }
 
     #[test]
     fn connection_changes_are_reported_once() {
