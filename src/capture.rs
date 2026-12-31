@@ -29,7 +29,7 @@ pub(crate) enum ICaptureEvent {
     CaptureDisabled,
     /// capture disabled
     CaptureEnabled,
-    /// A (new) client was entered and acknowledged the connection.
+    /// A (new) client was entered and is connected.
     /// In contrast to [`ICaptureEvent::CaptureBegin`] this
     /// event is not triggered for unreachable clients and only
     /// when the capture was explicitly released in the meantime by
@@ -90,7 +90,7 @@ impl Capture {
             event_tx,
             request_rx,
             release_bind,
-            state: Default::default(),
+            serial: 0,
         };
         let task = spawn_local(capture_task.run());
         Self {
@@ -174,7 +174,8 @@ struct CaptureTask {
     event_tx: Sender<ICaptureEvent>,
     release_bind: Vec<scancode::Linux>,
     request_rx: Receiver<CaptureRequest>,
-    state: State,
+    /// serial of the last [`ProtoEvent::Enter`]
+    serial: u32,
 }
 
 impl CaptureTask {
@@ -262,29 +263,28 @@ impl CaptureTask {
 
     async fn handle_response(&mut self, handle: CaptureHandle, event: ProtoEvent) {
         // we only care about events coming from the client we are currently connected to
-        if self.active_client.is_some_and(|active| active != handle) {
+        if self.active_client != Some(handle) {
             return;
         }
 
-        // only `Ack` and `Leave` are relevant
-        match event {
-            // connection acknowlegded => set state to Sending
-            // (a late `Ack` may arrive after the client was already left)
-            ProtoEvent::Ack(_) => {
-                if self.active_client.is_some() && self.state != State::Sending {
-                    log::info!("client {handle} acknowledged the connection!");
-                    self.state = State::Sending;
-                    self.send_event(ICaptureEvent::ClientEntered(handle));
-                }
-            }
-            // client disconnected
-            ProtoEvent::Leave(_) => {
-                if self.capture.is_active() {
-                    log::info!("releasing capture: left remote client device region");
-                }
+        // only `Leave` is relevant
+        if let ProtoEvent::Leave(serial) = event {
+            // older versions always send 0
+            if serial == 0 || serial == self.serial {
+                log::info!("releasing capture: left remote client device region");
                 self.release_capture().await;
+            } else {
+                // refers to an earlier entry => `Enter` got lost or did not arrive yet
+                log::debug!("client {handle} does not know that it was entered");
+                self.send(self.enter_event(handle), handle).await;
             }
-            _ => {}
+        }
+    }
+
+    fn enter_event(&self, handle: CaptureHandle) -> ProtoEvent {
+        ProtoEvent::Enter {
+            position: to_proto_pos(self.get_pos(handle).opposite()),
+            serial: self.serial,
         }
     }
 
@@ -316,24 +316,26 @@ impl CaptureTask {
             return;
         }
 
-        // activated a new client
-        if event == CaptureEvent::Begin && Some(handle) != self.active_client {
-            self.state = State::WaitingForAck;
-            self.active_client.replace(handle);
+        match event {
+            CaptureEvent::Begin => {
+                self.serial += 1;
+                // activated a new client
+                if self.send(self.enter_event(handle), handle).await
+                    && self.active_client.replace(handle) != Some(handle)
+                {
+                    self.send_event(ICaptureEvent::ClientEntered(handle));
+                }
+            }
+            CaptureEvent::Input(e) => {
+                self.send(ProtoEvent::Input(e), handle).await;
+            }
         }
+    }
 
-        let opposite_pos = to_proto_pos(self.get_pos(handle).opposite());
-
-        let event = match event {
-            CaptureEvent::Begin => ProtoEvent::Enter(opposite_pos),
-            CaptureEvent::Input(e) => match self.state {
-                // connection not acknowledged, repeat `Enter` event
-                State::WaitingForAck => ProtoEvent::Enter(opposite_pos),
-                State::Sending => ProtoEvent::Input(e),
-            },
-        };
-
-        if let Err(e) = self.conn.send(event, handle).await {
+    /// Releases the capture and returns `false` if the client can not be reached.
+    async fn send(&mut self, event: ProtoEvent, handle: CaptureHandle) -> bool {
+        let result = self.conn.send(event, handle).await;
+        if let Err(e) = &result {
             const DUR: Duration = Duration::from_millis(500);
             debounce!(PREV_LOG, DUR, log::warn!("releasing capture: {e}"));
             // Funnel through release_capture so the leave_hook
@@ -344,6 +346,7 @@ impl CaptureTask {
             // each logs a warning on every edge crossing.
             self.release_capture_with(false).await;
         }
+        result.is_ok()
     }
 
     async fn release_capture(&mut self) {
@@ -356,10 +359,8 @@ impl CaptureTask {
             // Surface the leave to the service layer so it can fire
             // the per-client leave_hook. Sent before the network
             // teardown below so we never race against the peer
-            // disappearing. Without an `Ack` it was never entered.
-            if std::mem::take(&mut self.state) == State::Sending {
-                self.send_event(ICaptureEvent::ClientLeft(handle));
-            }
+            // disappearing.
+            self.send_event(ICaptureEvent::ClientLeft(handle));
             if !notify_peer {
                 self.capture.take_pressed_keys();
                 self.capture.release();
@@ -401,7 +402,7 @@ impl CaptureTask {
             }
 
             log::info!("sending Leave event to client {handle}");
-            if let Err(e) = self.conn.send(ProtoEvent::Leave(0), handle).await {
+            if let Err(e) = self.conn.send(ProtoEvent::Leave(self.serial), handle).await {
                 log::warn!("failed to send Leave to client {handle}: {e}");
             }
         }
@@ -411,15 +412,6 @@ impl CaptureTask {
 
 thread_local! {
     static PREV_LOG: Cell<Option<Instant>> = const { Cell::new(None) };
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum State {
-    /// waiting for connection
-    #[default]
-    WaitingForAck,
-    /// connected
-    Sending,
 }
 
 fn to_capture_pos(pos: lan_mouse_ipc::Position) -> input_capture::Position {

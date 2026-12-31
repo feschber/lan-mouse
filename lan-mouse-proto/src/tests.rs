@@ -77,7 +77,13 @@ fn golden() -> Vec<(ProtoEvent, Vec<u8>)> {
         (ProtoEvent::Ping, vec![6]),
         (ProtoEvent::Pong(true), vec![7, 1]),
         (ProtoEvent::Pong(false), vec![7, 0]),
-        (ProtoEvent::Enter(Position::Right), vec![8, 1]),
+        (
+            ProtoEvent::Enter {
+                position: Position::Right,
+                serial: 0x0102_0304,
+            },
+            vec![8, 1, 1, 2, 3, 4],
+        ),
         (ProtoEvent::Leave(0x0102_0304), vec![9, 1, 2, 3, 4]),
         (ProtoEvent::Ack(7), vec![10, 0, 0, 0, 7]),
         (
@@ -101,6 +107,16 @@ fn decoding_matches_wire_format() {
     for (event, bytes) in golden() {
         assert_eq!(decode(&bytes).unwrap(), event, "decoding of {bytes:?}");
     }
+}
+
+#[test]
+fn enter_without_serial() {
+    // sent by versions up to v0.12.0
+    let expected = ProtoEvent::Enter {
+        position: Position::Right,
+        serial: 0,
+    };
+    assert_eq!(decode(&[8, 1]).unwrap(), expected);
 }
 
 #[test]
@@ -145,10 +161,19 @@ fn round_trip_edge_values() {
             locked: u32::MAX,
             group: 0,
         }),
-        ProtoEvent::Enter(Position::Left),
-        ProtoEvent::Enter(Position::Top),
-        ProtoEvent::Enter(Position::Bottom),
-        ProtoEvent::Leave(u32::MAX),
+        ProtoEvent::Enter {
+            position: Position::Left,
+            serial: 0,
+        },
+        ProtoEvent::Enter {
+            position: Position::Top,
+            serial: 1,
+        },
+        ProtoEvent::Enter {
+            position: Position::Bottom,
+            serial: u32::MAX,
+        },
+        ProtoEvent::Leave(NOT_ENTERED),
         ProtoEvent::Ack(0),
         ProtoEvent::Hello { commit: [0xff; 8] },
     ];

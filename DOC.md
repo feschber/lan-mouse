@@ -75,3 +75,15 @@ This ensures that
 - b) As soon as a virtual input enters another client, lan-mouse will stop receiving events,
 which ensures clients can only be controlled directly and not indirectly through other clients.
 
+### Entering and leaving a device
+Events are sent over UDP, so any of them can get lost. In addition, some input is still on
+its way when a device is left. To tell this input apart from that of a new entry, the
+sending device numbers its entries:
+
+- The sender sends `Enter` with the next number, directly followed by input.
+- The receiver releases its own capture and accepts input until the entry is over, i.e. until
+the sender sends `Leave` or the cursor returns to the sender, in which case the receiver sends `Leave`.
+- Any other input is ignored and answered with a `Leave` that contains the number of the last entry
+the receiver knows about. If this is the current one, the sender releases its capture. Otherwise the
+`Enter` got lost and the sender repeats it.
+

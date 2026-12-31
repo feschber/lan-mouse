@@ -147,6 +147,7 @@ impl LanMouseConnection {
                     Err(e) => {
                         log::warn!("client {handle} failed to send: {e}");
                         disconnect(&self.client_manager, handle, addr, &self.conns).await;
+                        return Err(LanMouseConnectionError::NotConnected);
                     }
                 }
                 log::trace!("{event} >->->->->- {addr}");
@@ -375,7 +376,9 @@ mod tests {
             if let ListenEvent::Msg { event, addr, .. } = event {
                 match event {
                     ProtoEvent::Ping => listener.reply(addr, ProtoEvent::Pong(true)).await,
-                    ProtoEvent::Enter(_) => listener.reply(addr, ProtoEvent::Ack(0)).await,
+                    ProtoEvent::Enter { serial, .. } => {
+                        listener.reply(addr, ProtoEvent::Ack(serial)).await
+                    }
                     _ => {}
                 }
             }
@@ -413,11 +416,11 @@ mod tests {
     }
 
     async fn enter(connection: &LanMouseConnection, handle: ClientHandle) {
-        while connection
-            .send(ProtoEvent::Enter(Position::Left), handle)
-            .await
-            .is_err()
-        {
+        let enter = ProtoEvent::Enter {
+            position: Position::Left,
+            serial: 1,
+        };
+        while connection.send(enter, handle).await.is_err() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
