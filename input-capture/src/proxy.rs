@@ -26,7 +26,8 @@ use crate::{
 pub enum CaptureProxyEvent {
     /// input capture is now available
     Enabled,
-    /// input capture is no longer available
+    /// Input capture is no longer available. Keys that were pressed until then
+    /// are still returned by [`InputCaptureProxy::take_pressed_keys`].
     Disabled,
     /// event from the given capture
     Capture(CaptureHandle, CaptureEvent),
@@ -54,7 +55,6 @@ pub struct InputCaptureProxy {
     /// captures and the number of the request that created them
     captures: HashMap<CaptureHandle, u64>,
     /// updated by [`InputCaptureProxy::event`]
-    enabled: bool,
     active: bool,
     /// keys pressed according to the events returned by [`InputCaptureProxy::event`]
     pressed_keys: HashSet<scancode::Linux>,
@@ -106,7 +106,6 @@ impl InputCaptureProxy {
             last_request: 0,
             released: 0,
             captures: Default::default(),
-            enabled: false,
             active: false,
             pressed_keys: Default::default(),
         }
@@ -121,13 +120,10 @@ impl InputCaptureProxy {
         loop {
             let (request, event) = self.events.pop().await;
             match event {
-                CaptureProxyEvent::Enabled => self.enabled = true,
-                CaptureProxyEvent::Disabled => {
-                    self.enabled = false;
-                    // the next backend starts without any of this state
-                    self.active = false;
-                    self.pressed_keys.clear();
-                }
+                // the new backend starts without any pressed keys
+                CaptureProxyEvent::Enabled => self.pressed_keys.clear(),
+                // pressed keys are kept, so that they can still be released
+                CaptureProxyEvent::Disabled => self.active = false,
                 CaptureProxyEvent::Capture(handle, event) => {
                     // captured before this capture was created
                     if self.captures.get(&handle).is_none_or(|&c| request < c) {
@@ -157,12 +153,6 @@ impl InputCaptureProxy {
             }
             _ => {}
         }
-    }
-
-    /// whether input capture is currently available,
-    /// according to the last [`InputCaptureProxy::event`]
-    pub fn is_enabled(&self) -> bool {
-        self.enabled
     }
 
     /// whether a capture was entered and not released since
@@ -559,7 +549,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn error_resets_active_and_pressed_keys() {
+    async fn error_resets_active_but_keeps_pressed_keys() {
         local(async {
             let (mut proxy, tx, _) = proxy();
             proxy.create(1, Position::Left);
@@ -575,7 +565,9 @@ mod tests {
             tx.try_send(Err(CaptureError::EndOfStream)).unwrap();
             assert_eq!(proxy.event().await, CaptureProxyEvent::Disabled);
             assert!(!proxy.is_active());
-            assert!(!proxy.keys_pressed(&[scancode::Linux::KeyA]));
+            // must still be released on the remote device
+            let pressed = proxy.take_pressed_keys();
+            assert_eq!(pressed, HashSet::from([scancode::Linux::KeyA]));
             proxy.terminate().await;
         })
         .await
