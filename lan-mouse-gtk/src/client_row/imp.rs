@@ -11,9 +11,10 @@ use std::sync::OnceLock;
 
 use crate::client_object::ClientObject;
 
-const MAX_IPS_PER_LINE: usize = 2;
 /// length of `255.255.255.255`
-const MAX_IPV4_CHARS: i32 = 15;
+const MAX_IPV4_CHARS: usize = 15;
+/// roughly as wide as an IPv4 address, whose digits are narrower than average
+const SHORTENED_IPV6_CHARS: i32 = 12;
 
 #[derive(CompositeTemplate, Default)]
 #[template(resource = "/de/feschber/LanMouse/client_row.ui")]
@@ -212,13 +213,13 @@ impl ClientRow {
         self.enable_switch.unblock_signal(handler);
     }
 
-    pub(super) fn set_ips(&self, ips: &[String], active_ip: Option<&str>) {
+    pub(super) fn set_ips(&self, ips: &[String], active_ip: Option<&str>, max_per_line: usize) {
         // `FlowBox::remove_all` and `FlowBox::append` require newer gtk versions
         while let Some(child) = self.ip_list.first_child() {
             self.ip_list.remove(&child);
         }
         // the row reserves space for this many addresses, even if there are fewer
-        let per_line = ips.len().clamp(1, MAX_IPS_PER_LINE);
+        let per_line = ips.len().clamp(1, max_per_line);
         self.ip_list.set_max_children_per_line(per_line as u32);
 
         if ips.is_empty() {
@@ -235,15 +236,16 @@ impl ClientRow {
     }
 
     fn add_ip_pill(&self, text: &str, tooltip: &str, class: Option<&str>) {
-        // show IPv4 addresses in full, shorten IPv6 addresses
-        let width = (text.chars().count() as i32).min(MAX_IPV4_CHARS);
         let label = gtk::Label::builder()
             .label(text)
             .tooltip_text(tooltip)
-            .ellipsize(gtk::pango::EllipsizeMode::Middle)
-            .width_chars(width)
-            .max_width_chars(width)
             .build();
+        // show IPv4 addresses in full, shorten IPv6 addresses
+        if text.len() > MAX_IPV4_CHARS {
+            label.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+            label.set_width_chars(SHORTENED_IPV6_CHARS);
+            label.set_max_width_chars(SHORTENED_IPV6_CHARS);
+        }
         label.add_css_class("ip-pill");
         if let Some(class) = class {
             label.add_css_class(class);
