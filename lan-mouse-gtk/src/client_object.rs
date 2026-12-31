@@ -2,6 +2,7 @@ mod imp;
 
 use adw::subclass::prelude::*;
 use gtk::glib::{self, Object};
+use std::net::IpAddr;
 
 use lan_mouse_ipc::{ClientConfig, ClientHandle, ClientState};
 
@@ -17,14 +18,8 @@ impl ClientObject {
             .property("port", client.port as u32)
             .property("position", client.pos.to_string())
             .property("active", state.active)
-            .property(
-                "ips",
-                state
-                    .ips
-                    .iter()
-                    .map(|ip| ip.to_string())
-                    .collect::<Vec<_>>(),
-            )
+            .property("active-ip", state.active_addr.map(|a| a.ip().to_string()))
+            .property("ips", sorted_ips(state.ips))
             .property("resolving", state.resolving)
             .property("peer-commit", peer_commit_to_string(state.peer_commit))
             .build()
@@ -33,6 +28,13 @@ impl ClientObject {
     pub fn get_data(&self) -> ClientData {
         self.imp().data.borrow().clone()
     }
+}
+
+/// The addresses as strings in a stable order (IPv4 before IPv6).
+pub fn sorted_ips(ips: impl IntoIterator<Item = IpAddr>) -> Vec<String> {
+    let mut ips = ips.into_iter().collect::<Vec<_>>();
+    ips.sort();
+    ips.into_iter().map(|ip| ip.to_string()).collect()
 }
 
 /// Render the 8-byte ASCII commit hash carried in
@@ -52,5 +54,7 @@ pub struct ClientData {
     pub position: String,
     pub resolving: bool,
     pub ips: Vec<String>,
+    /// address of the current connection, if any
+    pub active_ip: Option<String>,
     pub peer_commit: Option<String>,
 }
