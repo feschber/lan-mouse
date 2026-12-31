@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use bitflags::bitflags;
 use std::collections::HashMap;
 use std::fs::File;
-use std::io;
+use std::io::{self, Write};
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::FileExt;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -42,6 +42,16 @@ use input_event::{Event, KeyboardEvent, PointerEvent, scancode};
 use super::EmulationHandle;
 use super::error::WaylandBindError;
 
+/// Used until the seat has a keymap, i.e. until a keyboard is connected.
+/// The compositor resolves the includes.
+const FALLBACK_KEYMAP: &str = r#"xkb_keymap {
+    xkb_keycodes { include "evdev+aliases(qwerty)" };
+    xkb_types { include "complete" };
+    xkb_compat { include "complete" };
+    xkb_symbols { include "pc+us+inet(evdev)" };
+};
+"#;
+
 /// The keymap of the seat, passed on to the virtual keyboards.
 struct Keymap {
     format: u32,
@@ -63,6 +73,14 @@ impl Keymap {
             size,
             content,
         })
+    }
+
+    fn fallback() -> io::Result<Self> {
+        let mut content = FALLBACK_KEYMAP.as_bytes().to_vec();
+        content.push(0);
+        let fd = rustix::fs::memfd_create("lan-mouse-keymap", rustix::fs::MemfdFlags::CLOEXEC)?;
+        File::from(fd.try_clone()?).write_all(&content)?;
+        Self::new(KeymapFormat::XkbV1.into(), fd, content.len() as u32)
     }
 
     fn apply(&self, keyboard: &Vk) {
@@ -166,8 +184,13 @@ impl WlrootsEmulation {
             vkm,
             qh,
         };
-        while state.keymap.is_none() {
-            queue.blocking_dispatch(&mut state)?;
+        // receive the capabilities of the seat, then the keymap of its keyboard
+        queue.roundtrip(&mut state)?;
+        queue.roundtrip(&mut state)?;
+        // there is none without a keyboard, but the protocol requires one
+        if state.keymap.is_none() {
+            log::info!("the seat has no keyboard, using a US layout until one is connected");
+            state.keymap = Some(Keymap::fallback()?);
         }
         let state = Arc::new(Mutex::new(state));
         let events = handle_events(queue, conn.clone(), state.clone());
@@ -431,8 +454,8 @@ impl Dispatch<WlKeyboard, ()> for State {
         _: &QueueHandle<Self>,
     ) {
         if let wl_keyboard::Event::Keymap { format, fd, size } = event {
-            // the seat temporarily has no keymap, keep the last one
-            if state.keymap.is_some() && format != WEnum::Value(KeymapFormat::XkbV1) {
+            // the seat (temporarily) has no keymap, keep the last one
+            if format != WEnum::Value(KeymapFormat::XkbV1) {
                 return;
             }
             match Keymap::new(format.into(), fd, size) {
@@ -536,5 +559,20 @@ impl XMods {
 
     fn mask_pressed(&self) -> XMods {
         *self & (XMods::ShiftMask | XMods::ControlMask | XMods::Mod1Mask | XMods::Mod4Mask)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fallback_keymap_is_readable_and_terminated() {
+        let keymap = Keymap::fallback().unwrap();
+        assert_eq!(keymap.fd.metadata().unwrap().len(), keymap.size as u64);
+        assert_eq!(
+            keymap.content.strip_suffix(b"\0"),
+            Some(FALLBACK_KEYMAP.as_bytes())
+        );
     }
 }
