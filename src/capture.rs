@@ -66,6 +66,8 @@ enum CaptureRequest {
     Destroy(CaptureHandle),
     /// reenable input capture
     Reenable,
+    /// start capturing at a position without a pointer crossing
+    Activate(lan_mouse_ipc::Position),
     /// set release bind
     SetReleaseBind(Vec<scancode::Linux>),
 }
@@ -142,6 +144,13 @@ impl Capture {
     pub(crate) fn release(&self) {
         self.request_tx
             .send(CaptureRequest::Release)
+            .expect("channel closed");
+    }
+
+    /// enter the client at `pos` without moving the pointer there.
+    pub(crate) fn activate(&self, pos: lan_mouse_ipc::Position) {
+        self.request_tx
+            .send(CaptureRequest::Activate(pos))
             .expect("channel closed");
     }
 
@@ -246,6 +255,14 @@ impl CaptureTask {
         match request {
             CaptureRequest::Reenable => self.capture.reenable(),
             CaptureRequest::Release => self.release_capture().await,
+            CaptureRequest::Activate(pos) => {
+                if self.active_client.is_some() {
+                    log::debug!("already capturing, ignoring activate request for {pos}");
+                } else {
+                    log::info!("activating capture at {pos}");
+                    self.capture.activate(to_capture_pos(pos));
+                }
+            }
             CaptureRequest::Create(h, p, t) => {
                 self.add_capture(h, p, t);
                 self.capture.create(h, p);

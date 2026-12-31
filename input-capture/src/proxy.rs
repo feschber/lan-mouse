@@ -1,5 +1,5 @@
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{HashMap, HashSet, VecDeque},
     future::Future,
     rc::Rc,
@@ -58,6 +58,8 @@ pub struct InputCaptureProxy {
     active: bool,
     /// keys pressed according to the events returned by [`InputCaptureProxy::event`]
     pressed_keys: HashSet<scancode::Linux>,
+    /// whether the active backend supports [`InputCaptureProxy::activate`]
+    can_activate: Rc<Cell<bool>>,
 }
 
 enum CaptureRequest {
@@ -65,6 +67,7 @@ enum CaptureRequest {
     Destroy(CaptureHandle),
     Release,
     Reenable,
+    Activate(Position),
 }
 
 impl InputCaptureProxy {
@@ -89,6 +92,7 @@ impl InputCaptureProxy {
         let (request_tx, request_rx) = unbounded_channel();
         let events = Rc::new(EventQueue::default());
         let cancellation_token = CancellationToken::new();
+        let can_activate = Rc::new(Cell::new(false));
         let task = ProxyTask {
             new_capture,
             cancellation_token: cancellation_token.clone(),
@@ -96,6 +100,7 @@ impl InputCaptureProxy {
             events: events.clone(),
             captures: Default::default(),
             last_request: 0,
+            can_activate: can_activate.clone(),
         };
         Self {
             request_tx,
@@ -108,6 +113,7 @@ impl InputCaptureProxy {
             captures: Default::default(),
             active: false,
             pressed_keys: Default::default(),
+            can_activate,
         }
     }
 
@@ -165,6 +171,16 @@ impl InputCaptureProxy {
     /// request input capture again, if it is disabled
     pub fn reenable(&mut self) {
         self.request(CaptureRequest::Reenable);
+    }
+
+    /// Start capturing at `pos` without a pointer crossing.
+    pub fn activate(&mut self, pos: Position) {
+        self.request(CaptureRequest::Activate(pos));
+    }
+
+    /// Whether the current capture backend supports [`InputCaptureProxy::activate`].
+    pub fn can_activate(&self) -> bool {
+        self.can_activate.get()
     }
 
     /// create a new capture with the given handle
@@ -292,6 +308,7 @@ struct ProxyTask<F> {
     captures: Vec<(CaptureHandle, Position)>,
     /// number of the last request that was handled
     last_request: u64,
+    can_activate: Rc<Cell<bool>>,
 }
 
 impl<F, Fut, E> ProxyTask<F>
@@ -320,6 +337,9 @@ where
                         CaptureRequest::Create(h, p) => self.captures.push((h, p)),
                         CaptureRequest::Destroy(h) => self.captures.retain(|&(c, _)| c != h),
                         CaptureRequest::Release => { /* nothing to do */ }
+                        CaptureRequest::Activate(_) => {
+                            log::warn!("cannot activate capture: input capture is disabled");
+                        }
                     },
                     _ = cancellation_token.cancelled() => return,
                 }
@@ -333,10 +353,12 @@ where
             r = (self.new_capture)() => r.map_err(Into::into)?,
             _ = self.cancellation_token.cancelled() => return Ok(()),
         };
+        self.can_activate.set(capture.can_activate());
         self.push(CaptureProxyEvent::Enabled);
         let result = self.do_capture_session(&mut capture).await;
         // FIXME replace with async drop when stabilized
         let terminated = capture.terminate().await;
+        self.can_activate.set(false);
         self.push(CaptureProxyEvent::Disabled);
         result?;
         Ok(terminated?)
@@ -370,6 +392,12 @@ where
                         capture.destroy(h).await?;
                     }
                     CaptureRequest::Release => capture.release().await?,
+                    CaptureRequest::Activate(pos) => {
+                        if let Err(e) = capture.activate(pos).await {
+                            // a backend that cannot be activated must not tear down the capture session
+                            log::warn!("could not activate capture at {pos}: {e}");
+                        }
+                    }
                 },
             }
         }
@@ -735,6 +763,26 @@ mod tests {
             drop(proxy);
             settle().await;
             assert!(*terminated.lock().unwrap());
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn unsupported_activate_does_not_disable_capture() {
+        local(async {
+            let (mut proxy, tx, _) = proxy();
+            proxy.create(1, Position::Left);
+            assert_eq!(proxy.event().await, CaptureProxyEvent::Enabled);
+            assert!(!proxy.can_activate());
+            proxy.activate(Position::Left);
+            settle().await;
+            send(&tx, CaptureEvent::Begin);
+            let event = timeout(Duration::from_secs(1), proxy.event()).await;
+            assert_eq!(
+                event,
+                Ok(CaptureProxyEvent::Capture(1, CaptureEvent::Begin))
+            );
+            proxy.terminate().await;
         })
         .await
     }

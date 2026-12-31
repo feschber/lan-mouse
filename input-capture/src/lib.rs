@@ -195,6 +195,30 @@ impl InputCapture {
         self.capture.release().await
     }
 
+    /// Start capturing at `pos` as if the pointer had moved onto the
+    /// screen edge at that position. Used by frontends to enter a
+    /// client from a key binding or IPC request instead of moving the
+    /// mouse across the barrier.
+    ///
+    /// Ignored while a capture is already active. The event stream
+    /// produces the same [`CaptureEvent::Begin`] a physical edge
+    /// crossing would, so downstream handling (enter hooks, release
+    /// bind, protocol `Enter`) is unchanged.
+    pub async fn activate(&mut self, pos: Position) -> Result<(), CaptureError> {
+        if self.active.is_some() {
+            return Ok(());
+        }
+        if !self.position_map.contains_key(&pos) {
+            return Err(CaptureError::NoCaptureAtPosition(pos));
+        }
+        self.capture.activate(pos)
+    }
+
+    /// Whether the active capture backend supports [`InputCapture::activate`].
+    pub fn can_activate(&self) -> bool {
+        self.capture.can_activate()
+    }
+
     /// Drain and return every key the capture has forwarded as
     /// down-but-not-up. The caller is expected to synthesize key-up
     /// events to the remote peer for each — otherwise the peer
@@ -306,6 +330,20 @@ trait Capture: Stream<Item = Result<(Position, CaptureEvent), CaptureError>> + U
 
     /// release mouse
     async fn release(&mut self) -> Result<(), CaptureError>;
+
+    /// start capturing at `pos` without a pointer crossing.
+    ///
+    /// Backends that can only observe the pointer (libei, for example,
+    /// delivers no input while no capture is active) leave the default
+    /// implementation in place and report [`CaptureError::ActivateUnsupported`].
+    fn activate(&mut self, _pos: Position) -> Result<(), CaptureError> {
+        Err(CaptureError::ActivateUnsupported)
+    }
+
+    /// whether [`Capture::activate`] is supported by this backend
+    fn can_activate(&self) -> bool {
+        false
+    }
 
     /// destroy the input capture
     async fn terminate(&mut self) -> Result<(), CaptureError>;
@@ -484,5 +522,41 @@ mod tests {
         let event = timeout(Duration::from_secs(1), capture.next()).await;
         let expected = (1, CaptureEvent::Begin);
         assert_eq!(event.expect("stalled").unwrap().unwrap(), expected);
+    }
+
+    #[tokio::test]
+    async fn activate_checks_position_backend_support_and_active_state() {
+        let (tx, rx) = mpsc::channel(10);
+        let mut capture = InputCapture {
+            capture: Box::new(TestCapture(rx)),
+            pressed_keys: Default::default(),
+            position_map: Default::default(),
+            id_map: Default::default(),
+            pending: Default::default(),
+            active: None,
+        };
+        capture.create(1, Position::Left).await.unwrap();
+
+        assert!(!capture.can_activate());
+        assert!(matches!(
+            capture.activate(Position::Right).await,
+            Err(CaptureError::NoCaptureAtPosition(Position::Right))
+        ));
+        assert!(matches!(
+            capture.activate(Position::Left).await,
+            Err(CaptureError::ActivateUnsupported)
+        ));
+
+        tx.send((Position::Left, CaptureEvent::Begin))
+            .await
+            .unwrap();
+        let event = timeout(Duration::from_secs(1), capture.next()).await;
+        assert_eq!(
+            event.expect("stalled").unwrap().unwrap(),
+            (1, CaptureEvent::Begin)
+        );
+        assert!(capture.active_pos().is_some());
+        assert!(capture.activate(Position::Right).await.is_ok());
+        assert!(capture.activate(Position::Left).await.is_ok());
     }
 }
