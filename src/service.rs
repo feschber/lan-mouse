@@ -1,7 +1,7 @@
 use crate::{
     capture::{Capture, CaptureType, ICaptureEvent},
     client::ClientManager,
-    config::{Config, ConfigClient},
+    config::{CaptureBackend, Config, ConfigClient, EmulationBackend, SelectableBackend},
     connect::LanMouseConnection,
     crypto,
     dns::{DnsEvent, DnsResolver},
@@ -64,6 +64,14 @@ pub struct Service {
     capture_status: Status,
     /// status of input emulation (enabled / disabled)
     emulation_status: Status,
+    /// selected capture backend (`None`: chosen automatically)
+    capture_backend: Option<CaptureBackend>,
+    /// capture backend in use
+    active_capture_backend: Option<CaptureBackend>,
+    /// selected emulation backend (`None`: chosen automatically)
+    emulation_backend: Option<EmulationBackend>,
+    /// emulation backend in use
+    active_emulation_backend: Option<EmulationBackend>,
     /// keep track of registered connections to avoid duplicate barriers
     incoming_conns: HashSet<SocketAddr>,
     /// map from capture handle to connection info
@@ -143,7 +151,7 @@ impl Service {
         let conn = LanMouseConnection::new(cert.clone(), client_manager.clone());
 
         // input capture + emulation
-        let capture_backend = config.capture_backend().map(|b| b.into());
+        let capture_backend = config.capture_backend();
         let capture_window_id = Arc::new(Mutex::new(None));
         let emulation_window_id = Arc::new(Mutex::new(None));
         let notify_window_id = config.wait_for_window().then(CancellationToken::new);
@@ -160,15 +168,15 @@ impl Service {
             });
         }
         let capture = Capture::new(
-            capture_backend,
+            capture_backend.map(Into::into),
             conn,
             config.release_bind(),
             Arc::clone(&capture_window_id),
             notify_window_id.clone(),
         );
-        let emulation_backend = config.emulation_backend().map(|b| b.into());
+        let emulation_backend = config.emulation_backend();
         let emulation = Emulation::new(
-            emulation_backend,
+            emulation_backend.map(Into::into),
             listener,
             Arc::clone(&emulation_window_id),
             notify_window_id.clone(),
@@ -192,6 +200,10 @@ impl Service {
             pending_frontend_events: Default::default(),
             capture_status: Default::default(),
             emulation_status: Default::default(),
+            capture_backend,
+            active_capture_backend: None,
+            emulation_backend,
+            active_emulation_backend: None,
             incoming_conn_info: Default::default(),
             incoming_conns: Default::default(),
             next_trigger_handle: 0,
@@ -282,6 +294,22 @@ impl Service {
             }
             FrontendRequest::EnableCapture => self.capture.reenable(),
             FrontendRequest::EnableEmulation => self.emulation.reenable(),
+            FrontendRequest::SetCaptureBackend(name) => match parse_backend(name) {
+                Ok(backend) => {
+                    self.config.set_capture_backend(backend);
+                    self.set_capture_backend(backend);
+                    self.save_config();
+                }
+                Err(e) => self.notify_frontend(FrontendEvent::Error(e)),
+            },
+            FrontendRequest::SetEmulationBackend(name) => match parse_backend(name) {
+                Ok(backend) => {
+                    self.config.set_emulation_backend(backend);
+                    self.set_emulation_backend(backend);
+                    self.save_config();
+                }
+                Err(e) => self.notify_frontend(FrontendEvent::Error(e)),
+            },
             FrontendRequest::Enumerate() => self.enumerate(),
             FrontendRequest::UpdateFixIps(handle, fix_ips) => {
                 self.update_fix_ips(handle, fix_ips);
@@ -370,6 +398,16 @@ impl Service {
         }
         let release_bind = self.config.release_bind();
         self.capture.set_release_bind(release_bind);
+        // setting the same backend again would retry if it is disabled,
+        // e.g. because the user denied the request
+        let backend = self.config.capture_backend();
+        if backend != self.capture_backend {
+            self.set_capture_backend(backend);
+        }
+        let backend = self.config.emulation_backend();
+        if backend != self.emulation_backend {
+            self.set_emulation_backend(backend);
+        }
         let authorized_keys = self.config.authorized_fingerprints();
         self.authorized_keys
             .write()
@@ -428,10 +466,14 @@ impl Service {
             EmulationEvent::EmulationDisabled => {
                 self.emulation_status = Status::Disabled;
                 self.notify_frontend(FrontendEvent::EmulationStatus(self.emulation_status));
+                self.active_emulation_backend = None;
+                self.notify_emulation_backends();
             }
-            EmulationEvent::EmulationEnabled => {
+            EmulationEvent::EmulationEnabled(backend) => {
                 self.emulation_status = Status::Enabled;
                 self.notify_frontend(FrontendEvent::EmulationStatus(self.emulation_status));
+                self.active_emulation_backend = EmulationBackend::from_backend(backend);
+                self.notify_emulation_backends();
             }
             EmulationEvent::ReleaseNotify => self.capture.release(),
             EmulationEvent::Connected { addr, fingerprint } => {
@@ -469,10 +511,14 @@ impl Service {
             ICaptureEvent::CaptureDisabled => {
                 self.capture_status = Status::Disabled;
                 self.notify_frontend(FrontendEvent::CaptureStatus(self.capture_status));
+                self.active_capture_backend = None;
+                self.notify_capture_backends();
             }
-            ICaptureEvent::CaptureEnabled => {
+            ICaptureEvent::CaptureEnabled(backend) => {
                 self.capture_status = Status::Enabled;
                 self.notify_frontend(FrontendEvent::CaptureStatus(self.capture_status));
+                self.active_capture_backend = CaptureBackend::from_backend(backend);
+                self.notify_capture_backends();
             }
             ICaptureEvent::ClientEntered(handle) => {
                 log::info!("entering client {handle} ...");
@@ -514,12 +560,37 @@ impl Service {
         self.enumerate();
         self.notify_frontend(FrontendEvent::EmulationStatus(self.emulation_status));
         self.notify_frontend(FrontendEvent::CaptureStatus(self.capture_status));
+        self.notify_capture_backends();
+        self.notify_emulation_backends();
         self.notify_frontend(FrontendEvent::PortChanged(self.port, None));
         self.notify_frontend(FrontendEvent::PublicKeyFingerprint(
             self.public_key_fingerprint.clone(),
         ));
         let keys = self.authorized_keys.read().expect("lock").clone();
         self.notify_frontend(FrontendEvent::AuthorizedUpdated(keys));
+    }
+
+    fn set_capture_backend(&mut self, backend: Option<CaptureBackend>) {
+        self.capture_backend = backend;
+        self.capture.set_backend(backend.map(Into::into));
+        self.notify_capture_backends();
+    }
+
+    fn set_emulation_backend(&mut self, backend: Option<EmulationBackend>) {
+        self.emulation_backend = backend;
+        self.emulation.set_backend(backend.map(Into::into));
+        self.notify_emulation_backends();
+    }
+
+    fn notify_capture_backends(&mut self) {
+        let backends = CaptureBackend::backends(self.capture_backend, self.active_capture_backend);
+        self.notify_frontend(FrontendEvent::CaptureBackends(backends));
+    }
+
+    fn notify_emulation_backends(&mut self) {
+        let backends =
+            EmulationBackend::backends(self.emulation_backend, self.active_emulation_backend);
+        self.notify_frontend(FrontendEvent::EmulationBackends(backends));
     }
 
     const ENTER_HANDLE_BEGIN: u64 = u64::MAX / 2 + 1;
@@ -735,6 +806,12 @@ impl Service {
         let Some(cmd) = cmd else { return };
         self.hooks.spawn(handle, kind, cmd);
     }
+}
+
+/// The backend with the given name, `None` if it is to be chosen automatically.
+fn parse_backend<T: SelectableBackend>(name: Option<String>) -> Result<Option<T>, String> {
+    name.map(|name| T::from_name(&name).ok_or(format!("unknown backend: {name}")))
+        .transpose()
 }
 
 /// Returns a token that is cancelled on `SIGTERM`, e.g. when systemd stops the service.

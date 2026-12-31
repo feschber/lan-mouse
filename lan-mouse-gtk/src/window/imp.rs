@@ -1,12 +1,12 @@
 use std::cell::{Cell, RefCell};
 
 use adw::subclass::prelude::*;
-use adw::{ActionRow, PreferencesGroup, ToastOverlay, prelude::*};
+use adw::{ActionRow, ComboRow, PreferencesGroup, ToastOverlay, prelude::*};
 use glib::subclass::InitializingObject;
-use gtk::glib::clone;
+use gtk::glib::{SignalHandlerId, clone};
 use gtk::{Button, CompositeTemplate, Entry, Image, Label, ListBox, gdk, gio, glib};
 
-use lan_mouse_ipc::{DEFAULT_PORT, FrontendRequestWriter};
+use lan_mouse_ipc::{Backends, DEFAULT_PORT, FrontendRequest, FrontendRequestWriter};
 
 use crate::authorization_window::AuthorizationWindow;
 
@@ -44,6 +44,10 @@ pub struct Window {
     #[template_child]
     pub input_capture_button: TemplateChild<Button>,
     #[template_child]
+    pub capture_backend_row: TemplateChild<ComboRow>,
+    #[template_child]
+    pub emulation_backend_row: TemplateChild<ComboRow>,
+    #[template_child]
     pub authorized_list: TemplateChild<ListBox>,
     pub clients: RefCell<Option<gio::ListStore>>,
     pub authorized: RefCell<Option<gio::ListStore>>,
@@ -52,6 +56,44 @@ pub struct Window {
     pub capture_active: Cell<bool>,
     pub emulation_active: Cell<bool>,
     pub authorization_window: RefCell<Option<AuthorizationWindow>>,
+    capture_backend_handler: RefCell<Option<SignalHandlerId>>,
+    emulation_backend_handler: RefCell<Option<SignalHandlerId>>,
+}
+
+/// The first entry of a backend row, the available backends follow.
+const AUTOMATIC: &str = "automatic";
+
+/// Shows `backends` without triggering `handler`.
+fn update_backend_row(
+    row: &ComboRow,
+    handler: &RefCell<Option<SignalHandlerId>>,
+    backends: &Backends,
+) {
+    let handler = handler.borrow();
+    let handler = handler.as_ref().expect("signal handler");
+    row.block_signal(handler);
+
+    let available = backends.available.iter().map(String::as_str);
+    let items: Vec<&str> = std::iter::once(AUTOMATIC).chain(available).collect();
+    row.set_model(Some(&gtk::StringList::new(&items)));
+    let selected = backends.selected.as_ref();
+    let index = selected.and_then(|s| backends.available.iter().position(|b| b == s));
+    row.set_selected(index.map_or(0, |i| i as u32 + 1));
+
+    // otherwise the backend in use is the selected one
+    let active = backends.active.as_ref().filter(|_| selected.is_none());
+    row.set_subtitle(&active.map_or(String::new(), |b| format!("using {b}")));
+    row.set_visible(backends.available.len() > 1);
+
+    row.unblock_signal(handler);
+}
+
+fn selected_backend(row: &ComboRow) -> Option<String> {
+    if row.selected() == 0 {
+        return None;
+    }
+    let item = row.selected_item().and_downcast::<gtk::StringObject>()?;
+    Some(item.string().into())
 }
 
 #[glib::object_subclass]
@@ -184,6 +226,47 @@ impl Window {
         self.obj().open_fingerprint_dialog(None);
     }
 
+    pub fn set_capture_backends(&self, backends: &Backends) {
+        update_backend_row(
+            &self.capture_backend_row,
+            &self.capture_backend_handler,
+            backends,
+        );
+    }
+
+    pub fn set_emulation_backends(&self, backends: &Backends) {
+        update_backend_row(
+            &self.emulation_backend_row,
+            &self.emulation_backend_handler,
+            backends,
+        );
+    }
+
+    fn setup_backend_rows(&self) {
+        let handler = self.capture_backend_row.connect_selected_notify(clone!(
+            #[weak(rename_to = window)]
+            self,
+            move |row| {
+                let backend = selected_backend(row);
+                window
+                    .obj()
+                    .request(FrontendRequest::SetCaptureBackend(backend));
+            }
+        ));
+        self.capture_backend_handler.replace(Some(handler));
+        let handler = self.emulation_backend_row.connect_selected_notify(clone!(
+            #[weak(rename_to = window)]
+            self,
+            move |row| {
+                let backend = selected_backend(row);
+                window
+                    .obj()
+                    .request(FrontendRequest::SetEmulationBackend(backend));
+            }
+        ));
+        self.emulation_backend_handler.replace(Some(handler));
+    }
+
     pub fn set_port(&self, port: u16) {
         self.port.set(port);
         if port == DEFAULT_PORT {
@@ -204,6 +287,7 @@ impl ObjectImpl for Window {
         }
         self.parent_constructed();
         self.set_port(DEFAULT_PORT);
+        self.setup_backend_rows();
         let obj = self.obj();
         obj.setup_icon();
         obj.setup_clients();

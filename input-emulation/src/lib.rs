@@ -85,6 +85,8 @@ impl Display for Backend {
 
 pub struct InputEmulation {
     emulation: Box<dyn Emulation>,
+    /// the kind of `emulation`
+    backend: Backend,
     handles: HashSet<EmulationHandle>,
     pressed: HashMap<EmulationHandle, Pressed>,
 }
@@ -178,6 +180,7 @@ impl InputEmulation {
         };
         Ok(Self {
             emulation,
+            backend,
             handles: HashSet::new(),
             pressed: HashMap::new(),
         })
@@ -221,6 +224,11 @@ impl InputEmulation {
         }
 
         Err(EmulationCreationError::NoAvailableBackend)
+    }
+
+    /// the backend in use
+    pub fn backend(&self) -> Backend {
+        self.backend
     }
 
     pub async fn consume(
@@ -338,6 +346,7 @@ mod tests {
         let events = recorder.0.clone();
         let emulation = InputEmulation {
             emulation: Box::new(recorder),
+            backend: Backend::Dummy,
             handles: HashSet::new(),
             pressed: HashMap::new(),
         };

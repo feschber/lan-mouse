@@ -196,6 +196,19 @@
                             </child>
                           </object>
                         </child>
+                        <!-- hidden if there is nothing to choose from -->
+                        <child>
+                          <object class="AdwComboRow" id="capture_backend_row">
+                            <property name="title" translatable="yes">input capture backend</property>
+                            <property name="visible">false</property>
+                          </object>
+                        </child>
+                        <child>
+                          <object class="AdwComboRow" id="emulation_backend_row">
+                            <property name="title" translatable="yes">input emulation backend</property>
+                            <property name="visible">false</property>
+                          </object>
+                        </child>
                       </object>
                     </child>
                     <child>

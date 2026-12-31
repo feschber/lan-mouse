@@ -24,8 +24,8 @@ use crate::{
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum CaptureProxyEvent {
-    /// input capture is now available
-    Enabled,
+    /// input capture is now available, using the given backend
+    Enabled(Backend),
     /// Input capture is no longer available. Keys that were pressed until then
     /// are still returned by [`InputCaptureProxy::take_pressed_keys`].
     Disabled,
@@ -38,7 +38,8 @@ pub enum CaptureProxyEvent {
 ///
 /// Captures can be created and destroyed at any time. They are remembered while
 /// input capture is unavailable and set up as soon as it is (re-)enabled.
-/// Errors disable the capture until [`InputCaptureProxy::reenable`] is called.
+/// Errors disable the capture until [`InputCaptureProxy::reenable`] or
+/// [`InputCaptureProxy::set_backend`] is called.
 ///
 /// The capture runs in its own task, which terminates the backend when the proxy
 /// is terminated or dropped. Must be created within a [`tokio::task::LocalSet`].
@@ -65,6 +66,7 @@ enum CaptureRequest {
     Destroy(CaptureHandle),
     Release,
     Reenable,
+    SetBackend(Option<Backend>),
 }
 
 impl InputCaptureProxy {
@@ -75,14 +77,18 @@ impl InputCaptureProxy {
         window_identifier: Arc<Mutex<Option<WindowIdentifier>>>,
         notify_startup: Option<CancellationToken>,
     ) -> Self {
-        Self::spawn(notify_startup, move || {
+        Self::spawn(backend, notify_startup, move |backend| {
             InputCapture::new(backend, window_identifier.clone())
         })
     }
 
-    fn spawn<F, Fut, E>(notify_startup: Option<CancellationToken>, new_capture: F) -> Self
+    fn spawn<F, Fut, E>(
+        backend: Option<Backend>,
+        notify_startup: Option<CancellationToken>,
+        new_capture: F,
+    ) -> Self
     where
-        F: FnMut() -> Fut + 'static,
+        F: FnMut(Option<Backend>) -> Fut + 'static,
         Fut: Future<Output = Result<InputCapture, E>> + 'static,
         E: Into<InputCaptureError> + 'static,
     {
@@ -91,6 +97,8 @@ impl InputCaptureProxy {
         let cancellation_token = CancellationToken::new();
         let task = ProxyTask {
             new_capture,
+            backend,
+            restart: false,
             cancellation_token: cancellation_token.clone(),
             request_rx,
             events: events.clone(),
@@ -121,7 +129,7 @@ impl InputCaptureProxy {
             let (request, event) = self.events.pop().await;
             match event {
                 // the new backend starts without any pressed keys
-                CaptureProxyEvent::Enabled => self.pressed_keys.clear(),
+                CaptureProxyEvent::Enabled(_) => self.pressed_keys.clear(),
                 // pressed keys are kept, so that they can still be released
                 CaptureProxyEvent::Disabled => self.active = false,
                 CaptureProxyEvent::Capture(handle, event) => {
@@ -165,6 +173,12 @@ impl InputCaptureProxy {
     /// request input capture again, if it is disabled
     pub fn reenable(&mut self) {
         self.request(CaptureRequest::Reenable);
+    }
+
+    /// Switch to the given backend, or choose one automatically if it is `None`.
+    /// Requests input capture again, if it is disabled.
+    pub fn set_backend(&mut self, backend: Option<Backend>) {
+        self.request(CaptureRequest::SetBackend(backend));
     }
 
     /// create a new capture with the given handle
@@ -286,6 +300,10 @@ fn merge_motion(
 
 struct ProxyTask<F> {
     new_capture: F,
+    /// backend to use, chosen automatically if `None`
+    backend: Option<Backend>,
+    /// the backend was changed => start again without waiting for a request
+    restart: bool,
     cancellation_token: CancellationToken,
     request_rx: UnboundedReceiver<(u64, CaptureRequest)>,
     events: Rc<EventQueue>,
@@ -296,7 +314,7 @@ struct ProxyTask<F> {
 
 impl<F, Fut, E> ProxyTask<F>
 where
-    F: FnMut() -> Fut,
+    F: FnMut(Option<Backend>) -> Fut,
     Fut: Future<Output = Result<InputCapture, E>>,
     E: Into<InputCaptureError>,
 {
@@ -313,13 +331,15 @@ where
                 log::warn!("input capture exited: {e}");
             }
             // wait for reenable request
-            loop {
+            while !self.restart {
                 tokio::select! {
                     request = self.next_request() => match request {
                         CaptureRequest::Reenable => break,
-                        CaptureRequest::Create(h, p) => self.captures.push((h, p)),
-                        CaptureRequest::Destroy(h) => self.captures.retain(|&(c, _)| c != h),
-                        CaptureRequest::Release => { /* nothing to do */ }
+                        CaptureRequest::SetBackend(backend) => {
+                            self.backend = backend;
+                            break;
+                        }
+                        request => self.handle_while_disabled(request),
                     },
                     _ = cancellation_token.cancelled() => return,
                 }
@@ -328,18 +348,52 @@ where
     }
 
     async fn do_capture(&mut self) -> Result<(), InputCaptureError> {
-        // allow cancelling the capture request
-        let mut capture = tokio::select! {
-            r = (self.new_capture)() => r.map_err(Into::into)?,
-            _ = self.cancellation_token.cancelled() => return Ok(()),
+        self.restart = false;
+        let Some(capture) = self.create_capture().await else {
+            return Ok(());
         };
-        self.push(CaptureProxyEvent::Enabled);
+        let mut capture = capture.map_err(Into::into)?;
+        self.push(CaptureProxyEvent::Enabled(capture.backend()));
         let result = self.do_capture_session(&mut capture).await;
         // FIXME replace with async drop when stabilized
         let terminated = capture.terminate().await;
         self.push(CaptureProxyEvent::Disabled);
         result?;
         Ok(terminated?)
+    }
+
+    /// Returns `None` if the proxy is terminated or the backend is changed in the
+    /// meantime, e.g. while the user is still being asked for permission.
+    async fn create_capture(&mut self) -> Option<Result<InputCapture, E>> {
+        let cancellation_token = self.cancellation_token.clone();
+        let capture = (self.new_capture)(self.backend);
+        tokio::pin!(capture);
+        while !self.restart {
+            tokio::select! {
+                biased;
+                _ = cancellation_token.cancelled() => return None,
+                request = self.next_request() => self.handle_while_disabled(request),
+                capture = &mut capture => return Some(capture),
+            }
+        }
+        None
+    }
+
+    fn handle_while_disabled(&mut self, request: CaptureRequest) {
+        match request {
+            CaptureRequest::Create(h, p) => self.captures.push((h, p)),
+            CaptureRequest::Destroy(h) => self.captures.retain(|&(c, _)| c != h),
+            CaptureRequest::Release => { /* nothing to do */ }
+            CaptureRequest::Reenable => { /* already requested */ }
+            CaptureRequest::SetBackend(backend) => self.change_backend(backend),
+        }
+    }
+
+    fn change_backend(&mut self, backend: Option<Backend>) {
+        if self.backend != backend {
+            self.backend = backend;
+            self.restart = true;
+        }
     }
 
     async fn do_capture_session(&mut self, capture: &mut InputCapture) -> Result<(), CaptureError> {
@@ -370,6 +424,12 @@ where
                         capture.destroy(h).await?;
                     }
                     CaptureRequest::Release => capture.release().await?,
+                    CaptureRequest::SetBackend(backend) => {
+                        self.change_backend(backend);
+                        if self.restart {
+                            return Ok(());
+                        }
+                    }
                 },
             }
         }
@@ -460,18 +520,21 @@ mod tests {
                 events,
                 terminated: terminated.clone(),
             }),
+            backend: Backend::Dummy,
             pressed_keys: Default::default(),
             position_map: Default::default(),
             id_map: Default::default(),
             pending: Default::default(),
             active: None,
         });
-        let proxy = InputCaptureProxy::spawn(None, move || {
+        let proxy = InputCaptureProxy::spawn(None, None, move |_| {
             let capture = capture.take();
             async move { capture.ok_or(CaptureCreationError::NoAvailableBackend) }
         });
         (proxy, tx, terminated)
     }
+
+    const ENABLED: CaptureProxyEvent = CaptureProxyEvent::Enabled(Backend::Dummy);
 
     fn motion(dx: f64) -> CaptureEvent {
         CaptureEvent::Input(Event::Pointer(PointerEvent::Motion {
@@ -522,7 +585,7 @@ mod tests {
             assert!(is_idle(&mut proxy).await);
 
             startup.cancel();
-            assert_eq!(proxy.event().await, CaptureProxyEvent::Enabled);
+            assert_eq!(proxy.event().await, ENABLED);
             // the dummy backend enters on the left
             let begin = CaptureProxyEvent::Capture(2, CaptureEvent::Begin);
             assert_eq!(proxy.event().await, begin);
@@ -535,7 +598,7 @@ mod tests {
     async fn error_disables_and_reenable_retries() {
         local(async {
             let (mut proxy, tx, terminated) = proxy();
-            assert_eq!(proxy.event().await, CaptureProxyEvent::Enabled);
+            assert_eq!(proxy.event().await, ENABLED);
             tx.try_send(Err(CaptureError::EndOfStream)).unwrap();
             assert_eq!(proxy.event().await, CaptureProxyEvent::Disabled);
             assert!(*terminated.lock().unwrap());
@@ -555,7 +618,7 @@ mod tests {
         local(async {
             let (mut proxy, tx, _) = proxy();
             proxy.create(1, Position::Left);
-            assert_eq!(proxy.event().await, CaptureProxyEvent::Enabled);
+            assert_eq!(proxy.event().await, ENABLED);
             settle().await;
             send(&tx, CaptureEvent::Begin);
             send(&tx, key(scancode::Linux::KeyA, 1));
@@ -580,7 +643,7 @@ mod tests {
         local(async {
             let (mut proxy, tx, _) = proxy();
             proxy.create(1, Position::Left);
-            assert_eq!(proxy.event().await, CaptureProxyEvent::Enabled);
+            assert_eq!(proxy.event().await, ENABLED);
             settle().await;
             send(&tx, CaptureEvent::Begin);
             send(&tx, key(scancode::Linux::KeyA, 1));
@@ -614,7 +677,7 @@ mod tests {
         local(async {
             let (mut proxy, tx, _) = proxy();
             proxy.create(1, Position::Left);
-            assert_eq!(proxy.event().await, CaptureProxyEvent::Enabled);
+            assert_eq!(proxy.event().await, ENABLED);
             settle().await;
             send(&tx, CaptureEvent::Begin);
             send(&tx, key(scancode::Linux::KeyA, 1));
@@ -647,7 +710,7 @@ mod tests {
             let (mut proxy, tx, _) = proxy();
             proxy.create(1, Position::Left);
             proxy.create(2, Position::Left);
-            assert_eq!(proxy.event().await, CaptureProxyEvent::Enabled);
+            assert_eq!(proxy.event().await, ENABLED);
             settle().await;
             send(&tx, CaptureEvent::Begin);
             send(&tx, motion(1.));
@@ -671,7 +734,7 @@ mod tests {
         local(async {
             let (mut proxy, tx, _) = proxy();
             proxy.create(1, Position::Left);
-            assert_eq!(proxy.event().await, CaptureProxyEvent::Enabled);
+            assert_eq!(proxy.event().await, ENABLED);
             settle().await;
             send(&tx, CaptureEvent::Begin);
             settle().await;
@@ -690,7 +753,7 @@ mod tests {
             // both captures receive every event
             proxy.create(1, Position::Left);
             proxy.create(2, Position::Left);
-            assert_eq!(proxy.event().await, CaptureProxyEvent::Enabled);
+            assert_eq!(proxy.event().await, ENABLED);
             settle().await;
             send(&tx, CaptureEvent::Begin);
             for _ in 0..200 {
@@ -731,10 +794,79 @@ mod tests {
         local(async {
             let (mut proxy, _tx, terminated) = proxy();
             proxy.create(1, Position::Left);
-            assert_eq!(proxy.event().await, CaptureProxyEvent::Enabled);
+            assert_eq!(proxy.event().await, ENABLED);
             drop(proxy);
             settle().await;
             assert!(*terminated.lock().unwrap());
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn changing_the_backend_restarts_the_capture() {
+        local(async {
+            let backend = Some(Backend::Dummy);
+            let mut proxy = InputCaptureProxy::new(backend, Default::default(), None);
+            proxy.create(1, Position::Left);
+            let begin = CaptureProxyEvent::Capture(1, CaptureEvent::Begin);
+            assert_eq!(proxy.event().await, ENABLED);
+            assert_eq!(proxy.event().await, begin);
+
+            // `None` differs from an explicit choice of the same backend
+            proxy.set_backend(None);
+            proxy.set_backend(backend);
+            while proxy.event().await != CaptureProxyEvent::Disabled {}
+            assert_eq!(proxy.event().await, ENABLED);
+            // the capture is remembered
+            assert_eq!(proxy.event().await, begin);
+
+            // not a change
+            proxy.set_backend(backend);
+            settle().await;
+            while let Ok(event) = timeout(Duration::from_millis(1), proxy.event()).await {
+                assert!(matches!(event, CaptureProxyEvent::Capture(..)));
+                if proxy.events.events.borrow().is_empty() {
+                    break;
+                }
+            }
+            proxy.terminate().await;
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn backend_can_be_changed_while_another_one_is_pending() {
+        local(async {
+            // e.g. waiting for the user to respond to a dialog
+            let mut proxy = InputCaptureProxy::spawn(None, None, |backend| async move {
+                if backend.is_none() {
+                    std::future::pending::<()>().await;
+                }
+                InputCapture::new(backend, Default::default()).await
+            });
+            assert!(is_idle(&mut proxy).await);
+            proxy.set_backend(Some(Backend::Dummy));
+            let event = timeout(Duration::from_secs(1), proxy.event()).await;
+            assert_eq!(event, Ok(ENABLED));
+            proxy.terminate().await;
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn changing_the_backend_enables_a_disabled_capture() {
+        local(async {
+            let mut proxy = InputCaptureProxy::spawn(None, None, |backend| async move {
+                match backend {
+                    None => Err(CaptureCreationError::NoAvailableBackend),
+                    _ => InputCapture::new(backend, Default::default()).await,
+                }
+            });
+            assert!(is_idle(&mut proxy).await);
+            proxy.set_backend(Some(Backend::Dummy));
+            let event = timeout(Duration::from_secs(1), proxy.event()).await;
+            assert_eq!(event, Ok(ENABLED));
+            proxy.terminate().await;
         })
         .await
     }

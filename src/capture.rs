@@ -27,8 +27,8 @@ pub(crate) enum ICaptureEvent {
     CaptureBegin(CaptureHandle),
     /// capture disabled
     CaptureDisabled,
-    /// capture disabled
-    CaptureEnabled,
+    /// capture enabled, using the given backend
+    CaptureEnabled(input_capture::Backend),
     /// A (new) client was entered and is connected.
     /// In contrast to [`ICaptureEvent::CaptureBegin`] this
     /// event is not triggered for unreachable clients and only
@@ -66,6 +66,8 @@ enum CaptureRequest {
     Destroy(CaptureHandle),
     /// reenable input capture
     Reenable,
+    /// change the backend
+    SetBackend(Option<input_capture::Backend>),
     /// set release bind
     SetReleaseBind(Vec<scancode::Linux>),
 }
@@ -104,6 +106,13 @@ impl Capture {
     pub(crate) fn reenable(&self) {
         self.request_tx
             .send(CaptureRequest::Reenable)
+            .expect("channel closed");
+    }
+
+    /// switch to another backend, chosen automatically if it is `None`
+    pub(crate) fn set_backend(&self, backend: Option<input_capture::Backend>) {
+        self.request_tx
+            .send(CaptureRequest::SetBackend(backend))
             .expect("channel closed");
     }
 
@@ -219,7 +228,9 @@ impl CaptureTask {
         loop {
             tokio::select! {
                 event = self.capture.event() => match event {
-                    CaptureProxyEvent::Enabled => self.send_event(ICaptureEvent::CaptureEnabled),
+                    CaptureProxyEvent::Enabled(backend) => {
+                        self.send_event(ICaptureEvent::CaptureEnabled(backend))
+                    }
                     CaptureProxyEvent::Disabled => {
                         self.send_event(ICaptureEvent::CaptureDisabled);
                         // the active client does not notice that capture failed
@@ -245,6 +256,7 @@ impl CaptureTask {
     async fn handle_request(&mut self, request: CaptureRequest) {
         match request {
             CaptureRequest::Reenable => self.capture.reenable(),
+            CaptureRequest::SetBackend(backend) => self.capture.set_backend(backend),
             CaptureRequest::Release => self.release_capture().await,
             CaptureRequest::Create(h, p, t) => {
                 self.add_capture(h, p, t);

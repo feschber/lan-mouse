@@ -15,8 +15,8 @@ use crate::{
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum EmulationProxyEvent {
-    /// input emulation is now available
-    Enabled,
+    /// input emulation is now available, using the given backend
+    Enabled(Backend),
     /// input emulation is no longer available
     Disabled,
 }
@@ -26,7 +26,8 @@ pub enum EmulationProxyEvent {
 ///
 /// Clients can be created and removed at any time. They are remembered while
 /// emulation is unavailable, input is discarded. Errors disable the emulation
-/// until [`InputEmulationProxy::reenable`] is called.
+/// until [`InputEmulationProxy::reenable`] or [`InputEmulationProxy::set_backend`]
+/// is called.
 ///
 /// The emulation runs in its own task, so that a slow backend does not block
 /// the caller. The task terminates the backend when the proxy is terminated or
@@ -46,6 +47,7 @@ enum ProxyRequest {
     Input(Event, EmulationHandle),
     Remove(EmulationHandle),
     Reenable,
+    SetBackend(Option<Backend>),
 }
 
 impl InputEmulationProxy {
@@ -56,14 +58,18 @@ impl InputEmulationProxy {
         window_id: Arc<Mutex<Option<WindowIdentifier>>>,
         notify_startup: Option<CancellationToken>,
     ) -> Self {
-        Self::spawn(notify_startup, move || {
+        Self::spawn(backend, notify_startup, move |backend| {
             InputEmulation::new(backend, window_id.clone())
         })
     }
 
-    fn spawn<F, Fut, E>(notify_startup: Option<CancellationToken>, new_emulation: F) -> Self
+    fn spawn<F, Fut, E>(
+        backend: Option<Backend>,
+        notify_startup: Option<CancellationToken>,
+        new_emulation: F,
+    ) -> Self
     where
-        F: FnMut() -> Fut + 'static,
+        F: FnMut(Option<Backend>) -> Fut + 'static,
         Fut: Future<Output = Result<InputEmulation, E>> + 'static,
         E: Into<InputEmulationError> + 'static,
     {
@@ -72,6 +78,8 @@ impl InputEmulationProxy {
         let cancellation_token = CancellationToken::new();
         let task = ProxyTask {
             new_emulation,
+            backend,
+            restart: false,
             cancellation_token: cancellation_token.clone(),
             request_rx,
             event_tx,
@@ -93,7 +101,7 @@ impl InputEmulationProxy {
             // terminated -> there are no more events
             return std::future::pending().await;
         };
-        self.enabled = event == EmulationProxyEvent::Enabled;
+        self.enabled = matches!(event, EmulationProxyEvent::Enabled(_));
         event
     }
 
@@ -125,6 +133,12 @@ impl InputEmulationProxy {
         self.request(ProxyRequest::Reenable);
     }
 
+    /// Switch to the given backend, or choose one automatically if it is `None`.
+    /// Requests input emulation again, if it is disabled.
+    pub fn set_backend(&self, backend: Option<Backend>) {
+        self.request(ProxyRequest::SetBackend(backend));
+    }
+
     /// terminate the input emulation, releasing everything that is held
     pub async fn terminate(&mut self) {
         self.cancellation_token.cancel();
@@ -143,6 +157,10 @@ impl InputEmulationProxy {
 
 struct ProxyTask<F> {
     new_emulation: F,
+    /// backend to use, chosen automatically if `None`
+    backend: Option<Backend>,
+    /// the backend was changed => start again without waiting for a request
+    restart: bool,
     cancellation_token: CancellationToken,
     request_rx: Receiver<ProxyRequest>,
     event_tx: Sender<EmulationProxyEvent>,
@@ -152,14 +170,18 @@ struct ProxyTask<F> {
 
 impl<F, Fut, E> ProxyTask<F>
 where
-    F: FnMut() -> Fut,
+    F: FnMut(Option<Backend>) -> Fut,
     Fut: Future<Output = Result<InputEmulation, E>>,
     E: Into<InputEmulationError>,
 {
     async fn run(mut self, notify_startup: Option<CancellationToken>) {
         if let Some(startup) = notify_startup {
-            if self.wait_for(startup.cancelled()).await.is_none() {
-                return;
+            while self.wait_for(startup.cancelled()).await.is_none() {
+                if self.cancellation_token.is_cancelled() {
+                    return;
+                }
+                // the backend was changed, which has no effect yet
+                self.restart = false;
             }
         }
         loop {
@@ -167,9 +189,13 @@ where
                 log::warn!("input emulation exited: {e}");
             }
             // wait for reenable request
-            loop {
+            while !self.restart {
                 match self.next_request().await {
                     Some(ProxyRequest::Reenable) => break,
+                    Some(ProxyRequest::SetBackend(backend)) => {
+                        self.backend = backend;
+                        break;
+                    }
                     Some(request) => self.handle_while_disabled(request),
                     None => return,
                 }
@@ -179,12 +205,13 @@ where
 
     async fn do_emulation(&mut self) -> Result<(), InputEmulationError> {
         log::info!("creating input emulation ...");
-        let new_emulation = (self.new_emulation)();
+        self.restart = false;
+        let new_emulation = (self.new_emulation)(self.backend);
         let mut emulation = match self.wait_for(new_emulation).await {
             Some(emulation) => emulation.map_err(Into::into)?,
             None => return Ok(()),
         };
-        self.send_event(EmulationProxyEvent::Enabled);
+        self.send_event(EmulationProxyEvent::Enabled(emulation.backend()));
         let result = self.do_emulation_session(&mut emulation).await;
         // FIXME replace with async drop when stabilized
         emulation.terminate().await;
@@ -219,20 +246,35 @@ where
                     }
                 }
                 ProxyRequest::Reenable => { /* already active */ }
+                ProxyRequest::SetBackend(backend) => {
+                    self.change_backend(backend);
+                    if self.restart {
+                        return Ok(());
+                    }
+                }
             }
         }
         Ok(())
     }
 
     /// Waits for `future` while handling requests.
-    /// Returns `None` if the proxy is terminated in the meantime.
+    /// Returns `None` if the proxy is terminated or the backend is changed in the
+    /// meantime, e.g. while the user is still being asked for permission.
     async fn wait_for<T>(&mut self, future: impl Future<Output = T>) -> Option<T> {
         tokio::pin!(future);
-        loop {
+        while !self.restart {
             tokio::select! {
                 result = &mut future => return Some(result),
                 request = self.next_request() => self.handle_while_disabled(request?),
             }
+        }
+        None
+    }
+
+    fn change_backend(&mut self, backend: Option<Backend>) {
+        if self.backend != backend {
+            self.backend = backend;
+            self.restart = true;
         }
     }
 
@@ -246,6 +288,7 @@ where
             }
             ProxyRequest::Input(..) => { /* emulation inactive => ignore */ }
             ProxyRequest::Reenable => { /* already requested */ }
+            ProxyRequest::SetBackend(backend) => self.change_backend(backend),
         }
     }
 
@@ -271,6 +314,8 @@ mod tests {
     use input_event::{KeyboardEvent, PointerEvent};
     use std::time::Duration;
     use tokio::{task::LocalSet, time::timeout};
+
+    const ENABLED: EmulationProxyEvent = EmulationProxyEvent::Enabled(Backend::Dummy);
 
     const INPUT: Event = Event::Pointer(PointerEvent::Motion {
         time: 0,
@@ -327,9 +372,10 @@ mod tests {
     fn proxy() -> (InputEmulationProxy, Arc<Mutex<Vec<Call>>>) {
         let calls = Arc::new(Mutex::new(vec![]));
         let recorded = calls.clone();
-        let proxy = InputEmulationProxy::spawn(None, move || {
+        let proxy = InputEmulationProxy::spawn(None, None, move |_| {
             let emulation = InputEmulation {
                 emulation: Box::new(FailingEmulation(calls.clone())),
+                backend: Backend::Dummy,
                 handles: Default::default(),
                 pressed: Default::default(),
             };
@@ -364,7 +410,7 @@ mod tests {
             assert!(!proxy.is_enabled());
 
             startup.cancel();
-            assert_eq!(proxy.event().await, EmulationProxyEvent::Enabled);
+            assert_eq!(proxy.event().await, ENABLED);
             assert!(proxy.is_enabled());
             proxy.terminate().await;
             assert_eq!(proxy.event().await, EmulationProxyEvent::Disabled);
@@ -395,7 +441,7 @@ mod tests {
             let (mut proxy, calls) = proxy();
             proxy.create(1);
             proxy.create(2);
-            assert_eq!(proxy.event().await, EmulationProxyEvent::Enabled);
+            assert_eq!(proxy.event().await, ENABLED);
             proxy.consume(INPUT, 1);
             assert_eq!(proxy.event().await, EmulationProxyEvent::Disabled);
             assert_eq!(take(&calls).last(), Some(&Call::Terminate));
@@ -404,7 +450,7 @@ mod tests {
             proxy.remove(2);
             proxy.create(3);
             proxy.reenable();
-            assert_eq!(proxy.event().await, EmulationProxyEvent::Enabled);
+            assert_eq!(proxy.event().await, ENABLED);
             settle().await;
             assert_eq!(take(&calls), [Call::Create(3)]);
             proxy.terminate().await;
@@ -418,7 +464,7 @@ mod tests {
     async fn removing_an_unknown_client_does_nothing() {
         local(async {
             let (mut proxy, calls) = proxy();
-            assert_eq!(proxy.event().await, EmulationProxyEvent::Enabled);
+            assert_eq!(proxy.event().await, ENABLED);
             proxy.remove(1);
             settle().await;
             assert_eq!(take(&calls), []);
@@ -434,7 +480,7 @@ mod tests {
             local(async {
                 let (mut proxy, calls) = proxy();
                 proxy.create(1);
-                assert_eq!(proxy.event().await, EmulationProxyEvent::Enabled);
+                assert_eq!(proxy.event().await, ENABLED);
                 proxy.consume(INPUT, 1);
                 assert_eq!(proxy.event().await, EmulationProxyEvent::Disabled);
                 take(&calls);
@@ -453,10 +499,77 @@ mod tests {
     async fn dropping_the_proxy_terminates_the_backend() {
         local(async {
             let (mut proxy, calls) = proxy();
-            assert_eq!(proxy.event().await, EmulationProxyEvent::Enabled);
+            assert_eq!(proxy.event().await, ENABLED);
             drop(proxy);
             settle().await;
             assert_eq!(take(&calls), [Call::Terminate]);
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn changing_the_backend_restarts_the_emulation() {
+        local(async {
+            let (mut proxy, calls) = proxy();
+            proxy.create(1);
+            assert_eq!(proxy.event().await, ENABLED);
+            settle().await;
+            take(&calls);
+
+            proxy.set_backend(Some(Backend::Dummy));
+            assert_eq!(proxy.event().await, EmulationProxyEvent::Disabled);
+            assert_eq!(proxy.event().await, ENABLED);
+            settle().await;
+            // the old backend is terminated first, the client is remembered
+            let expected = [
+                Call::ResetModifiers(1),
+                Call::Destroy(1),
+                Call::Terminate,
+                Call::Create(1),
+            ];
+            assert_eq!(take(&calls), expected);
+
+            // not a change
+            proxy.set_backend(Some(Backend::Dummy));
+            settle().await;
+            assert_eq!(take(&calls), []);
+            proxy.terminate().await;
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn backend_can_be_changed_while_another_one_is_pending() {
+        local(async {
+            // e.g. waiting for the user to respond to a dialog
+            let mut proxy = InputEmulationProxy::spawn(None, None, |backend| async move {
+                if backend.is_none() {
+                    std::future::pending::<()>().await;
+                }
+                InputEmulation::new(backend, Default::default()).await
+            });
+            settle().await;
+            proxy.set_backend(Some(Backend::Dummy));
+            let event = timeout(Duration::from_secs(1), proxy.event()).await;
+            assert_eq!(event, Ok(ENABLED));
+            proxy.terminate().await;
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn changing_the_backend_does_not_skip_waiting_for_startup() {
+        local(async {
+            let startup = CancellationToken::new();
+            let window_id = Default::default();
+            let mut proxy = InputEmulationProxy::new(None, window_id, Some(startup.clone()));
+            settle().await;
+            proxy.set_backend(Some(Backend::Dummy));
+            let wait = timeout(Duration::from_millis(20), proxy.event()).await;
+            assert!(wait.is_err());
+            startup.cancel();
+            assert_eq!(proxy.event().await, ENABLED);
+            proxy.terminate().await;
         })
         .await
     }

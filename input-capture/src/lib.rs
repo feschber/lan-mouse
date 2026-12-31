@@ -125,6 +125,8 @@ impl Display for Backend {
 pub struct InputCapture {
     /// capture backend
     capture: Box<dyn Capture>,
+    /// the kind of `capture`
+    backend: Backend,
     /// keys pressed by active capture
     pressed_keys: HashSet<scancode::Linux>,
     /// map from position to ids
@@ -218,15 +220,21 @@ impl InputCapture {
         backend: Option<Backend>,
         window_identifier: Arc<Mutex<Option<WindowIdentifier>>>,
     ) -> Result<Self, CaptureCreationError> {
-        let capture = create(backend, window_identifier).await?;
+        let (backend, capture) = create(backend, window_identifier).await?;
         Ok(Self {
             active: None,
             capture,
+            backend,
             id_map: Default::default(),
             pending: Default::default(),
             position_map: Default::default(),
             pressed_keys: HashSet::new(),
         })
+    }
+
+    /// the backend in use
+    pub fn backend(&self) -> Backend {
+        self.backend
     }
 
     /// check whether the given keys are pressed
@@ -335,13 +343,11 @@ async fn create_backend(
 async fn create(
     backend: Option<Backend>,
     window_identifier: Arc<Mutex<Option<WindowIdentifier>>>,
-) -> Result<Box<dyn Capture>, CaptureCreationError> {
+) -> Result<(Backend, Box<dyn Capture>), CaptureCreationError> {
     if let Some(backend) = backend {
-        let b = create_backend(backend, window_identifier).await;
-        if b.is_ok() {
-            log::info!("using capture backend: {backend}");
-        }
-        return b;
+        let b = create_backend(backend, window_identifier).await?;
+        log::info!("using capture backend: {backend}");
+        return Ok((backend, b));
     }
 
     for backend in [
@@ -359,7 +365,7 @@ async fn create(
         match create_backend(backend, window_identifier.clone()).await {
             Ok(b) => {
                 log::info!("using capture backend: {backend}");
-                return Ok(b);
+                return Ok((backend, b));
             }
             Err(e) if e.cancelled_by_user() => return Err(e),
             Err(e) => log::warn!("{backend} input capture backend unavailable: {e}"),
@@ -409,6 +415,7 @@ mod tests {
         let (tx, rx) = mpsc::channel(10);
         let mut capture = InputCapture {
             capture: Box::new(TestCapture(rx)),
+            backend: Backend::Dummy,
             pressed_keys: Default::default(),
             position_map: Default::default(),
             id_map: Default::default(),
@@ -442,6 +449,7 @@ mod tests {
         let (tx, rx) = mpsc::channel(10);
         let mut capture = InputCapture {
             capture: Box::new(TestCapture(rx)),
+            backend: Backend::Dummy,
             pressed_keys: Default::default(),
             position_map: Default::default(),
             id_map: Default::default(),
