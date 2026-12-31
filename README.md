@@ -530,7 +530,7 @@ The file name has to sort before `73-seat-late.rules`, otherwise `uaccess` has n
 
 ## Client hooks
 
-`enter_hook` runs once a client acknowledges that it was entered, `leave_hook`
+`enter_hook` runs when a connected client is entered, `leave_hook`
 when it is left again. Neither runs for a client that can not be reached.
 
 Hooks run one after the other, in the order in which clients are entered and
