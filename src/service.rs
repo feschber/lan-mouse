@@ -10,7 +10,7 @@ use crate::{
 };
 use futures::StreamExt;
 use lan_mouse_ipc::{
-    AsyncFrontendListener, ClientHandle, FrontendEvent, FrontendRequest, IpcError,
+    AsyncFrontendListener, Backends, ClientHandle, FrontendEvent, FrontendRequest, IpcError,
     IpcListenerCreationError, Position, Status,
 };
 use log;
@@ -68,10 +68,14 @@ pub struct Service {
     capture_backend: Option<CaptureBackend>,
     /// capture backend in use
     active_capture_backend: Option<CaptureBackend>,
+    /// why capture is disabled
+    capture_error: Option<String>,
     /// selected emulation backend (`None`: chosen automatically)
     emulation_backend: Option<EmulationBackend>,
     /// emulation backend in use
     active_emulation_backend: Option<EmulationBackend>,
+    /// why emulation is disabled
+    emulation_error: Option<String>,
     /// keep track of registered connections to avoid duplicate barriers
     incoming_conns: HashSet<SocketAddr>,
     /// map from capture handle to connection info
@@ -202,8 +206,10 @@ impl Service {
             emulation_status: Default::default(),
             capture_backend,
             active_capture_backend: None,
+            capture_error: None,
             emulation_backend,
             active_emulation_backend: None,
+            emulation_error: None,
             incoming_conn_info: Default::default(),
             incoming_conns: Default::default(),
             next_trigger_handle: 0,
@@ -469,7 +475,12 @@ impl Service {
                 self.active_emulation_backend = None;
                 self.notify_emulation_backends();
             }
+            EmulationEvent::EmulationFailed(reason) => {
+                self.emulation_error = Some(reason);
+                self.notify_emulation_backends();
+            }
             EmulationEvent::EmulationEnabled(backend) => {
+                self.emulation_error = None;
                 self.emulation_status = Status::Enabled;
                 self.notify_frontend(FrontendEvent::EmulationStatus(self.emulation_status));
                 self.active_emulation_backend = EmulationBackend::from_backend(backend);
@@ -514,7 +525,12 @@ impl Service {
                 self.active_capture_backend = None;
                 self.notify_capture_backends();
             }
+            ICaptureEvent::CaptureFailed(reason) => {
+                self.capture_error = Some(reason);
+                self.notify_capture_backends();
+            }
             ICaptureEvent::CaptureEnabled(backend) => {
+                self.capture_error = None;
                 self.capture_status = Status::Enabled;
                 self.notify_frontend(FrontendEvent::CaptureStatus(self.capture_status));
                 self.active_capture_backend = CaptureBackend::from_backend(backend);
@@ -572,24 +588,31 @@ impl Service {
 
     fn set_capture_backend(&mut self, backend: Option<CaptureBackend>) {
         self.capture_backend = backend;
+        self.capture_error = None;
         self.capture.set_backend(backend.map(Into::into));
         self.notify_capture_backends();
     }
 
     fn set_emulation_backend(&mut self, backend: Option<EmulationBackend>) {
         self.emulation_backend = backend;
+        self.emulation_error = None;
         self.emulation.set_backend(backend.map(Into::into));
         self.notify_emulation_backends();
     }
 
     fn notify_capture_backends(&mut self) {
-        let backends = CaptureBackend::backends(self.capture_backend, self.active_capture_backend);
+        let backends = Backends {
+            error: self.capture_error.clone(),
+            ..CaptureBackend::backends(self.capture_backend, self.active_capture_backend)
+        };
         self.notify_frontend(FrontendEvent::CaptureBackends(backends));
     }
 
     fn notify_emulation_backends(&mut self) {
-        let backends =
-            EmulationBackend::backends(self.emulation_backend, self.active_emulation_backend);
+        let backends = Backends {
+            error: self.emulation_error.clone(),
+            ..EmulationBackend::backends(self.emulation_backend, self.active_emulation_backend)
+        };
         self.notify_frontend(FrontendEvent::EmulationBackends(backends));
     }
 

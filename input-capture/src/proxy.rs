@@ -1,6 +1,7 @@
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet, VecDeque},
+    error::Error,
     future::Future,
     rc::Rc,
     sync::{Arc, Mutex},
@@ -22,13 +23,16 @@ use crate::{
     WindowIdentifier,
 };
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum CaptureProxyEvent {
     /// input capture is now available, using the given backend
     Enabled(Backend),
     /// Input capture is no longer available. Keys that were pressed until then
     /// are still returned by [`InputCaptureProxy::take_pressed_keys`].
     Disabled,
+    /// The backend could not be created or failed, with the reason.
+    /// Sent after [`CaptureProxyEvent::Disabled`] if input capture was available.
+    Failed(String),
     /// event from the given capture
     Capture(CaptureHandle, CaptureEvent),
 }
@@ -132,6 +136,7 @@ impl InputCaptureProxy {
                 CaptureProxyEvent::Enabled(_) => self.pressed_keys.clear(),
                 // pressed keys are kept, so that they can still be released
                 CaptureProxyEvent::Disabled => self.active = false,
+                CaptureProxyEvent::Failed(_) => {}
                 CaptureProxyEvent::Capture(handle, event) => {
                     // captured before this capture was created
                     if self.captures.get(&handle).is_none_or(|&c| request < c) {
@@ -244,9 +249,9 @@ struct EventQueue {
 }
 
 impl EventQueue {
-    fn push(&self, request: u64, event: CaptureProxyEvent) {
+    fn push(&self, request: u64, mut event: CaptureProxyEvent) {
         let mut events = self.events.borrow_mut();
-        if events.len() < MAX_QUEUED_EVENTS || !merge_motion(&mut events, request, &event) {
+        if events.len() < MAX_QUEUED_EVENTS || !merge_motion(&mut events, request, &mut event) {
             events.push_back((request, event));
         }
         self.pushed.notify_one();
@@ -277,10 +282,9 @@ fn motion(event: &mut CaptureProxyEvent) -> Option<(CaptureHandle, &mut f64, &mu
 fn merge_motion(
     events: &mut VecDeque<(u64, CaptureProxyEvent)>,
     request: u64,
-    event: &CaptureProxyEvent,
+    event: &mut CaptureProxyEvent,
 ) -> bool {
-    let mut event = *event;
-    let Some((handle, &mut dx, &mut dy)) = motion(&mut event) else {
+    let Some((handle, &mut dx, &mut dy)) = motion(event) else {
         return false;
     };
     for (queued_request, queued) in events.iter_mut().rev() {
@@ -329,6 +333,9 @@ where
         loop {
             if let Err(e) = self.do_capture().await {
                 log::warn!("input capture exited: {e}");
+                // the outer error only tells whether creating or using the backend failed
+                let reason = e.source().map_or(e.to_string(), |e| e.to_string());
+                self.push(CaptureProxyEvent::Failed(reason));
             }
             // wait for reenable request
             while !self.restart {
@@ -602,8 +609,12 @@ mod tests {
             tx.try_send(Err(CaptureError::EndOfStream)).unwrap();
             assert_eq!(proxy.event().await, CaptureProxyEvent::Disabled);
             assert!(*terminated.lock().unwrap());
+            let reason = CaptureError::EndOfStream.to_string();
+            assert_eq!(proxy.event().await, CaptureProxyEvent::Failed(reason));
             // the test backend can't be created again, which must not be fatal
             proxy.reenable();
+            let reason = CaptureCreationError::NoAvailableBackend.to_string();
+            assert_eq!(proxy.event().await, CaptureProxyEvent::Failed(reason));
             assert!(is_idle(&mut proxy).await);
             proxy.terminate().await;
             // must not panic
@@ -862,7 +873,8 @@ mod tests {
                     _ => InputCapture::new(backend, Default::default()).await,
                 }
             });
-            assert!(is_idle(&mut proxy).await);
+            let event = proxy.event().await;
+            assert!(matches!(event, CaptureProxyEvent::Failed(_)));
             proxy.set_backend(Some(Backend::Dummy));
             let event = timeout(Duration::from_secs(1), proxy.event()).await;
             assert_eq!(event, Ok(ENABLED));
