@@ -65,7 +65,6 @@ enum ProducerEvent {
     Release,
     Create(Position),
     Destroy(Position),
-    Grab(Position),
     EventTapDisabled,
     DisplayReconfigured,
 }
@@ -128,8 +127,16 @@ impl InputCaptureState {
         Ok(())
     }
 
-    /// start the input capture by
+    /// Start the input capture by hiding the cursor and keeping it at the edge.
+    ///
+    /// Takes effect immediately, so that the next event is already captured
+    /// instead of being checked for crossing a (possibly different) barrier.
     fn start_capture(&mut self, event: &CGEvent, position: Position) -> Result<(), CaptureError> {
+        self.hide_cursor()?;
+        self.current_pos = Some(position);
+        // not updated while nothing is captured, e.g. when the keys of the
+        // release bind are released
+        self.modifier_state = pressed_modifiers(event);
         let mut location = event.location();
         let edge_offset = 1.0;
         // move cursor location to display bounds
@@ -168,12 +175,6 @@ impl InputCaptureState {
                 if self.current_pos.is_some() {
                     self.show_cursor()?;
                     self.current_pos = None;
-                }
-            }
-            ProducerEvent::Grab(pos) => {
-                if self.current_pos.is_none() {
-                    self.hide_cursor()?;
-                    self.current_pos = Some(pos);
                 }
             }
             ProducerEvent::Create(p) => {
@@ -218,18 +219,54 @@ impl InputCaptureState {
     }
 }
 
+/// the modifiers that are held or locked at the time of the event
+fn pressed_modifiers(ev: &CGEvent) -> XMods {
+    let cg_flags = ev.get_flags();
+    let mut depressed = XMods::empty();
+    if cg_flags.contains(CGEventFlags::CGEventFlagShift) {
+        depressed |= XMods::ShiftMask;
+    }
+    if cg_flags.contains(CGEventFlags::CGEventFlagControl) {
+        depressed |= XMods::ControlMask;
+    }
+    if cg_flags.contains(CGEventFlags::CGEventFlagAlternate) {
+        depressed |= XMods::Mod1Mask;
+    }
+    if cg_flags.contains(CGEventFlags::CGEventFlagCommand) {
+        depressed |= XMods::Mod4Mask;
+    }
+    if cg_flags.contains(CGEventFlags::CGEventFlagAlphaShift) {
+        depressed |= XMods::LockMask;
+    }
+    depressed
+}
+
 fn get_events(
     ev_type: &CGEventType,
     ev: &CGEvent,
     result: &mut Vec<CaptureEvent>,
     modifier_state: &mut XMods,
 ) -> Result<(), CaptureError> {
+    /// Send the device's motion before pointer speed and acceleration: the
+    /// receiving machine applies its own, as it does for a local mouse.
     fn map_pointer_event(ev: &CGEvent) -> PointerEvent {
-        PointerEvent::Motion {
-            time: 0,
-            dx: ev.get_double_value_field(EventField::MOUSE_EVENT_DELTA_X),
-            dy: ev.get_double_value_field(EventField::MOUSE_EVENT_DELTA_Y),
-        }
+        // kCGEventUnacceleratedPointerMovementX/Y (macOS 10.15.1+), not in the
+        // core-graphics crate.
+        const UNACCELERATED_POINTER_MOVEMENT_X: CGEventField = 170;
+        const UNACCELERATED_POINTER_MOVEMENT_Y: CGEventField = 171;
+        let dx = ev.get_integer_value_field(UNACCELERATED_POINTER_MOVEMENT_X);
+        let dy = ev.get_integer_value_field(UNACCELERATED_POINTER_MOVEMENT_Y);
+        let (dx, dy) = if dx != 0 || dy != 0 {
+            (dx as f64, dy as f64)
+        } else {
+            // Older macOS, or an event without device motion (synthetic):
+            // the accelerated delta is all there is.
+            (
+                ev.get_double_value_field(EventField::MOUSE_EVENT_DELTA_X),
+                ev.get_double_value_field(EventField::MOUSE_EVENT_DELTA_Y),
+            )
+        };
+        PointerEvent::Motion { time: 0, dx, dy }
     }
 
     fn map_key(ev: &CGEvent) -> Result<u32, CaptureError> {
@@ -258,26 +295,8 @@ fn get_events(
             })));
         }
         CGEventType::FlagsChanged => {
-            let mut depressed = XMods::empty();
-            let mut mods_locked = XMods::empty();
-            let cg_flags = ev.get_flags();
-
-            if cg_flags.contains(CGEventFlags::CGEventFlagShift) {
-                depressed |= XMods::ShiftMask;
-            }
-            if cg_flags.contains(CGEventFlags::CGEventFlagControl) {
-                depressed |= XMods::ControlMask;
-            }
-            if cg_flags.contains(CGEventFlags::CGEventFlagAlternate) {
-                depressed |= XMods::Mod1Mask;
-            }
-            if cg_flags.contains(CGEventFlags::CGEventFlagCommand) {
-                depressed |= XMods::Mod4Mask;
-            }
-            if cg_flags.contains(CGEventFlags::CGEventFlagAlphaShift) {
-                depressed |= XMods::LockMask;
-                mods_locked |= XMods::LockMask;
-            }
+            let depressed = pressed_modifiers(ev);
+            let mods_locked = depressed & XMods::LockMask;
 
             // check if pressed or released
             let state = if depressed > *modifier_state { 1 } else { 0 };
@@ -502,9 +521,10 @@ fn create_event_tap<'a>(
             // notify the producer loop so the service can tear
             // down cleanly.
             log::error!("CGEventTap disabled by user input, releasing capture state");
-            if state.current_pos.is_some() {
+            if let Some(pos) = state.current_pos.take() {
                 let _ = CGDisplay::show_cursor(&CGDisplay::main());
-                state.current_pos = None;
+                // fails if the capture was already dropped, then nobody needs the event
+                let _ = event_tx.blocking_send((pos, CaptureEvent::End));
             }
             notify_tx
                 .blocking_send(ProducerEvent::EventTapDisabled)
@@ -545,9 +565,6 @@ fn create_event_tap<'a>(
                     .start_capture(cg_ev, new_pos)
                     .unwrap_or_else(|e| log::warn!("{e}"));
                 res_events.push(CaptureEvent::Begin);
-                notify_tx
-                    .blocking_send(ProducerEvent::Grab(new_pos))
-                    .expect("Failed to send notification");
             }
         }
 

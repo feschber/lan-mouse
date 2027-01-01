@@ -202,21 +202,6 @@ impl Window {
                         ),
                     );
                     row.connect_closure(
-                        "request-dns",
-                        false,
-                        closure_local!(
-                            #[strong]
-                            window,
-                            move |row: ClientRow| {
-                                if let Some(client) = window.client_by_idx(row.index() as u32) {
-                                    window.request(FrontendRequest::ResolveDns(
-                                        client.get_data().handle,
-                                    ));
-                                }
-                            }
-                        ),
-                    );
-                    row.connect_closure(
                         "request-position-change",
                         false,
                         closure_local!(
@@ -287,10 +272,9 @@ impl Window {
         client: ClientConfig,
         state: ClientState,
     ) {
-        let client = ClientObject::new(handle, client, state.clone());
+        let client = ClientObject::new(handle, client, state);
         self.clients().append(&client);
         self.update_placeholder_visibility();
-        self.update_dns_state(handle, !state.ips.is_empty());
     }
 
     pub(super) fn update_client_list(
@@ -358,20 +342,17 @@ impl Window {
         /* dns state */
         client_object.set_resolving(state.resolving);
 
-        self.update_dns_state(handle, !state.ips.is_empty());
-        let ips = state
-            .ips
-            .into_iter()
-            .map(|ip| ip.to_string())
-            .collect::<Vec<_>>();
-        client_object.set_ips(ips);
+        /* ip addresses */
+        client_object.set_ips(crate::client_object::sorted_ips(state.ips));
+        client_object.set_property("active-ip", state.active_addr.map(|a| a.ip().to_string()));
 
-        /* peer build version (drives the version-match indicator) */
+        /* peer build version (drives the version-mismatch warning) */
         client_object.set_property(
             "peer-commit",
             crate::client_object::peer_commit_to_string(state.peer_commit),
         );
-        row.refresh_version_status();
+        row.refresh_subtitle();
+        row.refresh_ips();
     }
 
     fn client_object_for_handle(&self, handle: ClientHandle) -> Option<ClientObject> {
@@ -382,12 +363,6 @@ impl Window {
     fn row_for_handle(&self, handle: ClientHandle) -> Option<ClientRow> {
         self.client_idx(handle)
             .and_then(|i| self.row_by_idx(i as i32))
-    }
-
-    fn update_dns_state(&self, handle: ClientHandle, resolved: bool) {
-        if let Some(client_row) = self.row_for_handle(handle) {
-            client_row.set_dns_state(resolved);
-        }
     }
 
     fn request_port_change(&self) {

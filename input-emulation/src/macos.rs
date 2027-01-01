@@ -22,7 +22,7 @@ use input_event::{
 };
 use keycode::{KeyMap, KeyMapping};
 use std::cell::Cell;
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -42,8 +42,11 @@ pub(crate) struct MacOSEmulation {
     event_source: CGEventSource,
     /// task handle for key repeats
     repeat_task: Option<JoinHandle<()>>,
-    /// current state of the mouse buttons (tracked by evdev button code)
-    pressed_buttons: HashSet<u32>,
+    /// currently pressed mouse buttons (evdev button code) and the event
+    /// number of their button down event
+    pressed_buttons: HashMap<u32, i64>,
+    /// event number of the most recent button down event
+    mouse_event_number: i64,
     /// button previously pressed (evdev button code)
     previous_button: Option<u32>,
     /// timestamp of previous click (button down)
@@ -96,7 +99,8 @@ impl MacOSEmulation {
             .map_err(|_| MacOSEmulationCreationError::EventSourceCreation)?;
         Ok(Self {
             event_source,
-            pressed_buttons: HashSet::new(),
+            pressed_buttons: HashMap::new(),
+            mouse_event_number: 0,
             previous_button: None,
             previous_button_click: None,
             button_click_state: 0,
@@ -192,6 +196,35 @@ fn request_input_control_permission() -> bool {
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
     fn CGPreflightPostEventAccess() -> bool;
+    fn CGEventSourceCounterForEventType(state_id: CGEventSourceStateID, event_type: u32) -> u32;
+}
+
+/// Number of mouse button down events the system has counted so far.
+fn system_button_down_count() -> i64 {
+    [
+        CGEventType::LeftMouseDown,
+        CGEventType::RightMouseDown,
+        CGEventType::OtherMouseDown,
+    ]
+    .into_iter()
+    .map(|event_type| unsafe {
+        CGEventSourceCounterForEventType(CGEventSourceStateID::HIDSystemState, event_type as u32)
+    })
+    .map(i64::from)
+    .sum()
+}
+
+/// Returns the event number for a new button down event.
+///
+/// Mouse down, drag and up events of one click share an event number that
+/// increases with every click. Synthetic events default to 0, in which case
+/// the macOS 27.0 betas did not raise inactive windows when their content was
+/// clicked (no longer reproducible on 27.0.1). There, the number also had to
+/// exceed the ones already used by the system, or the first click was still
+/// ignored.
+/// See lan-mouse#464 and https://github.com/deskflow/deskflow/pull/9978
+fn next_mouse_event_number(previous: i64, system_count: i64) -> i64 {
+    previous.max(system_count) + 1
 }
 
 #[link(name = "ApplicationServices", kind = "framework")]
@@ -501,11 +534,9 @@ impl Emulation for MacOSEmulation {
 
                         // If any button is held, emit a drag event for it;
                         // otherwise emit a normal mouse-moved event.
-                        let event_type = self
-                            .pressed_buttons
-                            .iter()
-                            .next()
-                            .map(|&btn| drag_event_type(btn))
+                        let dragged = self.pressed_buttons.iter().next();
+                        let event_type = dragged
+                            .map(|(&btn, _)| drag_event_type(btn))
                             .unwrap_or(CGEventType::MouseMoved);
                         let event = match CGEvent::new_mouse_event(
                             self.event_source.clone(),
@@ -519,6 +550,14 @@ impl Emulation for MacOSEmulation {
                                 return Ok(());
                             }
                         };
+                        // must match the number of the button down event,
+                        // otherwise windows can not be dragged on macOS 27
+                        if let Some((_, &event_number)) = dragged {
+                            event.set_integer_value_field(
+                                EventField::MOUSE_EVENT_NUMBER,
+                                event_number,
+                            );
+                        }
                         event.set_integer_value_field(EventField::MOUSE_EVENT_DELTA_X, dx as i64);
                         event.set_integer_value_field(EventField::MOUSE_EVENT_DELTA_Y, dy as i64);
                         event.post(CGEventTapLocation::HID);
@@ -554,11 +593,18 @@ impl Emulation for MacOSEmulation {
                         };
                         // store button state using the evdev button code so
                         // back, forward, and middle are tracked independently
-                        if state == 1 {
-                            self.pressed_buttons.insert(button);
+                        let event_number = if state == 1 {
+                            self.mouse_event_number = next_mouse_event_number(
+                                self.mouse_event_number,
+                                system_button_down_count(),
+                            );
+                            self.pressed_buttons.insert(button, self.mouse_event_number);
+                            self.mouse_event_number
                         } else {
-                            self.pressed_buttons.remove(&button);
-                        }
+                            self.pressed_buttons
+                                .remove(&button)
+                                .unwrap_or(self.mouse_event_number)
+                        };
 
                         // update double-click tracking using the evdev button
                         // code so that back/forward don't alias with middle
@@ -594,6 +640,7 @@ impl Emulation for MacOSEmulation {
                             EventField::MOUSE_EVENT_CLICK_STATE,
                             self.button_click_state,
                         );
+                        event.set_integer_value_field(EventField::MOUSE_EVENT_NUMBER, event_number);
                         // Set the button number for extra buttons (back=3, forward=4)
                         if let Some(btn_num) = cg_button_number {
                             event.set_integer_value_field(
@@ -858,6 +905,16 @@ mod tests {
             assert!(!is_function_key(key), "{key:#x}");
         }
         assert!(is_arrow_key(0x7B) && !is_arrow_key(0x69));
+    }
+
+    #[test]
+    fn mouse_event_numbers_increase_and_exceed_system_count() {
+        // first click
+        assert_eq!(next_mouse_event_number(0, 41), 42);
+        // subsequent click, system did not count ours
+        assert_eq!(next_mouse_event_number(42, 41), 43);
+        // physical clicks in between
+        assert_eq!(next_mouse_event_number(43, 50), 51);
     }
 
     const LEFT: (u32, (f64, f64, f64, f64)) = (1, (0., 0., 1920., 1080.));

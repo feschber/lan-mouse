@@ -8,6 +8,7 @@ use std::{
 use input_event::{Event, KeyboardEvent, PointerEvent};
 
 pub use self::error::{EmulationCreationError, EmulationError, InputEmulationError};
+pub use self::proxy::{EmulationProxyEvent, InputEmulationProxy};
 
 #[cfg(windows)]
 mod windows;
@@ -24,15 +25,19 @@ mod xdg_desktop_portal;
 #[cfg(libei)]
 mod libei;
 
+#[cfg(uinput)]
+mod uinput;
+
 #[cfg(target_os = "macos")]
 mod macos;
 
 /// fallback input emulation (logs events)
 mod dummy;
 mod error;
+mod proxy;
 
 /// accumulates high-resolution scroll deltas into whole steps
-#[cfg(any(rdp, x11, target_os = "macos"))]
+#[cfg(any(rdp, x11, uinput, target_os = "macos"))]
 mod scroll_accumulator;
 
 pub type EmulationHandle = u64;
@@ -47,6 +52,8 @@ pub enum Backend {
     Xdp,
     #[cfg(x11)]
     X11,
+    #[cfg(uinput)]
+    Uinput,
     #[cfg(windows)]
     Windows,
     #[cfg(target_os = "macos")]
@@ -65,6 +72,8 @@ impl Display for Backend {
             Backend::Xdp => write!(f, "xdg-desktop-portal"),
             #[cfg(x11)]
             Backend::X11 => write!(f, "X11"),
+            #[cfg(uinput)]
+            Backend::Uinput => write!(f, "uinput"),
             #[cfg(windows)]
             Backend::Windows => write!(f, "windows"),
             #[cfg(target_os = "macos")]
@@ -155,6 +164,8 @@ impl InputEmulation {
             Backend::Libei => Box::new(libei::LibeiEmulation::new(_window_identifier).await?),
             #[cfg(x11)]
             Backend::X11 => Box::new(x11::X11Emulation::new()?),
+            #[cfg(uinput)]
+            Backend::Uinput => Box::new(uinput::UinputEmulation::new()?),
             #[cfg(rdp)]
             Backend::Xdp => {
                 Box::new(xdg_desktop_portal::DesktopPortalEmulation::new(_window_identifier).await?)

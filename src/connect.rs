@@ -118,7 +118,6 @@ struct ConnectionContext {
 }
 
 struct ConnectionWorker {
-    settings: watch::Receiver<bool>,
     /// ends the current backoff delay early
     retry_now: Rc<Notify>,
     task: JoinHandle<()>,
@@ -212,17 +211,15 @@ impl LanMouseConnection {
 impl ConnectionHandle {
     /// Ensures that the client's worker is running and not waiting to retry.
     pub(crate) fn connect(&self, handle: ClientHandle) {
-        let Some(settings) = self.context.clients.connection_changes(handle) else {
+        let Some(settings) = self.context.clients.connection_settings(handle) else {
             return;
         };
         if !*settings.borrow() || self.context.stop.is_cancelled() {
             return;
         }
         let mut workers = self.workers.borrow_mut();
-        if let Some(worker) = workers
-            .get(&handle)
-            .filter(|worker| worker.settings.same_channel(&settings) && !worker.task.is_finished())
-        {
+        workers.retain(|_, worker| !worker.task.is_finished());
+        if let Some(worker) = workers.get(&handle) {
             worker.retry_now.notify_waiters();
             return;
         }
@@ -230,17 +227,10 @@ impl ConnectionHandle {
         let task = spawn_local(run_connection(
             self.context.clone(),
             handle,
-            settings.clone(),
+            settings,
             retry_now.clone(),
         ));
-        workers.insert(
-            handle,
-            ConnectionWorker {
-                settings,
-                retry_now,
-                task,
-            },
-        );
+        workers.insert(handle, ConnectionWorker { retry_now, task });
     }
 }
 
@@ -275,12 +265,7 @@ impl ConnectionContext {
         connect_any(&addrs, self.cert.clone()).await
     }
 
-    async fn disconnect(
-        &self,
-        handle: ClientHandle,
-        conn: &Transport,
-        settings: &watch::Receiver<bool>,
-    ) {
+    async fn disconnect(&self, handle: ClientHandle, conn: &Transport) {
         let owns_connection = self
             .conns
             .borrow()
@@ -288,16 +273,9 @@ impl ConnectionContext {
             .is_some_and(|active| Arc::ptr_eq(&active.conn, conn));
         if owns_connection {
             self.conns.borrow_mut().remove(&handle);
-            // A removed slab slot may already belong to a different client.
-            if self
-                .clients
-                .connection_changes(handle)
-                .is_some_and(|current| current.same_channel(settings))
-            {
-                self.clients.set_active_addr(handle, None);
-                self.clients.set_alive(handle, false);
-                self.clients.set_peer_commit(handle, None);
-            }
+            self.clients.set_active_addr(handle, None);
+            self.clients.set_alive(handle, false);
+            self.clients.set_peer_commit(handle, None);
         }
         // Cleanup must not block reconnection when a dead DTLS peer cannot close.
         let _ = tokio::time::timeout(INITIAL_RETRY_DELAY, conn.close()).await;
@@ -348,7 +326,7 @@ async fn run_connection(
                 _ = receive_loop(&context, handle, &conn, &last_pong) => false,
                 _ = ping_pong(&conn, &last_pong) => false,
             };
-            context.disconnect(handle, &conn, &settings).await;
+            context.disconnect(handle, &conn).await;
             if changed {
                 retry_delay = INITIAL_RETRY_DELAY;
                 if settings.has_changed().is_err() {
@@ -394,21 +372,28 @@ async fn ping_pong(conn: &Transport, last_pong: &Cell<Option<Instant>>) {
     }
 }
 
+/// Receives one datagram, padded with zeros. Fails at the end of the stream.
+///
+/// Older peers may send shorter events than we expect. The buffer must not be
+/// reused, or the missing bytes are taken from the previous datagram.
+pub(crate) async fn recv_datagram(
+    conn: &(dyn Conn + Send + Sync),
+) -> Result<[u8; MAX_EVENT_SIZE], webrtc_util::Error> {
+    let mut buf = [0u8; MAX_EVENT_SIZE];
+    match conn.recv(&mut buf).await? {
+        0 => Err(io::Error::from(io::ErrorKind::UnexpectedEof).into()),
+        _ => Ok(buf),
+    }
+}
+
 async fn receive_loop(
     context: &ConnectionContext,
     handle: ClientHandle,
     conn: &Transport,
     last_pong: &Cell<Option<Instant>>,
 ) {
-    let mut buf = [0u8; MAX_EVENT_SIZE];
     let mut sent_hello = false;
-    loop {
-        let len = match conn.recv(&mut buf).await {
-            Ok(0) | Err(_) => return,
-            Ok(len) => len,
-        };
-        // DTLS frames are independent; never decode leftovers from an older frame.
-        buf[len..].fill(0);
+    while let Ok(buf) = recv_datagram(&**conn).await {
         match buf.try_into() {
             Ok(ProtoEvent::Pong(enabled)) => {
                 context.clients.set_alive(handle, enabled);
@@ -564,7 +549,7 @@ mod tests {
                 let old: Transport = Arc::new(old);
                 let (new, new_peer) = pipe();
                 let new: Transport = Arc::new(new);
-                let settings = clients.connection_changes(handle).unwrap();
+                let settings = clients.connection_settings(handle).unwrap();
                 clients.set_active_addr(handle, Some("127.0.0.2:4242".parse().unwrap()));
                 clients.set_alive(handle, true);
                 connection.handle.context.conns.borrow_mut().insert(
@@ -575,11 +560,7 @@ mod tests {
                         settings: settings.clone(),
                     },
                 );
-                connection
-                    .handle
-                    .context
-                    .disconnect(handle, &old, &settings)
-                    .await;
+                connection.handle.context.disconnect(handle, &old).await;
                 connection.send(ProtoEvent::Leave(7), handle).await.unwrap();
                 let mut data = [0; MAX_EVENT_SIZE];
                 new_peer.recv(&mut data).await.unwrap();
@@ -699,6 +680,150 @@ mod tests {
                 dns.await.unwrap();
             })
             .await;
+    }
+
+    /// Behavior of connections to real listeners.
+    mod listener {
+        use super::*;
+        use crate::{
+            crypto,
+            listen::{LanMouseListener, ListenEvent},
+        };
+        use futures::StreamExt;
+        use lan_mouse_proto::Position;
+        use std::{
+            future::Future,
+            net::{IpAddr, Ipv4Addr},
+            sync::RwLock,
+        };
+
+        const LOCALHOST: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+
+        fn certificate() -> Certificate {
+            Certificate::generate_self_signed(["ignored".to_owned()]).unwrap()
+        }
+
+        /// Answers like a device with active emulation.
+        async fn run_device(mut listener: LanMouseListener) {
+            while let Some(event) = listener.next().await {
+                if let ListenEvent::Msg { event, addr, .. } = event {
+                    match event {
+                        ProtoEvent::Ping => listener.reply(addr, ProtoEvent::Pong(true)).await,
+                        ProtoEvent::Enter { serial, .. } => {
+                            listener.reply(addr, ProtoEvent::Ack(serial)).await
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        /// Starts a device that accepts `cert` and returns the port it listens on.
+        async fn start_device(cert: &Certificate) -> u16 {
+            let fingerprint = crypto::certificate_fingerprint(cert);
+            let authorized = HashMap::from([(fingerprint, "test".to_owned())]);
+            let port = std::net::UdpSocket::bind((LOCALHOST, 0))
+                .and_then(|s| s.local_addr())
+                .unwrap()
+                .port();
+            let listener =
+                LanMouseListener::new(port, certificate(), Arc::new(RwLock::new(authorized)))
+                    .await
+                    .unwrap();
+            spawn_local(run_device(listener));
+            port
+        }
+
+        fn add_client(clients: &ClientManager, port: u16) -> ClientHandle {
+            let handle = clients.add_client();
+            clients.set_fix_ips(handle, vec![LOCALHOST]);
+            clients.set_port(handle, port);
+            clients.activate_client(handle);
+            handle
+        }
+
+        fn connection(cert: Certificate, clients: ClientManager) -> LanMouseConnection {
+            LanMouseConnection::new(cert, clients, DnsLookup::disconnected())
+        }
+
+        async fn run(test: impl Future<Output = ()>) {
+            LocalSet::new()
+                .run_until(tokio::time::timeout(Duration::from_secs(20), test))
+                .await
+                .expect("timed out");
+        }
+
+        async fn enter(connection: &LanMouseConnection, handle: ClientHandle) {
+            let enter = ProtoEvent::Enter {
+                position: Position::Left,
+                serial: 1,
+            };
+            while connection.send(enter, handle).await.is_err() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+
+        async fn acknowledged_client(connection: &mut LanMouseConnection) -> ClientHandle {
+            loop {
+                if let (handle, ProtoEvent::Ack(_)) = connection.recv().await {
+                    return handle;
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn clients_with_the_same_address_get_their_own_replies() {
+            run(async {
+                let cert = certificate();
+                let port = start_device(&cert).await;
+                let clients = ClientManager::default();
+                let left = add_client(&clients, port);
+                let right = add_client(&clients, port);
+                let mut connection = connection(cert, clients);
+
+                // `left` again once `right` is connected as well
+                for handle in [left, right, left] {
+                    enter(&connection, handle).await;
+                    assert_eq!(acknowledged_client(&mut connection).await, handle);
+                }
+            })
+            .await;
+        }
+
+        #[tokio::test]
+        async fn new_client_does_not_use_the_connection_of_a_removed_one() {
+            run(async {
+                let cert = certificate();
+                let old_port = start_device(&cert).await;
+                let new_port = start_device(&cert).await;
+                let clients = ClientManager::default();
+                let removed = add_client(&clients, old_port);
+                let connection = connection(cert, clients.clone());
+                enter(&connection, removed).await;
+
+                clients.remove_client(removed);
+                let new = add_client(&clients, new_port);
+                enter(&connection, new).await;
+
+                let (_, state) = clients.get_state(new).unwrap();
+                assert_eq!(state.active_addr.unwrap().port(), new_port);
+                // the connection of the removed client is closed
+                let conns = connection.handle.context.conns.borrow();
+                assert_eq!(conns.keys().collect::<Vec<_>>(), [&new]);
+            })
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn short_datagram_is_padded_with_zeros() {
+        let (reader, writer) = pipe();
+        for datagram in [&[0xff; MAX_EVENT_SIZE][..], &[1, 2]] {
+            writer.send(datagram).await.unwrap();
+            let mut expected = [0; MAX_EVENT_SIZE];
+            expected[..datagram.len()].copy_from_slice(datagram);
+            assert_eq!(recv_datagram(&reader).await.unwrap(), expected);
+        }
     }
 
     #[cfg(target_os = "linux")]

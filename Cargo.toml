@@ -56,12 +56,11 @@ tokio = { version = "1.32.0", features = [
 ] }
 futures = "0.3.28"
 clap = { version = "4.4.11", features = ["derive"] }
-slab = "0.4.9"
 thiserror = "2.0.0"
 tokio-util = "0.7.11"
 local-channel = "0.1.5"
-webrtc-dtls = { version = "0.12.0", features = ["pem"] }
-webrtc-util = "0.11.0"
+webrtc-dtls = { package = "dtls", version = "0.17.4", features = ["pem"] }
+webrtc-util = "0.17.4"
 rustls = { version = "0.23.12", default-features = false, features = [
     "std",
     "ring",
@@ -98,6 +97,7 @@ default = [
     "libei_emulation",
     "rdp_emulation",
     "x11_emulation",
+    "uinput_emulation",
 ]
 gtk = ["dep:lan-mouse-gtk"]
 # attach input-capture / remote-desktop portal dialogs to the gtk window (wayland only)
@@ -109,6 +109,7 @@ libei_emulation = ["input-event/libei", "input-emulation/libei"]
 wlroots_emulation = ["input-emulation/wlroots"]
 x11_emulation = ["input-emulation/x11"]
 rdp_emulation = ["input-emulation/remote_desktop_portal"]
+uinput_emulation = ["input-emulation/uinput"]
 
 [package.metadata.bundle]
 name = "Lan Mouse"

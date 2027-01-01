@@ -23,6 +23,14 @@ pub(crate) struct DnsLookup {
 }
 
 impl DnsLookup {
+    /// A lookup without a resolver: every request fails.
+    #[cfg(test)]
+    pub(crate) fn disconnected() -> Self {
+        Self {
+            request_tx: channel().0,
+        }
+    }
+
     pub(crate) async fn resolve(
         &self,
         handle: ClientHandle,
@@ -79,15 +87,16 @@ impl DnsEvent {
                 ips,
                 ready,
             } => {
-                // A removed/reused handle or edited endpoint invalidates the result.
+                // The client was removed or its endpoint was edited.
                 if !matches!(settings.has_changed(), Ok(false)) {
                     return None;
                 }
                 clients.set_resolving(handle, false);
-                if let Err(error) = &ips {
-                    log::warn!("could not resolve client {handle}: {error}");
+                match ips {
+                    Ok(ips) => clients.set_dns_ips(handle, ips),
+                    // keep the previous addresses, they may still be valid
+                    Err(e) => log::warn!("could not resolve client {handle}: {e}"),
                 }
-                clients.set_dns_ips(handle, ips.unwrap_or_default());
                 if let Some(ready) = ready {
                     let _ = ready.send(());
                 }
@@ -257,7 +266,7 @@ mod tests {
                 let request = lookup.resolve(
                     handle,
                     "peer.local".into(),
-                    clients.connection_changes(handle).unwrap(),
+                    clients.connection_settings(handle).unwrap(),
                 );
                 tokio::pin!(request);
                 assert!(request.as_mut().now_or_never().is_none());
@@ -280,7 +289,7 @@ mod tests {
         let clients = ClientManager::default();
         let handle = clients.add_client();
         clients.set_hostname(handle, Some("old.local".into()));
-        let settings = clients.connection_changes(handle).unwrap();
+        let settings = clients.connection_settings(handle).unwrap();
         let (ready, response) = oneshot::channel();
         clients.set_hostname(handle, Some("new.local".into()));
         let current = "127.0.0.2".parse().unwrap();
@@ -299,25 +308,38 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_reused_handle_does_not_receive_the_previous_clients_dns_result() {
+    #[tokio::test]
+    async fn results_for_removed_clients_are_discarded() {
         let clients = ClientManager::default();
         let handle = clients.add_client();
-        let settings = clients.connection_changes(handle).unwrap();
+        let settings = clients.connection_settings(handle).unwrap();
+        let (ready, response) = oneshot::channel();
         clients.remove_client(handle);
-        let replacement = clients.add_client();
-        assert_eq!(handle, replacement);
-        let current = "127.0.0.2".parse().unwrap();
-        clients.set_dns_ips(replacement, vec![current]);
-        DnsEvent::Resolved {
+        let event = DnsEvent::Resolved {
             handle,
             settings,
-            ready: None,
+            ready: Some(ready),
             ips: Ok(vec!["127.0.0.1".parse().unwrap()]),
+        };
+        assert_eq!(event.apply(&clients), None);
+        assert!(response.await.is_err());
+    }
+
+    #[test]
+    fn failed_lookup_keeps_the_previous_addresses() {
+        let clients = ClientManager::default();
+        let handle = clients.add_client();
+        let current = "127.0.0.2".parse().unwrap();
+        clients.set_dns_ips(handle, vec![current]);
+        DnsEvent::Resolved {
+            handle,
+            settings: clients.connection_settings(handle).unwrap(),
+            ready: None,
+            ips: Err(io::ErrorKind::NotFound.into()),
         }
         .apply(&clients);
         assert_eq!(
-            clients.get_ips(replacement).unwrap(),
+            clients.get_ips(handle).unwrap(),
             std::collections::HashSet::from([current])
         );
     }
