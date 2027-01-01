@@ -1,0 +1,47 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+	<Fragment>
+		<ComponentGroup Id="LanMouseComponents" Directory="INSTALLFOLDER" Subdirectory="bin">
+			<Component>
+				<!-- the main binary -->
+				<File Source="$(LanMouseExe)"/>
+
+				<!-- visual c runtime dll -->
+				<!--<File Source="C:\windows\system32\VCRUNTIME140.dll"/>-->
+				<!--<File Source="C:\windows\system32\VCRUNTIME140_1.dll"/>-->
+			</Component>
+			<!-- the same without a console window -->
+			<Component>
+				<File Source="$(LanMouseWindowedExe)"/>
+			</Component>
+			<!-- last, because the directory also contains the GTK libraries -->
+			<Component Id="Path">
+				<Environment Id="Path" Name="PATH" Value="[INSTALLFOLDER]bin" Action="set" Part="last" System="yes" Permanent="no"/>
+				<RegistryValue
+					Root="HKLM"
+					Key="Software\Feschber\LanMouse"
+					Name="path"
+					Type="integer"
+					Value="1"
+					KeyPath="yes"/>
+			</Component>
+			<!-- start menu entry-->
+			<Component Id="ApplicationShortcut" Directory="ApplicationProgramsFolder">
+				<Shortcut Id="ApplicationStartMenuShortcut"
+						  Name="!(bind.Property.ProductName)"
+						  Description ="Mouse and Keyboard sharing Software"
+						  Target="[INSTALLFOLDER]bin\lan-mousew.exe"
+						  WorkingDirectory="INSTALLFOLDER">
+					<Icon Id="LanMouse" SourceFile="$(IconFile)"/>
+				</Shortcut>
+				<RemoveFolder Id="ApplicationProgramsFolder" On="uninstall"/>
+				<RegistryValue
+					Root="HKCU"
+					Key="Software\Feschber\LanMouse"
+					Name="installed"
+					Type="integer"
+					Value="1"
+					KeyPath="yes"/>
+			</Component>
+		</ComponentGroup>
+	</Fragment>
+</Wix>

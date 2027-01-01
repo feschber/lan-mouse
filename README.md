@@ -103,7 +103,9 @@ dnf install lan-mouse
 
 - Download the package for your Mac (Intel or ARM) from the releases page
 - Unzip it
-- Remove the quarantine with `xattr -rd com.apple.quarantine "Lan Mouse.app"`
+- Remove the quarantine with `xattr -rd com.apple.quarantine "Lan Mouse.app"`.
+  The app is not notarized by Apple, so macOS otherwise refuses to open it, saying that it could not be checked for malware.
+  Alternatively, try to open it once and then click "Open Anyway" in System Settings → Privacy & Security.
 - Launch the app
 - Use the menu bar item to open the settings window or quit Lan Mouse. Bundled macOS builds run as a menu bar app and do not keep a Dock icon visible.
 - Grant accessibility permissions in System Preferences
@@ -127,7 +129,7 @@ winget install lan-mouse
 First make sure to [install the necessary dependencies](#installing-dependencies-for-development--compiling-from-source).
 
 Precompiled release binaries for Windows, MacOS and Linux are available in the [releases section](https://github.com/feschber/lan-mouse/releases).
-For Windows, the depenedencies are included in the .zip file, for other operating systems see [Installing Dependencies](#installing-dependencies-for-development--compiling-from-source).
+For Windows, use the installer `lan-mouse-setup-x86_64.exe`, or the .zip file, which also includes the dependencies. For other operating systems see [Installing Dependencies](#installing-dependencies-for-development--compiling-from-source).
 
 Alternatively, the `lan-mouse` binary can be compiled from source (see below).
 
@@ -219,14 +221,12 @@ The `pre-commit` script runs `cargo fmt --all` (and fails if files were modified
 
 ```sh
 # Install dependencies
-brew install libadwaita pkg-config imagemagick
-cargo install cargo-bundle
-# Create the macOS icon file
-scripts/makeicns.sh
-# Create the .app bundle
-cargo bundle
-# Copy all dynamic libraries into the bundle, and update the bundle to find them there
-scripts/copy-macos-dylib.sh
+brew install libadwaita pkg-config
+cargo install --locked cargo-bundle
+# Create the .app bundle: generates the icon, runs `cargo bundle`, then copies
+# all dynamic libraries into the bundle and updates it to find them there.
+# Pass --release for a release build.
+cargo xtask bundle-macos
 ```
 </details>
 
@@ -309,6 +309,14 @@ gvsbuild build gtk4 libadwaita librsvg adwaita-icon-theme
 
 To avoid building GTK from source, it is possible to disable
 the gtk frontend (see conditional compilation).
+
+To build the installers, install the [.NET SDK](https://dot.net/download) and run
+```sh
+# Builds Lan Mouse, the .msi and a setup .exe that also installs the Visual C++
+# runtime. Pass --gtk-dir if GTK is not in C:\gtk-build\gtk\x64\release.
+cargo xtask bundle-windows --release
+```
+The installers are written to `target\release\bundle\windows`.
 </details>
 
 ## Usage
@@ -356,6 +364,17 @@ To do so, use the `daemon` subcommand:
 ```sh
 lan-mouse daemon
 ```
+</details>
+
+<details>
+    <summary>Logs</summary>
+
+Lan Mouse logs to the terminal it is started from. On Windows, the start menu entry runs `lan-mousew.exe`,
+which is Lan Mouse without a console window. If that is not started from a terminal, the logs are written to `%LOCALAPPDATA%\lan-mouse\logs` instead:
+`gui.log` and `daemon.log`, and `gui.old.log` and `daemon.old.log` for the previous run.
+
+The log level is set with the environment variable `LAN_MOUSE_LOG_LEVEL`
+(`error`, `warn`, `info`, `debug` or `trace`).
 </details>
 
 ## Systemd Service
@@ -453,14 +472,14 @@ The following sections detail the emulation and capture backends provided by lan
 
 ### Input Emulation Support
 
-| Desktop / Backend         | wlroots                  | libei                    | remote-desktop portal    | windows                  |   macos                                | x11                |
-|---------------------------|--------------------------|--------------------------|--------------------------|--------------------------|----------------------------------------|--------------------|
-| Wayland (wlroots)         | :heavy_check_mark:       |                          |                          |                          |                                        |                    |
-| Wayland (KDE)             |                          | :heavy_check_mark:       | :heavy_check_mark:       |                          |                                        |                    |
-| Wayland (Gnome)           |                          | :heavy_check_mark:       | :heavy_check_mark:       |                          |                                        |                    |
-| Windows                   |                          |                          |                          | :heavy_check_mark:       |                                        |                    |
-| MacOS                     |                          |                          |                          |                          |   :heavy_check_mark:                   |                    |
-| X11                       |                          |                          |                          |                          |                                        | :heavy_check_mark: |
+| Desktop / Backend         | wlroots                  | libei                    | remote-desktop portal    | windows                  |   macos                                | x11                | uinput (opt-in)    |
+|---------------------------|--------------------------|--------------------------|--------------------------|--------------------------|----------------------------------------|--------------------|--------------------|
+| Wayland (wlroots)         | :heavy_check_mark:       |                          |                          |                          |                                        |                    | :heavy_check_mark: |
+| Wayland (KDE)             |                          | :heavy_check_mark:       | :heavy_check_mark:       |                          |                                        |                    |                    |
+| Wayland (Gnome)           |                          | :heavy_check_mark:       | :heavy_check_mark:       |                          |                                        |                    |                    |
+| Windows                   |                          |                          |                          | :heavy_check_mark:       |                                        |                    |                    |
+| MacOS                     |                          |                          |                          |                          |   :heavy_check_mark:                   |                    |                    |
+| X11                       |                          |                          |                          |                          |                                        | :heavy_check_mark: |                    |
 
 - `wlroots`: This backend makes use of the [wlr-virtual-pointer-unstable-v1](https://wayland.app/protocols/wlr-virtual-pointer-unstable-v1) and [virtual-keyboard-unstable-v1](https://wayland.app/protocols/virtual-keyboard-unstable-v1) protocols and is supported by most wlroots based compositors.
 - `libei`: This backend uses [libei](https://gitlab.freedesktop.org/libinput/libei) and is supported by GNOME >= 45 or KDE Plasma >= 6.1.
@@ -468,6 +487,27 @@ The following sections detail the emulation and capture backends provided by lan
 - `x11`: Backend for X11 sessions.
 - `windows`: Backend for Windows.
 - `macos`: Backend for MacOS.
+- `uinput`: Creates a virtual keyboard and pointer through the kernel's `/dev/uinput`, which the compositor treats like real hardware, so its own key bindings (e.g. `Super+1` on niri, which does not run bindings for virtual-keyboard protocol input) work for remote input too. Never chosen automatically: enable it with `--emulation-backend uinput` (or `emulation_backend = "uinput"`); built by default (cargo feature `uinput_emulation`). Every client gets its own devices, `lan-mouse keyboard <id>` and `lan-mouse pointer <id>`, where `<id>` is the first 16 hex digits of the client's certificate fingerprint (without colons), so they can be configured separately in the compositor. Needs write access to `/dev/uinput` (see [below](#uinput-permissions)). Tested on niri and Hyprland; any Linux session should work, since the devices sit below the compositor.
+
+#### uinput permissions
+
+On many distributions only root can open `/dev/uinput`. To give the user of the active local session access, install a udev rule:
+
+```sh
+echo 'KERNEL=="uinput", SUBSYSTEM=="misc", OPTIONS+="static_node=uinput", TAG+="uaccess"' \
+    | sudo tee /etc/udev/rules.d/60-lan-mouse-uinput.rules
+
+# load the module now and on every boot, then apply the rule
+echo uinput | sudo tee /etc/modules-load.d/lan-mouse-uinput.conf
+sudo modprobe uinput
+sudo udevadm control --reload
+sudo udevadm trigger --action=add /dev/uinput
+```
+
+The file name has to sort before `73-seat-late.rules`, otherwise `uaccess` has no effect.
+
+> [!WARNING]
+> This allows every program running as that user to emulate keyboard and mouse input, not just Lan Mouse.
 
 
 
@@ -487,3 +527,24 @@ The following sections detail the emulation and capture backends provided by lan
 - `windows`: Backend for input capture on Windows.
 - `macos`: Backend for input capture on MacOS.
 - `x11`: TODO (not yet supported)
+
+## Client hooks
+
+`enter_hook` runs when a connected client is entered, `leave_hook`
+when it is left again. Neither runs for a client that can not be reached.
+
+Hooks run one after the other, in the order in which clients are entered and
+left, so a `leave_hook` does not overtake a slow `enter_hook`. A hook that fails
+does not prevent later hooks from running. Input is never held up by hooks.
+
+A hook that is still running after one second is not stopped, but later hooks no
+longer wait for it. To keep a program running while a client is entered, start it
+in the background, so that later hooks do not have to wait at all:
+
+```toml
+enter_hook = "my-program &"
+leave_hook = "pkill my-program"
+```
+
+When the daemon exits while a client is entered, the client is left and its
+`leave_hook` is run before exiting.

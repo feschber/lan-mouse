@@ -1,21 +1,22 @@
 use crate::config::local_commit;
 use crate::listen::{LanMouseListener, ListenEvent, ListenerCreationError};
 use futures::StreamExt;
-use input_emulation::{EmulationHandle, InputEmulation, InputEmulationError};
-use input_event::Event;
-use lan_mouse_proto::{Position, ProtoEvent};
+use input_emulation::{
+    EmulationHandle, EmulationProxyEvent, InputEmulationProxy, WindowIdentifier,
+};
+use lan_mouse_proto::{NOT_ENTERED, Position, ProtoEvent};
 use local_channel::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
 use std::{
-    cell::Cell,
     collections::HashMap,
     net::SocketAddr,
-    rc::Rc,
     time::{Duration, Instant},
 };
 use tokio::{
     select,
     task::{JoinHandle, spawn_local},
 };
+use tokio_util::sync::CancellationToken;
 
 /// emulation handling events received from a listener
 pub(crate) struct Emulation {
@@ -77,8 +78,10 @@ impl Emulation {
     pub(crate) fn new(
         backend: Option<input_emulation::Backend>,
         listener: LanMouseListener,
+        window_id: Arc<Mutex<Option<WindowIdentifier>>>,
+        notify_startup: Option<CancellationToken>,
     ) -> Self {
-        let emulation_proxy = EmulationProxy::new(backend);
+        let emulation_proxy = InputEmulationProxy::new(backend, window_id, notify_startup);
         let (request_tx, request_rx) = channel();
         let (event_tx, event_rx) = channel();
         let emulation_task = ListenTask {
@@ -129,9 +132,57 @@ impl Emulation {
     }
 }
 
+/// A device that is sending events to us. Input is only accepted while it is
+/// entered: the remaining input may still arrive after it was sent back, and
+/// we may still be capturing if its [`ProtoEvent::Enter`] got lost.
+struct Peer {
+    handle: EmulationHandle,
+    last_response: Instant,
+    /// serial of the last time it entered this device
+    serial: Option<u32>,
+    entered: bool,
+}
+
+impl Peer {
+    fn new(handle: EmulationHandle) -> Self {
+        Self {
+            handle,
+            last_response: Instant::now(),
+            serial: None,
+            entered: false,
+        }
+    }
+
+    /// Returns `false` if `serial` is not new.
+    /// Older versions always send 0, which can't be told apart.
+    fn enter(&mut self, serial: u32) -> bool {
+        if serial != 0 && self.serial.is_some_and(|last| serial <= last) {
+            return false;
+        }
+        self.serial = Some(serial);
+        self.entered = true;
+        true
+    }
+
+    /// Returns `false` if the device was entered again since.
+    fn leave(&mut self, serial: u32) -> bool {
+        if serial != 0 && self.serial.is_some_and(|last| serial < last) {
+            return false;
+        }
+        self.serial = Some(serial);
+        self.entered = false;
+        true
+    }
+
+    /// tells the device that we do not accept its input
+    fn rejection(&self) -> ProtoEvent {
+        ProtoEvent::Leave(self.serial.unwrap_or(NOT_ENTERED))
+    }
+}
+
 struct ListenTask {
     listener: LanMouseListener,
-    emulation_proxy: EmulationProxy,
+    emulation_proxy: InputEmulationProxy,
     request_rx: Receiver<EmulationRequest>,
     event_tx: Sender<EmulationEvent>,
 }
@@ -139,48 +190,62 @@ struct ListenTask {
 impl ListenTask {
     async fn run(mut self) {
         let mut interval = tokio::time::interval(Duration::from_secs(5));
-        let mut last_response = HashMap::new();
+        let mut peers: HashMap<SocketAddr, Peer> = HashMap::new();
         let mut rejected_connections = HashMap::new();
         loop {
             select! {
                 e = self.listener.next() => {match e {
-                    Some(ListenEvent::Msg { event, addr }) => {
+                    Some(ListenEvent::Msg { event, addr, handle }) => {
                         log::trace!("{event} <-<-<-<-<- {addr}");
-                        last_response.insert(addr, Instant::now());
+                        let peer = peers.entry(addr).or_insert_with(|| Peer::new(handle));
+                        peer.last_response = Instant::now();
                         match event {
-                            ProtoEvent::Enter(pos) => {
+                            ProtoEvent::Enter { position, serial } => {
+                                if !peer.enter(serial) {
+                                    continue;
+                                }
                                 if let Some(fingerprint) = self.listener.get_certificate_fingerprint(addr).await {
                                     log::info!("releasing capture: {addr} entered this device");
                                     self.event_tx.send(EmulationEvent::ReleaseNotify).expect("channel closed");
-                                    self.listener.reply(addr, ProtoEvent::Ack(0)).await;
-                                    self.event_tx.send(EmulationEvent::Entered{addr, pos: to_ipc_pos(pos), fingerprint}).expect("channel closed");
+                                    // versions up to v0.12.0 wait for this before they send any input
+                                    self.listener.reply(addr, ProtoEvent::Ack(serial)).await;
+                                    self.event_tx.send(EmulationEvent::Entered{addr, pos: to_ipc_pos(position), fingerprint}).expect("channel closed");
                                 }
                             }
-                            ProtoEvent::Leave(_) => {
-                                self.emulation_proxy.remove(addr);
-                                self.listener.reply(addr, ProtoEvent::Ack(0)).await;
+                            ProtoEvent::Leave(serial) => {
+                                if peer.leave(serial) {
+                                    self.emulation_proxy.remove(handle);
+                                }
                             }
-                            ProtoEvent::Input(event) => self.emulation_proxy.consume(event, addr),
-                            ProtoEvent::Ping => self.listener.reply(addr, ProtoEvent::Pong(self.emulation_proxy.emulation_active.get())).await,
-                            // Peer's version handshake. Echo our own
-                            // commit back so the peer's connect-side
-                            // receive_loop populates its `peer_commit`,
-                            // AND publish a PeerHello upward so our
-                            // service can populate ours from the listen
-                            // side too — the connect side is the primary
-                            // path, but if the outbound direction is
-                            // broken (one-way setup, NAT, peer's TCP
-                            // listener down) the version display would
-                            // otherwise silently say "unknown" while
-                            // the peer is in fact happily talking to us.
+                            ProtoEvent::Input(event) => {
+                                if peer.entered {
+                                    self.emulation_proxy.consume(event, handle);
+                                } else {
+                                    self.listener.reply(addr, peer.rejection()).await;
+                                }
+                            }
+                            ProtoEvent::Ping => self.listener.reply(addr, ProtoEvent::Pong(self.emulation_proxy.is_enabled())).await,
+                            // Peer's version handshake reply (or proactive Hello
+                            // from an older main build). We already sent our own
+                            // Hello on Accept, so record the peer's commit without
+                            // echoing again.
                             ProtoEvent::Hello { commit } => {
-                                self.listener.reply(addr, ProtoEvent::Hello { commit: local_commit() }).await;
                                 self.event_tx.send(EmulationEvent::PeerHello { addr, commit }).expect("channel closed");
                             }
                             _ => {}
                         }
                     }
-                    Some(ListenEvent::Accept { addr, fingerprint }) => {
+                    Some(ListenEvent::Accept { addr, handle, fingerprint }) => {
+                        peers.remove(&addr);
+                        // release what the peer still held when its last connection
+                        // dropped, its timeout no longer does once this one is active
+                        self.emulation_proxy.remove(handle);
+                        // some backends need time to set up a client's devices
+                        self.emulation_proxy.create(handle);
+                        // Initiate the version handshake from the listen side: v0.11.0
+                        // connect-side receive_loop silently skips unknown EventType::Hello,
+                        // whereas v0.11.0 listeners would drop the connection (#559).
+                        self.listener.reply(addr, ProtoEvent::Hello { commit: local_commit() }).await;
                         self.event_tx.send(EmulationEvent::Connected { addr, fingerprint }).expect("channel closed");
                     }
                     Some(ListenEvent::Rejected { fingerprint }) => {
@@ -192,13 +257,25 @@ impl ListenTask {
                     None => break
                 }}
                 event = self.emulation_proxy.event() => {
+                    let event = match event {
+                        EmulationProxyEvent::Enabled => EmulationEvent::EmulationEnabled,
+                        EmulationProxyEvent::Disabled => EmulationEvent::EmulationDisabled,
+                    };
                     self.event_tx.send(event).expect("channel closed");
                 }
                 request = self.request_rx.recv() => match request.expect("channel closed") {
                     // reenable emulation
                     EmulationRequest::Reenable => self.emulation_proxy.reenable(),
                     // notify the other end that we hit a barrier (should release capture)
-                    EmulationRequest::Release(addr) => self.listener.reply(addr, ProtoEvent::Leave(0)).await,
+                    EmulationRequest::Release(addr) => {
+                        if let Some(peer) = peers.get_mut(&addr) {
+                            // its key-up events are no longer accepted
+                            if std::mem::take(&mut peer.entered) {
+                                self.emulation_proxy.remove(peer.handle);
+                            }
+                            self.listener.reply(addr, peer.rejection()).await;
+                        }
+                    }
                     EmulationRequest::ChangePort(port) => {
                         self.listener.request_port_change(port);
                         let result = self.listener.port_changed().await;
@@ -207,206 +284,23 @@ impl ListenTask {
                     EmulationRequest::Terminate => break,
                 },
                 _ = interval.tick() => {
-                    last_response.retain(|&addr,instant| {
-                        if instant.elapsed() > Duration::from_secs(1) {
+                    // if it still sends input afterwards, it has to enter again
+                    let timed_out: Vec<_> = peers
+                        .extract_if(|_, peer| peer.last_response.elapsed() > Duration::from_secs(1))
+                        .collect();
+                    for (addr, Peer { handle, .. }) in timed_out {
+                        // the peer may already have reconnected from another port
+                        if !peers.values().any(|peer| peer.handle == handle) {
                             log::warn!("releasing keys: {addr} not responding!");
-                            self.emulation_proxy.remove(addr);
-                            self.event_tx.send(EmulationEvent::Disconnected { addr }).expect("channel closed");
-                            false
-                        } else {
-                            true
+                            self.emulation_proxy.remove(handle);
                         }
-                    });
+                        self.event_tx.send(EmulationEvent::Disconnected { addr }).expect("channel closed");
+                    }
                 }
             }
         }
         self.listener.terminate().await;
         self.emulation_proxy.terminate().await;
-    }
-}
-
-/// proxy handling the actual input emulation,
-/// discarding events when it is disabled
-pub(crate) struct EmulationProxy {
-    emulation_active: Rc<Cell<bool>>,
-    exit_requested: Rc<Cell<bool>>,
-    request_tx: Sender<ProxyRequest>,
-    event_rx: Receiver<EmulationEvent>,
-    task: JoinHandle<()>,
-}
-
-enum ProxyRequest {
-    Input(Event, SocketAddr),
-    Remove(SocketAddr),
-    Terminate,
-    Reenable,
-}
-
-impl EmulationProxy {
-    fn new(backend: Option<input_emulation::Backend>) -> Self {
-        let (request_tx, request_rx) = channel();
-        let (event_tx, event_rx) = channel();
-        let emulation_active = Rc::new(Cell::new(false));
-        let exit_requested = Rc::new(Cell::new(false));
-        let emulation_task = EmulationTask {
-            backend,
-            exit_requested: exit_requested.clone(),
-            request_rx,
-            event_tx,
-            handles: Default::default(),
-            next_id: 0,
-        };
-        let task = spawn_local(emulation_task.run());
-        Self {
-            emulation_active,
-            exit_requested,
-            request_tx,
-            task,
-            event_rx,
-        }
-    }
-
-    async fn event(&mut self) -> EmulationEvent {
-        let event = self.event_rx.recv().await.expect("channel closed");
-        if let EmulationEvent::EmulationEnabled = event {
-            self.emulation_active.replace(true);
-        }
-        if let EmulationEvent::EmulationDisabled = event {
-            self.emulation_active.replace(false);
-        }
-        event
-    }
-
-    fn consume(&self, event: Event, addr: SocketAddr) {
-        // ignore events if emulation is currently disabled
-        if self.emulation_active.get() {
-            self.request_tx
-                .send(ProxyRequest::Input(event, addr))
-                .expect("channel closed");
-        }
-    }
-
-    fn remove(&self, addr: SocketAddr) {
-        self.request_tx
-            .send(ProxyRequest::Remove(addr))
-            .expect("channel closed");
-    }
-
-    fn reenable(&self) {
-        self.request_tx
-            .send(ProxyRequest::Reenable)
-            .expect("channel closed");
-    }
-
-    async fn terminate(&mut self) {
-        self.exit_requested.replace(true);
-        self.request_tx
-            .send(ProxyRequest::Terminate)
-            .expect("channel closed");
-        let _ = (&mut self.task).await;
-    }
-}
-
-struct EmulationTask {
-    backend: Option<input_emulation::Backend>,
-    exit_requested: Rc<Cell<bool>>,
-    request_rx: Receiver<ProxyRequest>,
-    event_tx: Sender<EmulationEvent>,
-    handles: HashMap<SocketAddr, EmulationHandle>,
-    next_id: EmulationHandle,
-}
-
-impl EmulationTask {
-    async fn run(mut self) {
-        loop {
-            if let Err(e) = self.do_emulation().await {
-                log::warn!("input emulation exited: {e}");
-            }
-            if self.exit_requested.get() {
-                break;
-            }
-            // wait for reenable request
-            loop {
-                match self.request_rx.recv().await.expect("channel closed") {
-                    ProxyRequest::Reenable => break,
-                    ProxyRequest::Terminate => return,
-                    ProxyRequest::Input(..) => { /* emulation inactive => ignore */ }
-                    ProxyRequest::Remove(..) => { /* emulation inactive => ignore */ }
-                }
-            }
-        }
-    }
-
-    async fn do_emulation(&mut self) -> Result<(), InputEmulationError> {
-        log::info!("creating input emulation ...");
-        let mut emulation = tokio::select! {
-            r = InputEmulation::new(self.backend) => r?,
-            // allow termination event while requesting input emulation
-            _ = wait_for_termination(&mut self.request_rx) => return Ok(()),
-        };
-
-        // used to send enabled and disabled events
-        let _emulation_guard = DropGuard::new(
-            self.event_tx.clone(),
-            EmulationEvent::EmulationEnabled,
-            EmulationEvent::EmulationDisabled,
-        );
-
-        // create active handles
-        if let Err(e) = self.create_clients(&mut emulation).await {
-            emulation.terminate().await;
-            return Err(e);
-        }
-
-        let res = self.do_emulation_session(&mut emulation).await;
-        // FIXME replace with async drop when stabilized
-        emulation.terminate().await;
-        res
-    }
-
-    async fn create_clients(
-        &mut self,
-        emulation: &mut InputEmulation,
-    ) -> Result<(), InputEmulationError> {
-        for handle in self.handles.values() {
-            tokio::select! {
-                _ = emulation.create(*handle) => {},
-                _ = wait_for_termination(&mut self.request_rx) => return Ok(()),
-            }
-        }
-        Ok(())
-    }
-
-    async fn do_emulation_session(
-        &mut self,
-        emulation: &mut InputEmulation,
-    ) -> Result<(), InputEmulationError> {
-        loop {
-            tokio::select! {
-                e = self.request_rx.recv() => match e.expect("channel closed") {
-                    ProxyRequest::Input(event, addr) => {
-                        let handle = match self.handles.get(&addr) {
-                            Some(&handle) => handle,
-                            None => {
-                                let handle = self.next_id;
-                                self.next_id += 1;
-                                emulation.create(handle).await;
-                                self.handles.insert(addr, handle);
-                                handle
-                            }
-                        };
-                        emulation.consume(event, handle).await?;
-                    },
-                    ProxyRequest::Remove(addr) => {
-                        if let Some(handle) = self.handles.remove(&addr) {
-                            emulation.destroy(handle).await;
-                        }
-                    }
-                    ProxyRequest::Terminate => break Ok(()),
-                    ProxyRequest::Reenable => continue,
-                },
-            }
-        }
     }
 }
 
@@ -419,34 +313,45 @@ fn to_ipc_pos(pos: Position) -> lan_mouse_ipc::Position {
     }
 }
 
-async fn wait_for_termination(rx: &mut Receiver<ProxyRequest>) {
-    loop {
-        match rx.recv().await.expect("channel closed") {
-            ProxyRequest::Terminate => return,
-            ProxyRequest::Input(_, _) => continue,
-            ProxyRequest::Remove(_) => continue,
-            ProxyRequest::Reenable => continue,
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeated_and_late_events_are_ignored() {
+        let mut peer = Peer::new(0);
+        assert_eq!(peer.rejection(), ProtoEvent::Leave(NOT_ENTERED));
+        assert!(peer.enter(1));
+        // repeated
+        assert!(!peer.enter(1));
+        assert!(peer.entered);
+
+        // the `Leave` of the first entry arrives after the second one
+        assert!(peer.enter(2));
+        assert!(!peer.leave(1));
+        assert!(peer.entered);
+
+        assert!(peer.leave(2));
+        assert!(!peer.enter(2));
+        assert!(!peer.enter(1));
+        assert!(!peer.entered);
+        assert_eq!(peer.rejection(), ProtoEvent::Leave(2));
+
+        // `Enter` got lost
+        assert!(peer.leave(3));
+        assert!(!peer.enter(3));
+        assert!(peer.enter(4));
+    }
+
+    #[test]
+    fn versions_without_serial_can_enter_again() {
+        let mut peer = Peer::new(0);
+        for _ in 0..2 {
+            assert!(peer.enter(0));
+            assert!(peer.entered);
+            assert!(peer.leave(0));
+            assert!(!peer.entered);
+            assert_eq!(peer.rejection(), ProtoEvent::Leave(0));
         }
-    }
-}
-
-struct DropGuard<T> {
-    tx: Sender<T>,
-    on_drop: Option<T>,
-}
-
-impl<T> DropGuard<T> {
-    fn new(tx: Sender<T>, on_new: T, on_drop: T) -> Self {
-        tx.send(on_new).expect("channel closed");
-        let on_drop = Some(on_drop);
-        Self { tx, on_drop }
-    }
-}
-
-impl<T> Drop for DropGuard<T> {
-    fn drop(&mut self) {
-        self.tx
-            .send(self.on_drop.take().expect("item"))
-            .expect("channel closed");
     }
 }

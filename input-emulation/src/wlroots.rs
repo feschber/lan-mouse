@@ -4,14 +4,21 @@ use super::{Emulation, error::WlrootsEmulationCreationError};
 use async_trait::async_trait;
 use bitflags::bitflags;
 use std::collections::HashMap;
-use std::io;
+use std::fs::File;
+use std::io::{self, Write};
 use std::os::fd::{AsFd, OwnedFd};
-use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::os::unix::fs::FileExt;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::io::unix::AsyncFd;
+use tokio::sync::Notify;
+use tokio::task::JoinHandle;
+use tokio::time::{sleep, timeout};
 use wayland_client::WEnum;
 use wayland_client::backend::WaylandError;
 
-use wayland_client::protocol::wl_keyboard::{self, WlKeyboard};
+use wayland_client::protocol::wl_callback::{self, WlCallback};
+use wayland_client::protocol::wl_keyboard::{self, KeymapFormat, WlKeyboard};
 use wayland_client::protocol::wl_pointer::{Axis, AxisSource, ButtonState};
 use wayland_client::protocol::wl_seat::WlSeat;
 use wayland_protocols_wlr::virtual_pointer::v1::client::{
@@ -25,7 +32,7 @@ use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::{
 };
 
 use wayland_client::{
-    Connection, Dispatch, EventQueue, QueueHandle, delegate_noop,
+    Connection, Dispatch, DispatchError, EventQueue, QueueHandle, delegate_noop,
     globals::{GlobalListContents, registry_queue_init},
     protocol::{wl_registry, wl_seat},
 };
@@ -35,10 +42,59 @@ use input_event::{Event, KeyboardEvent, PointerEvent, scancode};
 use super::EmulationHandle;
 use super::error::WaylandBindError;
 
+/// Used until the seat has a keymap, i.e. until a keyboard is connected.
+/// The compositor resolves the includes.
+const FALLBACK_KEYMAP: &str = r#"xkb_keymap {
+    xkb_keycodes { include "evdev+aliases(qwerty)" };
+    xkb_types { include "complete" };
+    xkb_compat { include "complete" };
+    xkb_symbols { include "pc+us+inet(evdev)" };
+};
+"#;
+
+/// The keymap of the seat, passed on to the virtual keyboards.
+struct Keymap {
+    format: u32,
+    fd: File,
+    size: u32,
+    /// to tell whether a new keymap is different
+    content: Vec<u8>,
+}
+
+impl Keymap {
+    fn new(format: u32, fd: OwnedFd, size: u32) -> io::Result<Self> {
+        let fd = File::from(fd);
+        let mut content = vec![0; size as usize];
+        // the file offset may be shared with other clients
+        fd.read_exact_at(&mut content, 0)?;
+        Ok(Self {
+            format,
+            fd,
+            size,
+            content,
+        })
+    }
+
+    fn fallback() -> io::Result<Self> {
+        let mut content = FALLBACK_KEYMAP.as_bytes().to_vec();
+        content.push(0);
+        let fd = rustix::fs::memfd_create("lan-mouse-keymap", rustix::fs::MemfdFlags::CLOEXEC)?;
+        File::from(fd.try_clone()?).write_all(&content)?;
+        Self::new(KeymapFormat::XkbV1.into(), fd, content.len() as u32)
+    }
+
+    fn apply(&self, keyboard: &Vk) {
+        keyboard.keymap(self.format, self.fd.as_fd(), self.size);
+    }
+}
+
+/// how long to wait for the compositor to handle all requests on termination
+const SYNC_TIMEOUT: Duration = Duration::from_secs(1);
+
 struct State {
-    keymap: Option<(u32, OwnedFd, u32)>,
-    /// shared by all clients, so the keymap fd is sent once instead of once per client
-    keyboard: Option<Vk>,
+    keymap: Option<Keymap>,
+    /// where the compositor announces the keymap of the seat
+    keyboard: Option<WlKeyboard>,
     input_for_client: HashMap<EmulationHandle, VirtualInput>,
     seat: wl_seat::WlSeat,
     qh: QueueHandle<Self>,
@@ -49,14 +105,61 @@ struct State {
 // App State, implements Dispatch event handlers
 pub(crate) struct WlrootsEmulation {
     last_flush_failed: bool,
-    state: State,
-    queue: EventQueue<State>,
+    state: Arc<Mutex<State>>,
+    conn: Connection,
+    event_task: JoinHandle<()>,
+}
+
+impl Drop for WlrootsEmulation {
+    fn drop(&mut self) {
+        self.event_task.abort();
+    }
+}
+
+/// Handles events from the compositor, in particular changes of the keymap.
+///
+/// The events have to be read even if they are of no interest: every keymap comes
+/// with an fd, which otherwise stays in flight until the user's limit is reached
+/// and sending fds fails with ETOOMANYREFS.
+async fn handle_events(
+    mut queue: EventQueue<State>,
+    conn: Connection,
+    state: Arc<Mutex<State>>,
+) -> Result<(), DispatchError> {
+    let fd = conn
+        .as_fd()
+        .try_clone_to_owned()
+        .map_err(WaylandError::Io)?;
+    let fd = AsyncFd::new(fd).map_err(WaylandError::Io)?;
+    loop {
+        queue.dispatch_pending(&mut lock(&state))?;
+        match conn.flush() {
+            // sent with the next flush
+            Err(WaylandError::Io(e)) if e.kind() == io::ErrorKind::WouldBlock => {}
+            r => r?,
+        }
+        let mut ready = fd.readable().await.map_err(WaylandError::Io)?;
+        if let Some(guard) = queue.prepare_read() {
+            match guard.read() {
+                Err(WaylandError::Io(e)) if e.kind() == io::ErrorKind::WouldBlock => {
+                    ready.clear_ready()
+                }
+                r => {
+                    r?;
+                }
+            }
+        }
+    }
+}
+
+fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
+    state.lock().expect("lock")
 }
 
 impl WlrootsEmulation {
     pub(crate) fn new() -> Result<Self, WlrootsEmulationCreationError> {
         let conn = Connection::connect_to_env()?;
-        let (globals, queue) = registry_queue_init::<State>(&conn)?;
+        let (globals, mut queue) = registry_queue_init::<State>(&conn)?;
         let qh = queue.handle();
 
         let seat: wl_seat::WlSeat = globals
@@ -72,26 +175,55 @@ impl WlrootsEmulation {
 
         let input_for_client: HashMap<EmulationHandle, VirtualInput> = HashMap::new();
 
-        let mut emulate = WlrootsEmulation {
-            last_flush_failed: false,
-            state: State {
-                keymap: None,
-                keyboard: None,
-                input_for_client,
-                seat,
-                vpm,
-                vkm,
-                qh,
-            },
-            queue,
+        let mut state = State {
+            keymap: None,
+            keyboard: None,
+            input_for_client,
+            seat,
+            vpm,
+            vkm,
+            qh,
         };
-        while emulate.state.keymap.is_none() {
-            emulate.queue.blocking_dispatch(&mut emulate.state)?;
+        // receive the capabilities of the seat, then the keymap of its keyboard
+        queue.roundtrip(&mut state)?;
+        queue.roundtrip(&mut state)?;
+        // there is none without a keyboard, but the protocol requires one
+        if state.keymap.is_none() {
+            log::info!("the seat has no keyboard, using a US layout until one is connected");
+            state.keymap = Some(Keymap::fallback()?);
         }
-        // let fd = unsafe { &File::from_raw_fd(emulate.state.keymap.unwrap().1.as_raw_fd()) };
-        // let mmap = unsafe { MmapOptions::new().map_copy(fd).unwrap() };
-        // log::debug!("{:?}", &mmap[..100]);
-        Ok(emulate)
+        let state = Arc::new(Mutex::new(state));
+        let events = handle_events(queue, conn.clone(), state.clone());
+        let event_task = tokio::spawn(async move {
+            // the connection is unusable, so emulating input fails as well
+            if let Err(e) = events.await {
+                log::error!("wayland connection failed: {e}");
+            }
+        });
+        Ok(WlrootsEmulation {
+            last_flush_failed: false,
+            state,
+            conn,
+            event_task,
+        })
+    }
+
+    /// waits until the compositor has handled all previous requests
+    async fn sync(&self) -> Result<(), WaylandError> {
+        let done = Arc::new(Notify::new());
+        let qh = lock(&self.state).qh.clone();
+        self.conn.display().sync(&qh, done.clone());
+        loop {
+            match self.conn.flush() {
+                Err(WaylandError::Io(e)) if e.kind() == io::ErrorKind::WouldBlock => {
+                    sleep(Duration::from_millis(10)).await
+                }
+                r => break r?,
+            }
+        }
+        // dispatched by `handle_events`
+        done.notified().await;
+        Ok(())
     }
 }
 
@@ -99,19 +231,10 @@ impl State {
     fn add_client(&mut self, client: EmulationHandle) {
         let pointer: Vp = self.vpm.create_virtual_pointer(None, &self.qh, ());
 
-        let keyboard = match self.keyboard.as_ref() {
-            Some(keyboard) => keyboard.clone(),
-            None => {
-                let keyboard: Vk = self.vkm.create_virtual_keyboard(&self.seat, &self.qh, ());
-                // TODO: use server side keymap
-                let Some((format, fd, size)) = self.keymap.as_ref() else {
-                    panic!("no keymap");
-                };
-                keyboard.keymap(*format, fd.as_fd(), *size);
-                self.keyboard = Some(keyboard.clone());
-                keyboard
-            }
-        };
+        let keyboard: Vk = self.vkm.create_virtual_keyboard(&self.seat, &self.qh, ());
+
+        // required by the protocol before any key event, this is the seat's own keymap
+        self.keymap.as_ref().expect("no keymap").apply(&keyboard);
 
         let vinput = VirtualInput {
             pointer,
@@ -123,10 +246,24 @@ impl State {
     }
 
     fn destroy_client(&mut self, handle: EmulationHandle) {
-        // the shared keyboard outlives every client; keys are released by InputEmulation::destroy
         if let Some(input) = self.input_for_client.remove(&handle) {
             input.pointer.destroy();
+            input.keyboard.destroy();
         }
+    }
+
+    fn update_keymap(&mut self, keymap: Keymap) {
+        if let Some(current) = &self.keymap {
+            // also announced when the active keyboard changes, e.g. to a virtual one
+            if current.content == keymap.content {
+                return;
+            }
+            log::debug!("keymap changed");
+        }
+        for input in self.input_for_client.values() {
+            input.set_keymap(&keymap);
+        }
+        self.keymap = Some(keymap);
     }
 }
 
@@ -137,9 +274,10 @@ impl Emulation for WlrootsEmulation {
         event: Event,
         handle: EmulationHandle,
     ) -> Result<(), EmulationError> {
-        if let Some(virtual_input) = self.state.input_for_client.get(&handle) {
+        let state = lock(&self.state);
+        if let Some(virtual_input) = state.input_for_client.get(&handle) {
             if self.last_flush_failed {
-                match self.queue.flush() {
+                match self.conn.flush() {
                     Err(WaylandError::Io(e)) if e.kind() == io::ErrorKind::WouldBlock => {
                         /*
                          * outgoing buffer is full - sending more events
@@ -155,12 +293,11 @@ impl Emulation for WlrootsEmulation {
             virtual_input
                 .consume_event(event)
                 .unwrap_or_else(|_| panic!("failed to convert event: {event:?}"));
-            match self.queue.flush() {
+            match self.conn.flush() {
                 Err(WaylandError::Io(e)) if e.kind() == io::ErrorKind::WouldBlock => {
                     self.last_flush_failed = true;
                     log::warn!("can't keep up, discarding event: ({handle}) - {event:?}");
                 }
-                Err(WaylandError::Protocol(e)) => panic!("wayland protocol violation: {e}"),
                 Ok(()) => self.last_flush_failed = false,
                 Err(e) => Err(e)?,
             }
@@ -169,19 +306,25 @@ impl Emulation for WlrootsEmulation {
     }
 
     async fn create(&mut self, handle: EmulationHandle) {
-        self.state.add_client(handle);
-        if let Err(e) = self.queue.flush() {
+        lock(&self.state).add_client(handle);
+        if let Err(e) = self.conn.flush() {
             log::error!("{e}");
         }
     }
     async fn destroy(&mut self, handle: EmulationHandle) {
-        self.state.destroy_client(handle);
-        if let Err(e) = self.queue.flush() {
+        lock(&self.state).destroy_client(handle);
+        if let Err(e) = self.conn.flush() {
             log::error!("{e}");
         }
     }
     async fn terminate(&mut self) {
-        /* nothing to do */
+        // The compositor may drop requests that it has not read yet when the
+        // connection is closed. Buttons would then stay pressed.
+        match timeout(SYNC_TIMEOUT, self.sync()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => log::warn!("could not release all input: {e}"),
+            Err(_) => log::warn!("the compositor does not respond, input may not be released"),
+        }
     }
 }
 
@@ -192,6 +335,17 @@ struct VirtualInput {
 }
 
 impl VirtualInput {
+    fn set_keymap(&self, keymap: &Keymap) {
+        keymap.apply(&self.keyboard);
+        // a new keymap may reset the modifiers
+        if let Ok(mods) = self.modifiers.lock() {
+            if !mods.is_empty() {
+                self.keyboard
+                    .modifiers(mods.mask_pressed().bits(), 0, mods.mask_locks().bits(), 0);
+            }
+        }
+    }
+
     fn consume_event(&self, event: Event) -> Result<(), ()> {
         // the peer's timestamps use its own clock and unit (libei sends microseconds,
         // windows and macos send 0); clients compare them to detect double clicks
@@ -275,6 +429,21 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
     }
 }
 
+impl Dispatch<WlCallback, Arc<Notify>> for State {
+    fn event(
+        _: &mut Self,
+        _: &WlCallback,
+        event: wl_callback::Event,
+        done: &Arc<Notify>,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_callback::Event::Done { .. } = event {
+            done.notify_one();
+        }
+    }
+}
+
 impl Dispatch<WlKeyboard, ()> for State {
     fn event(
         state: &mut Self,
@@ -285,14 +454,21 @@ impl Dispatch<WlKeyboard, ()> for State {
         _: &QueueHandle<Self>,
     ) {
         if let wl_keyboard::Event::Keymap { format, fd, size } = event {
-            state.keymap = Some((u32::from(format), fd, size));
+            // the seat (temporarily) has no keymap, keep the last one
+            if format != WEnum::Value(KeymapFormat::XkbV1) {
+                return;
+            }
+            match Keymap::new(format.into(), fd, size) {
+                Ok(keymap) => state.update_keymap(keymap),
+                Err(e) => log::warn!("could not read keymap: {e}"),
+            }
         }
     }
 }
 
 impl Dispatch<WlSeat, ()> for State {
     fn event(
-        _: &mut Self,
+        state: &mut Self,
         seat: &WlSeat,
         event: <WlSeat as wayland_client::Proxy>::Event,
         _: &(),
@@ -303,8 +479,13 @@ impl Dispatch<WlSeat, ()> for State {
             capabilities: WEnum::Value(capabilities),
         } = event
         {
-            if capabilities.contains(wl_seat::Capability::Keyboard) {
-                seat.get_keyboard(qhandle, ());
+            // sent again whenever a device is added or removed
+            if !capabilities.contains(wl_seat::Capability::Keyboard) {
+                if let Some(keyboard) = state.keyboard.take() {
+                    keyboard.release();
+                }
+            } else if state.keyboard.is_none() {
+                state.keyboard = Some(seat.get_keyboard(qhandle, ()));
             }
         }
     }
@@ -342,14 +523,14 @@ impl XMods {
             let pressed_mask = match key {
                 scancode::Linux::KeyLeftShift | scancode::Linux::KeyRightShift => XMods::ShiftMask,
                 scancode::Linux::KeyLeftCtrl | scancode::Linux::KeyRightCtrl => XMods::ControlMask,
-                scancode::Linux::KeyLeftAlt | scancode::Linux::KeyRightalt => XMods::Mod1Mask,
-                scancode::Linux::KeyLeftMeta | scancode::Linux::KeyRightmeta => XMods::Mod4Mask,
+                scancode::Linux::KeyLeftAlt | scancode::Linux::KeyRightAlt => XMods::Mod1Mask,
+                scancode::Linux::KeyLeftMeta | scancode::Linux::KeyRightMeta => XMods::Mod4Mask,
                 _ => XMods::empty(),
             };
 
             let locked_mask = match key {
                 scancode::Linux::KeyCapsLock => XMods::LockMask,
-                scancode::Linux::KeyNumlock => XMods::Mod2Mask,
+                scancode::Linux::KeyNumLock => XMods::Mod2Mask,
                 scancode::Linux::KeyScrollLock => XMods::Mod3Mask,
                 _ => XMods::empty(),
             };
@@ -378,5 +559,20 @@ impl XMods {
 
     fn mask_pressed(&self) -> XMods {
         *self & (XMods::ShiftMask | XMods::ControlMask | XMods::Mod1Mask | XMods::Mod4Mask)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fallback_keymap_is_readable_and_terminated() {
+        let keymap = Keymap::fallback().unwrap();
+        assert_eq!(keymap.fd.metadata().unwrap().len(), keymap.size as u64);
+        assert_eq!(
+            keymap.content.strip_suffix(b"\0"),
+            Some(FALLBACK_KEYMAP.as_bytes())
+        );
     }
 }

@@ -84,6 +84,7 @@ struct Globals {
 #[derive(Clone, Debug)]
 struct Output {
     wl_output: WlOutput,
+    xdg_output: ZxdgOutputV1,
     global: Global,
     info: Option<OutputInfo>,
     pending_info: OutputInfo,
@@ -365,23 +366,25 @@ impl LayerShellInputCapture {
     }
 
     fn delete_client(&mut self, pos: Position) {
-        let inner = self.0.get_mut();
-        inner.state.active_positions.remove(&pos);
-        // remove all windows corresponding to this client
-        while let Some(i) = inner.state.active_windows.iter().position(|w| w.pos == pos) {
-            inner.state.active_windows.remove(i);
-            inner.state.focused = None;
+        let state = &mut self.0.get_mut().state;
+        state.active_positions.remove(&pos);
+        // another position may currently be captured
+        if state.focused.as_ref().is_some_and(|w| w.pos == pos) {
+            state.ungrab();
+            state.focused = None;
         }
+        // remove all windows corresponding to this client
+        state.active_windows.retain(|w| w.pos != pos);
     }
 }
 
 impl State {
     fn update_output_info(&mut self, name: u32) {
-        let output = self
-            .outputs
-            .iter_mut()
-            .find(|o| o.global.name == name)
-            .expect("output not found");
+        // the output may already have been removed while its events were queued
+        let Some(output) = self.outputs.iter_mut().find(|o| o.global.name == name) else {
+            log::debug!("ignoring info update for removed output {name}");
+            return;
+        };
         if output.has_xdg_info {
             output.info.replace(output.pending_info.clone());
             self.update_windows();
@@ -397,11 +400,13 @@ impl State {
                 &self.qh,
                 global.name,
             );
-            self.globals
-                .xdg_output_manager
-                .get_xdg_output(&wl_output, &self.qh, global.name);
+            let xdg_output =
+                self.globals
+                    .xdg_output_manager
+                    .get_xdg_output(&wl_output, &self.qh, global.name);
             self.outputs.push(Output {
                 wl_output,
+                xdg_output,
                 global,
                 info: None,
                 has_xdg_info: false,
@@ -414,6 +419,7 @@ impl State {
         self.outputs.retain(|o| {
             if o.global.name == name {
                 log::debug!("{o} (global {:?}) removed", o.global);
+                o.xdg_output.destroy();
                 o.wl_output.release();
                 false
             } else {
@@ -475,17 +481,13 @@ impl State {
     }
 
     fn ungrab(&mut self) {
-        // get focused client
-        let window = match self.focused.as_ref() {
-            Some(focused) => focused,
-            None => return,
-        };
-
         // ungrab surface
-        window
-            .layer_surface
-            .set_keyboard_interactivity(KeyboardInteractivity::None);
-        window.surface.commit();
+        if let Some(window) = &self.focused {
+            window
+                .layer_surface
+                .set_keyboard_interactivity(KeyboardInteractivity::None);
+            window.surface.commit();
+        }
 
         // destroy pointer lock
         if let Some(pointer_lock) = &self.pointer_lock {
@@ -504,6 +506,25 @@ impl State {
             shortcut_inhibitor.destroy();
             self.shortcut_inhibitor = None;
         }
+    }
+
+    /// The pointer is no longer on one of our surfaces.
+    fn pointer_left(&mut self) {
+        /* There are rare cases, where when a window is opened in
+         * just the wrong moment, the pointer is released, while
+         * still grabbed.
+         * In that case, the pointer must be ungrabbed, otherwise
+         * it is impossible to grab it again (since the pointer
+         * lock, relative pointer,... objects are still in place)
+         */
+        if self.pointer_lock.is_some() {
+            log::warn!("compositor released mouse");
+            if let Some(window) = &self.focused {
+                self.pending_events
+                    .push_back((window.pos, CaptureEvent::End));
+            }
+        }
+        self.ungrab();
     }
 
     fn add_client(&mut self, pos: Position) {
@@ -692,17 +713,23 @@ impl Dispatch<wl_seat::WlSeat, ()> for State {
             capabilities: WEnum::Value(capabilities),
         } = event
         {
-            if capabilities.contains(wl_seat::Capability::Pointer) {
-                if let Some(p) = state.pointer.take() {
-                    p.release();
+            // Sent again whenever any capability changes. The existing objects must
+            // be kept: events of a released pointer may still be queued and using
+            // it to lock the pointer results in a protocol error.
+            if !capabilities.contains(wl_seat::Capability::Pointer) {
+                if let Some(pointer) = state.pointer.take() {
+                    state.pointer_left();
+                    pointer.release();
                 }
-                state.pointer.replace(seat.get_pointer(qh, ()));
+            } else if state.pointer.is_none() {
+                state.pointer = Some(seat.get_pointer(qh, ()));
             }
-            if capabilities.contains(wl_seat::Capability::Keyboard) {
-                if let Some(k) = state.keyboard.take() {
-                    k.release();
+            if !capabilities.contains(wl_seat::Capability::Keyboard) {
+                if let Some(keyboard) = state.keyboard.take() {
+                    keyboard.release();
                 }
-                seat.get_keyboard(qh, ());
+            } else if state.keyboard.is_none() {
+                state.keyboard = Some(seat.get_keyboard(qh, ()));
             }
         }
     }
@@ -742,17 +769,7 @@ impl Dispatch<WlPointer, ()> for State {
                 app.pending_events.push_back((pos, CaptureEvent::Begin));
             }
             wl_pointer::Event::Leave { .. } => {
-                /* There are rare cases, where when a window is opened in
-                 * just the wrong moment, the pointer is released, while
-                 * still grabbed.
-                 * In that case, the pointer must be ungrabbed, otherwise
-                 * it is impossible to grab it again (since the pointer
-                 * lock, relative pointer,... objects are still in place)
-                 */
-                if app.pointer_lock.is_some() {
-                    log::warn!("compositor released mouse");
-                }
-                app.ungrab();
+                app.pointer_left();
             }
             wl_pointer::Event::Button {
                 serial: _,
@@ -760,7 +777,9 @@ impl Dispatch<WlPointer, ()> for State {
                 button,
                 state,
             } => {
-                let window = app.focused.as_ref().unwrap();
+                let Some(window) = &app.focused else {
+                    return;
+                };
                 app.pending_events.push_back((
                     window.pos,
                     CaptureEvent::Input(Event::Pointer(PointerEvent::Button {
@@ -771,7 +790,9 @@ impl Dispatch<WlPointer, ()> for State {
                 ));
             }
             wl_pointer::Event::Axis { time, axis, value } => {
-                let window = app.focused.as_ref().unwrap();
+                let Some(window) = &app.focused else {
+                    return;
+                };
                 if app.scroll_discrete_pending {
                     // each axisvalue120 event is coupled with
                     // a corresponding axis event, which needs to
@@ -789,7 +810,9 @@ impl Dispatch<WlPointer, ()> for State {
                 }
             }
             wl_pointer::Event::AxisValue120 { axis, value120 } => {
-                let window = app.focused.as_ref().unwrap();
+                let Some(window) = &app.focused else {
+                    return;
+                };
                 app.scroll_discrete_pending = true;
                 app.pending_events.push_back((
                     window.pos,
@@ -954,11 +977,11 @@ impl Dispatch<ZxdgOutputV1, u32> for State {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        let output = state
-            .outputs
-            .iter_mut()
-            .find(|o| o.global.name == *name)
-            .expect("output");
+        // events can still arrive for an output whose global was just removed
+        let Some(output) = state.outputs.iter_mut().find(|o| o.global.name == *name) else {
+            log::debug!("ignoring xdg_output event for removed output {name}");
+            return;
+        };
 
         log::debug!("xdg_output {name} - {event:?}");
         match event {

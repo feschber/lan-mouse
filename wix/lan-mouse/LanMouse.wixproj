@@ -1,0 +1,7 @@
+﻿<Project Sdk="WixToolset.Sdk/5.0.2">
+	<PropertyGroup>
+		<InstallerPlatform>x64</InstallerPlatform>
+		<!-- these properties are passed by `cargo xtask bundle-windows` -->
+		<DefineConstants>$(DefineConstants);LanMouseVersion=$(LanMouseVersion);IconFile=$(IconFile);LanMouseExe=$(LanMouseExe);LanMouseWindowedExe=$(LanMouseWindowedExe);GtkDir=$(GtkDir)</DefineConstants>
+	</PropertyGroup>
+</Project>

@@ -11,13 +11,18 @@ use std::sync::OnceLock;
 
 use crate::client_object::ClientObject;
 
+/// length of `255.255.255.255`
+const MAX_IPV4_CHARS: usize = 15;
+/// roughly as wide as an IPv4 address, whose digits are narrower than average
+const SHORTENED_IPV6_CHARS: i32 = 12;
+
 #[derive(CompositeTemplate, Default)]
 #[template(resource = "/de/feschber/LanMouse/client_row.ui")]
 pub struct ClientRow {
     #[template_child]
     pub enable_switch: TemplateChild<gtk::Switch>,
     #[template_child]
-    pub dns_button: TemplateChild<gtk::Button>,
+    pub ip_list: TemplateChild<gtk::FlowBox>,
     #[template_child]
     pub hostname: TemplateChild<gtk::Entry>,
     #[template_child]
@@ -112,7 +117,6 @@ impl ObjectImpl for ClientRow {
                     .param_types([bool::static_type()])
                     .build(),
                 Signal::builder("request-delete").build(),
-                Signal::builder("request-dns").build(),
                 Signal::builder("request-hostname-change")
                     .param_types([String::static_type()])
                     .build(),
@@ -133,11 +137,6 @@ impl ClientRow {
     fn handle_activate_switch(&self, state: bool, _switch: &Switch) -> bool {
         self.obj().emit_by_name::<()>("request-activate", &[&state]);
         true // dont run default handler
-    }
-
-    #[template_callback]
-    fn handle_request_dns(&self, _: &Button) {
-        self.obj().emit_by_name::<()>("request-dns", &[]);
     }
 
     #[template_callback]
@@ -214,12 +213,48 @@ impl ClientRow {
         self.enable_switch.unblock_signal(handler);
     }
 
-    pub(super) fn set_dns_state(&self, resolved: bool) {
-        if resolved {
-            self.dns_button.set_css_classes(&["success"])
-        } else {
-            self.dns_button.set_css_classes(&["warning"])
+    pub(super) fn set_ips(&self, ips: &[String], active_ip: Option<&str>, max_per_line: usize) {
+        // `FlowBox::remove_all` and `FlowBox::append` require newer gtk versions
+        while let Some(child) = self.ip_list.first_child() {
+            self.ip_list.remove(&child);
         }
+        // the row reserves space for this many addresses, even if there are fewer
+        let per_line = ips.len().clamp(1, max_per_line);
+        self.ip_list.set_max_children_per_line(per_line as u32);
+
+        if ips.is_empty() {
+            let tooltip = "no ip addresses associated with this client";
+            self.add_ip_pill("no ip", tooltip, Some("warning"));
+        }
+        for ip in ips {
+            if active_ip == Some(ip) {
+                self.add_ip_pill(ip, &format!("{ip} (connected)"), Some("success"));
+            } else {
+                self.add_ip_pill(ip, ip, None);
+            }
+        }
+    }
+
+    fn add_ip_pill(&self, text: &str, tooltip: &str, class: Option<&str>) {
+        let label = gtk::Label::builder()
+            .label(text)
+            .tooltip_text(tooltip)
+            .build();
+        // show IPv4 addresses in full, shorten IPv6 addresses
+        if text.len() > MAX_IPV4_CHARS {
+            label.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+            label.set_width_chars(SHORTENED_IPV6_CHARS);
+            label.set_max_width_chars(SHORTENED_IPV6_CHARS);
+        }
+        label.add_css_class("ip-pill");
+        if let Some(class) = class {
+            label.add_css_class(class);
+        }
+        let child = gtk::FlowBoxChild::builder()
+            .child(&label)
+            .focusable(false)
+            .build();
+        self.ip_list.insert(&child, -1);
     }
 }
 

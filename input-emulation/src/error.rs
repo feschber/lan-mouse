@@ -9,6 +9,8 @@ pub enum InputEmulationError {
 #[cfg(any(libei, rdp))]
 use ashpd::{Error::Response, desktop::ResponseError};
 use std::io;
+#[cfg(libei)]
+use std::time::Duration;
 use thiserror::Error;
 
 #[cfg(wlroots)]
@@ -33,6 +35,9 @@ pub enum EmulationError {
     Ashpd(#[from] ashpd::Error),
     #[error("io error: `{0}`")]
     Io(#[from] io::Error),
+    #[cfg(libei)]
+    #[error("libei socket did not accept data for {0:?}")]
+    LibeiStalled(Duration),
 }
 
 #[derive(Debug, Error)]
@@ -49,6 +54,9 @@ pub enum EmulationCreationError {
     #[cfg(x11)]
     #[error("x11: `{0}`")]
     X11(#[from] X11EmulationCreationError),
+    #[cfg(uinput)]
+    #[error("uinput: `{0}`")]
+    Uinput(#[from] UinputEmulationCreationError),
     #[cfg(target_os = "macos")]
     #[error("macos: `{0}`")]
     MacOs(#[from] MacOSEmulationCreationError),
@@ -155,3 +163,10 @@ pub enum MacOSEmulationCreationError {
 #[cfg(windows)]
 #[derive(Debug, Error)]
 pub enum WindowsEmulationCreationError {}
+
+#[cfg(uinput)]
+#[derive(Debug, Error)]
+pub enum UinputEmulationCreationError {
+    #[error("cannot open /dev/uinput (missing udev rule? see README): `{0}`")]
+    Open(io::Error),
+}

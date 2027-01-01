@@ -12,6 +12,9 @@ use thiserror::Error;
 /// type: u8, time: u32, dx: f64, dy: f64
 pub const MAX_EVENT_SIZE: usize = size_of::<u8>() + size_of::<u32>() + 2 * size_of::<f64>();
 
+/// serial of a [`ProtoEvent::Leave`] from a client that was never entered
+pub const NOT_ENTERED: u32 = u32::MAX;
+
 /// error type for protocol violations
 #[derive(Debug, Error)]
 pub enum ProtocolError {
@@ -24,7 +27,7 @@ pub enum ProtocolError {
 }
 
 /// Position of a client
-#[derive(Clone, Copy, Debug, TryFromPrimitive, IntoPrimitive)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, TryFromPrimitive, IntoPrimitive)]
 #[repr(u8)]
 pub enum Position {
     Left,
@@ -46,15 +49,20 @@ impl Display for Position {
 }
 
 /// main lan-mouse protocol event type
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ProtoEvent {
-    /// notify a client that the cursor entered its region at the given position
-    /// [`ProtoEvent::Ack`] with the same serial is used for synchronization between devices
-    Enter(Position),
-    /// notify a client that the cursor left its region
-    /// [`ProtoEvent::Ack`] with the same serial is used for synchronization between devices
+    /// Notify a client that the cursor entered its region at the given position.
+    /// The serial increases every time a client is entered. It is 0 for versions
+    /// up to v0.12.0, which do not send it and ignore it when receiving.
+    Enter { position: Position, serial: u32 },
+    /// Sent to a client: the cursor left its region.
+    /// Sent by a client: input is not accepted, because the given entry is over.
+    /// If the client was entered again since, it did not receive the new
+    /// [`ProtoEvent::Enter`]. The serial is 0 for versions up to v0.12.0
+    /// and [`NOT_ENTERED`] if the client was never entered.
     Leave(u32),
-    /// acknowledge of an [`ProtoEvent::Enter`] or [`ProtoEvent::Leave`] event
+    /// Acknowledge an [`ProtoEvent::Enter`]. Versions up to v0.12.0
+    /// do not send any input before they receive it.
     Ack(u32),
     /// Input event
     Input(InputEvent),
@@ -64,20 +72,22 @@ pub enum ProtoEvent {
     /// Response to [`ProtoEvent::Ping`], true if emulation is enabled / available
     Pong(bool),
     /// Build identification for the sending peer. Sent by the
-    /// connect side once after the connection authenticates, and
-    /// echoed back by the listen side in reply, so each end can
+    /// listen side once after the connection authenticates, and
+    /// answered once by the connect side, so each end can
     /// display the peer's build hash and warn (soft) on mismatch.
     /// `commit` is the 8-byte ASCII short commit hash from
-    /// `shadow_rs`'s `SHORT_COMMIT`. Old peers that don't
-    /// recognize the event type silently skip it per the
-    /// forward-compat handling in the receive loop.
+    /// `shadow_rs`'s `SHORT_COMMIT`.
+    ///
+    /// The connect side must never send this unprompted: the listen
+    /// side of v0.11.0 drops the connection on unknown event types,
+    /// while its connect side skips them.
     Hello { commit: [u8; 8] },
 }
 
 impl Display for ProtoEvent {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
-            ProtoEvent::Enter(s) => write!(f, "Enter({s})"),
+            ProtoEvent::Enter { position, serial } => write!(f, "Enter({position}, {serial})"),
             ProtoEvent::Leave(s) => write!(f, "Leave({s})"),
             ProtoEvent::Ack(s) => write!(f, "Ack({s})"),
             ProtoEvent::Input(e) => write!(f, "{e}"),
@@ -131,7 +141,7 @@ impl ProtoEvent {
             },
             ProtoEvent::Ping => EventType::Ping,
             ProtoEvent::Pong(_) => EventType::Pong,
-            ProtoEvent::Enter(_) => EventType::Enter,
+            ProtoEvent::Enter { .. } => EventType::Enter,
             ProtoEvent::Leave(_) => EventType::Leave,
             ProtoEvent::Ack(_) => EventType::Ack,
             ProtoEvent::Hello { .. } => EventType::Hello,
@@ -186,7 +196,10 @@ impl TryFrom<[u8; MAX_EVENT_SIZE]> for ProtoEvent {
             ))),
             EventType::Ping => Ok(Self::Ping),
             EventType::Pong => Ok(Self::Pong(decode_u8(&mut buf)? != 0)),
-            EventType::Enter => Ok(Self::Enter(decode_u8(&mut buf)?.try_into()?)),
+            EventType::Enter => Ok(Self::Enter {
+                position: decode_u8(&mut buf)?.try_into()?,
+                serial: decode_u32(&mut buf)?,
+            }),
             EventType::Leave => Ok(Self::Leave(decode_u32(&mut buf)?)),
             EventType::Ack => Ok(Self::Ack(decode_u32(&mut buf)?)),
             EventType::Hello => {
@@ -257,7 +270,10 @@ impl From<ProtoEvent> for ([u8; MAX_EVENT_SIZE], usize) {
                 },
                 ProtoEvent::Ping => {}
                 ProtoEvent::Pong(alive) => encode_u8(buf, len, alive as u8),
-                ProtoEvent::Enter(pos) => encode_u8(buf, len, pos as u8),
+                ProtoEvent::Enter { position, serial } => {
+                    encode_u8(buf, len, position as u8);
+                    encode_u32(buf, len, serial);
+                }
                 ProtoEvent::Leave(serial) => encode_u32(buf, len, serial),
                 ProtoEvent::Ack(serial) => encode_u32(buf, len, serial),
                 ProtoEvent::Hello { commit } => {
@@ -307,3 +323,6 @@ encode_impl!(u8);
 encode_impl!(u32);
 encode_impl!(i32);
 encode_impl!(f64);
+
+#[cfg(test)]
+mod tests;

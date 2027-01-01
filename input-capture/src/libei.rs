@@ -3,7 +3,7 @@ use ashpd::{
         Session,
         input_capture::{
             Activated, ActivatedBarrier, Barrier, BarrierID, Capabilities, CreateSessionOptions,
-            InputCapture, Region, ReleaseOptions, Zones,
+            Deactivated, InputCapture, Region, ReleaseOptions, Zones,
         },
     },
     enumflags2::BitFlags,
@@ -23,7 +23,7 @@ use std::{
     os::unix::net::UnixStream,
     pin::Pin,
     rc::Rc,
-    sync::{Arc, LazyLock},
+    sync::{Arc, LazyLock, Mutex},
     task::{Context, Poll},
 };
 use tokio::{
@@ -39,7 +39,7 @@ use futures_core::Stream;
 
 use input_event::Event;
 
-use crate::CaptureEvent;
+use crate::{CaptureEvent, WindowIdentifier};
 
 use super::{
     Capture as LanMouseInputCapture, Position,
@@ -76,9 +76,7 @@ enum LibeiNotifyEvent {
     Destroy(Position),
 }
 
-#[allow(dead_code)]
 pub struct LibeiInputCapture {
-    input_capture: Pin<Box<InputCapture>>,
     capture_task: JoinHandle<Result<(), CaptureError>>,
     event_rx: Receiver<(Position, CaptureEvent)>,
     notify_capture: Sender<LibeiNotifyEvent>,
@@ -87,16 +85,65 @@ pub struct LibeiInputCapture {
     terminated: bool,
 }
 
-/// returns (start pos, end pos), inclusive
-fn pos_to_barrier(r: &Region, pos: Position) -> (i32, i32, i32, i32) {
-    let (x, y) = (r.x_offset(), r.y_offset());
-    let (w, h) = (r.width() as i32, r.height() as i32);
-    match pos {
-        Position::Left => (x, y, x, y + h - 1),
-        Position::Right => (x + w, y, x + w, y + h - 1),
-        Position::Top => (x, y, x + w - 1, y),
-        Position::Bottom => (x, y + h, x + w - 1, y + h),
+/// A zone as (x, y, width, height)
+type Rect = (i32, i32, i32, i32);
+
+fn zone_rect(r: &Region) -> Rect {
+    (
+        r.x_offset(),
+        r.y_offset(),
+        r.width() as i32,
+        r.height() as i32,
+    )
+}
+
+/// Returns the barriers, as inclusive (x1, y1, x2, y2) lines, for the parts of
+/// `zone`'s edge at `pos` that are on the outside of the zone set.
+///
+/// The portal only accepts barriers on the outside of the zone set, and rejects
+/// a whole barrier if any part of it touches another zone. So the edge is
+/// clipped against every other zone that lies right behind it, and each
+/// remaining segment gets its own barrier.
+fn outer_edge_barriers(zone: Rect, others: &[Rect], pos: Position) -> Vec<(i32, i32, i32, i32)> {
+    let (x, y, w, h) = zone;
+    // the line of the edge, the row or column of pixels right behind it,
+    // and the extent of the edge along that line (end exclusive)
+    let (vertical, line, behind, start, end) = match pos {
+        Position::Left => (true, x, x - 1, y, y + h),
+        Position::Right => (true, x + w, x + w, y, y + h),
+        Position::Top => (false, y, y - 1, x, x + w),
+        Position::Bottom => (false, y + h, y + h, x, x + w),
+    };
+
+    let mut segments = vec![(start, end)];
+    for &(ox, oy, ow, oh) in others {
+        let (across, along) = if vertical {
+            ((ox, ox + ow), (oy, oy + oh))
+        } else {
+            ((oy, oy + oh), (ox, ox + ow))
+        };
+        if behind < across.0 || behind >= across.1 {
+            continue;
+        }
+        segments = segments
+            .into_iter()
+            .flat_map(|(s, e)| [(s, e.min(along.0)), (s.max(along.1), e)])
+            .filter(|(s, e)| s < e)
+            .collect();
     }
+
+    segments
+        .into_iter()
+        // a barrier must have a length
+        .filter(|(s, e)| e - s > 1)
+        .map(|(s, e)| {
+            if vertical {
+                (line, s, line, e - 1)
+            } else {
+                (s, line, e - 1, line)
+            }
+        })
+        .collect()
 }
 
 /// Ashpd does not expose fields
@@ -129,21 +176,28 @@ fn select_barriers(
     let mut pos_for_barrier = HashMap::new();
     let mut barriers: Vec<ICBarrier> = vec![];
 
+    let rects: Vec<Rect> = zones.regions().iter().map(zone_rect).collect();
     for pos in clients {
-        let mut client_barriers = zones
-            .regions()
-            .iter()
-            .map(|r| {
+        let len = barriers.len();
+        for (i, &zone) in rects.iter().enumerate() {
+            let others: Vec<Rect> = rects
+                .iter()
+                .enumerate()
+                .filter(|&(j, _)| j != i)
+                .map(|(_, &r)| r)
+                .collect();
+            for position in outer_edge_barriers(zone, &others, *pos) {
                 let id = *next_barrier_id;
                 *next_barrier_id = next_barrier_id
                     .checked_add(1)
                     .expect("barrier id out of range");
-                let position = pos_to_barrier(r, *pos);
                 pos_for_barrier.insert(id, *pos);
-                ICBarrier::new(id, position)
-            })
-            .collect();
-        barriers.append(&mut client_barriers);
+                barriers.push(ICBarrier::new(id, position));
+            }
+        }
+        if barriers.len() == len {
+            log::warn!("no outer screen edge for client at {pos:?}, it cannot be entered");
+        }
     }
     (barriers, pos_for_barrier)
 }
@@ -175,18 +229,28 @@ async fn update_barriers(
         .await?;
     let response = response.response()?;
     log::debug!("{response:?}");
+    if !response.failed_barriers().is_empty() {
+        log::warn!(
+            "the compositor rejected barriers {:?}",
+            response.failed_barriers()
+        );
+    }
     Ok((barriers, id_map))
 }
 
 async fn create_session(
     input_capture: &InputCapture,
+    window_identifier: Arc<Mutex<Option<WindowIdentifier>>>,
 ) -> std::result::Result<(Session<InputCapture>, BitFlags<Capabilities>), ashpd::Error> {
-    log::debug!("creating input capture session");
+    log::debug!("creating input capture session: {window_identifier:?}");
+    let window_identifier = window_identifier.lock().unwrap().clone();
     let create_session_options = CreateSessionOptions::default().set_capabilities(
         Capabilities::Keyboard | Capabilities::Pointer | Capabilities::Touchscreen,
     );
+    let ashpd_window_identifier: Option<ashpd::WindowIdentifier> =
+        window_identifier.map(|i| i.into());
     input_capture
-        .create_session(None, create_session_options)
+        .create_session(ashpd_window_identifier.as_ref(), create_session_options)
         .await
 }
 
@@ -231,10 +295,13 @@ async fn libei_event_handler(
 }
 
 impl LibeiInputCapture {
-    pub async fn new() -> std::result::Result<Self, LibeiCaptureCreationError> {
-        let input_capture = Box::pin(InputCapture::new().await?);
-        let input_capture_ptr = input_capture.as_ref().get_ref() as *const InputCapture;
-        let first_session = Some(create_session(unsafe { &*input_capture_ptr }).await?);
+    /// creates a new libei input capture
+    /// `window_id` is a window identifier for user prompts
+    pub async fn new(
+        window_identifier: Arc<Mutex<Option<WindowIdentifier>>>,
+    ) -> std::result::Result<Self, LibeiCaptureCreationError> {
+        let input_capture = InputCapture::new().await?;
+        let first_session = Some(create_session(&input_capture, window_identifier.clone()).await?);
 
         let (event_tx, event_rx) = mpsc::channel(1);
         let (notify_capture, notify_rx) = mpsc::channel(1);
@@ -243,17 +310,17 @@ impl LibeiInputCapture {
         let cancellation_token = CancellationToken::new();
 
         let capture = do_capture(
-            input_capture_ptr,
+            input_capture,
             notify_rx,
             notify_release.clone(),
             first_session,
             event_tx,
             cancellation_token.clone(),
+            window_identifier,
         );
         let capture_task = tokio::task::spawn_local(capture);
 
         let producer = Self {
-            input_capture,
             event_rx,
             capture_task,
             notify_capture,
@@ -267,17 +334,17 @@ impl LibeiInputCapture {
 }
 
 async fn do_capture(
-    input_capture: *const InputCapture,
+    input_capture: InputCapture,
     mut capture_event: Receiver<LibeiNotifyEvent>,
     notify_release: Arc<Notify>,
     session: Option<(Session<InputCapture>, BitFlags<Capabilities>)>,
     event_tx: Sender<(Position, CaptureEvent)>,
     cancellation_token: CancellationToken,
+    window_identifier: Arc<Mutex<Option<WindowIdentifier>>>,
 ) -> Result<(), CaptureError> {
     let mut session = session.map(|s| s.0);
 
-    /* safety: libei_task does not outlive Self */
-    let input_capture = unsafe { &*input_capture };
+    let input_capture = &input_capture;
     let mut active_clients: Vec<Position> = vec![];
     let mut next_barrier_id = NonZeroU32::new(1).expect("id must be non-zero");
 
@@ -318,7 +385,11 @@ async fn do_capture(
             // create session
             let mut session = match session.take() {
                 Some(s) => s,
-                None => create_session(input_capture).await?.0,
+                None => {
+                    create_session(input_capture, window_identifier.clone())
+                        .await?
+                        .0
+                }
             };
 
             let capture_session = do_capture_session(
@@ -417,6 +488,7 @@ async fn do_capture_session(
     let capture_session_task = async {
         // receiver for activation tokens
         let mut activated = input_capture.receive_activated().await?;
+        let mut deactivated = input_capture.receive_deactivated().await?;
         let mut ei_devices_changed = false;
         loop {
             tokio::select! {
@@ -424,23 +496,7 @@ async fn do_capture_session(
                     let activated = activated.ok_or(CaptureError::ActivationClosed)?;
                     log::debug!("activated: {activated:?}");
 
-                    // get barrier id from activation
-                    let barrier_id = match activated.barrier_id() {
-                        Some(ActivatedBarrier::Barrier(id)) => id,
-                        // workaround for KDE plasma not reporting barrier ids
-                        Some(ActivatedBarrier::UnknownBarrier) | None => find_corresponding_client(&barriers, activated.cursor_position().expect("no cursor position reported by compositor")),
-                    };
-
-                    // find client corresponding to barrier
-                    let pos = match pos_for_barrier_id.get(&barrier_id) {
-                        Some(id) => *id,
-                        None => {
-                            log::warn!("INVALID BARRIER ID: Id {barrier_id} does not exist!");
-                            let id = find_corresponding_client(&barriers, activated.cursor_position().expect("no cursor position reported by compositor"));
-                            let pos = *pos_for_barrier_id.get(&id).expect("invalid barrier id");
-                            pos
-                        },
-                    };
+                    let pos = client_for_activation(&activated, &barriers, &pos_for_barrier_id)?;
                     current_pos.replace(Some(pos));
 
                     // client entered => send event
@@ -450,16 +506,27 @@ async fn do_capture_session(
                         _ = notify_release.notified() => { /* capture release */
                             log::debug!("release session requested");
                         },
+                        _ = wait_for_deactivation(&mut deactivated, activated.activation_id()) => {
+                            log::debug!("deactivated by the compositor");
+                            current_pos.take();
+                            send_end(event_tx, pos);
+                            continue;
+                        },
                         _ = release_session.notified() => { /* release session */
                             log::debug!("ei devices changed");
+                            send_end(event_tx, pos);
                             ei_devices_changed = true;
                         },
                         _ = cancel_session.cancelled() => { /* kill session notify */
                             log::debug!("session cancel requested");
+                            send_end(event_tx, pos);
                             break
                         },
                     }
 
+                    // input of the next capture may arrive before its activation
+                    // and must not be attributed to this position
+                    current_pos.take();
                     release_capture(input_capture, session, activated, pos).await?;
 
                 }
@@ -499,6 +566,33 @@ async fn do_capture_session(
     Ok(())
 }
 
+/// Waits until the compositor ends the given activation.
+///
+/// The signal may also arrive for a previous activation that was already
+/// released, which must not end the current one.
+async fn wait_for_deactivation(
+    deactivated: &mut (impl Stream<Item = Deactivated> + Unpin),
+    activation_id: Option<u32>,
+) {
+    while let Some(deactivated) = deactivated.next().await {
+        log::debug!("deactivated: {deactivated:?}");
+        if activation_id.is_some() && deactivated.activation_id() == activation_id {
+            break;
+        }
+    }
+}
+
+/// Reports that the capture ended without being released.
+///
+/// Does not wait for the event to be received, because no events are read
+/// while captures are created or the backend is terminated.
+fn send_end(event_tx: &Sender<(Position, CaptureEvent)>, pos: Position) {
+    let event_tx = event_tx.clone();
+    tokio::task::spawn_local(async move {
+        let _ = event_tx.send((pos, CaptureEvent::End)).await;
+    });
+}
+
 async fn release_capture(
     input_capture: &InputCapture,
     session: &Session<InputCapture>,
@@ -510,7 +604,7 @@ async fn release_capture(
     }
     let (x, y) = activated
         .cursor_position()
-        .expect("compositor did not report cursor position!");
+        .ok_or(CaptureError::NoCursorPosition)?;
     log::debug!("client entered @ ({x}, {y})");
     let (dx, dy) = match current_pos {
         // offset cursor position to not enter again immediately
@@ -528,7 +622,35 @@ async fn release_capture(
     Ok(())
 }
 
-fn find_corresponding_client(barriers: &[ICBarrier], pos: (f32, f32)) -> BarrierID {
+/// determine the client whose barrier was crossed
+fn client_for_activation(
+    activated: &Activated,
+    barriers: &[ICBarrier],
+    pos_for_barrier_id: &HashMap<BarrierID, Position>,
+) -> Result<Position, CaptureError> {
+    let reported = match activated.barrier_id() {
+        Some(ActivatedBarrier::Barrier(id)) => match pos_for_barrier_id.get(&id) {
+            Some(pos) => return Ok(*pos),
+            None => {
+                log::warn!("INVALID BARRIER ID: Id {id} does not exist!");
+                Some(id)
+            }
+        },
+        // workaround for KDE plasma not reporting barrier ids
+        Some(ActivatedBarrier::UnknownBarrier) | None => None,
+    };
+    let cursor = activated
+        .cursor_position()
+        .ok_or(CaptureError::NoCursorPosition)?;
+    let id = find_corresponding_client(barriers, cursor).ok_or(CaptureError::NoMatchingBarrier)?;
+    log::debug!("barrier {reported:?} -> closest barrier {id}");
+    pos_for_barrier_id
+        .get(&id)
+        .copied()
+        .ok_or(CaptureError::NoMatchingBarrier)
+}
+
+fn find_corresponding_client(barriers: &[ICBarrier], pos: (f32, f32)) -> Option<BarrierID> {
     barriers
         .iter()
         .copied()
@@ -537,8 +659,7 @@ fn find_corresponding_client(barriers: &[ICBarrier], pos: (f32, f32)) -> Barrier
             let (x1, y1, x2, y2) = (x1 as f32, y1 as f32, x2 as f32, y2 as f32);
             distance_to_line(((x1, y1), (x2, y2)), pos) as i32
         })
-        .expect("could not find barrier corresponding to client")
-        .barrier_id
+        .map(|b| b.barrier_id)
 }
 
 fn distance_to_line(line: ((f32, f32), (f32, f32)), p: (f32, f32)) -> f32 {
@@ -665,5 +786,79 @@ impl Stream for LibeiInputCapture {
             },
             Poll::Pending => self.event_rx.poll_recv(cx).map(|e| e.map(Result::Ok)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SINGLE: Rect = (0, 0, 1920, 1080);
+
+    #[test]
+    fn single_zone_uses_whole_edges() {
+        assert_eq!(
+            outer_edge_barriers(SINGLE, &[], Position::Left),
+            vec![(0, 0, 0, 1079)]
+        );
+        assert_eq!(
+            outer_edge_barriers(SINGLE, &[], Position::Right),
+            vec![(1920, 0, 1920, 1079)]
+        );
+        assert_eq!(
+            outer_edge_barriers(SINGLE, &[], Position::Top),
+            vec![(0, 0, 1919, 0)]
+        );
+        assert_eq!(
+            outer_edge_barriers(SINGLE, &[], Position::Bottom),
+            vec![(0, 1080, 1919, 1080)]
+        );
+    }
+
+    #[test]
+    fn shared_edge_gets_no_barrier() {
+        let left = (0, 0, 1920, 1080);
+        let right = (1920, 0, 1920, 1080);
+        assert_eq!(outer_edge_barriers(left, &[right], Position::Right), vec![]);
+        assert_eq!(outer_edge_barriers(right, &[left], Position::Left), vec![]);
+        assert_eq!(
+            outer_edge_barriers(right, &[left], Position::Right),
+            vec![(3840, 0, 3840, 1079)]
+        );
+        assert_eq!(
+            outer_edge_barriers(left, &[right], Position::Left),
+            vec![(0, 0, 0, 1079)]
+        );
+    }
+
+    #[test]
+    fn partly_shared_edge_keeps_outer_part() {
+        // the layout from feschber/lan-mouse#573
+        let edp = (1920, 0, 1920, 1080);
+        let hdmi = (-1920, -1408, 3840, 2160);
+        assert_eq!(
+            outer_edge_barriers(hdmi, &[edp], Position::Right),
+            vec![(1920, -1408, 1920, -1)]
+        );
+        assert_eq!(
+            outer_edge_barriers(edp, &[hdmi], Position::Right),
+            vec![(3840, 0, 3840, 1079)]
+        );
+    }
+
+    #[test]
+    fn edge_shared_in_the_middle_is_split() {
+        let tall = (0, 0, 1000, 3000);
+        let small = (1000, 1000, 500, 500);
+        assert_eq!(
+            outer_edge_barriers(tall, &[small], Position::Right),
+            vec![(1000, 0, 1000, 999), (1000, 1500, 1000, 2999)]
+        );
+        // zones that only touch the edge's corner do not clip it
+        let corner = (1000, 3000, 500, 500);
+        assert_eq!(
+            outer_edge_barriers(tall, &[corner], Position::Right),
+            vec![(1000, 0, 1000, 2999)]
+        );
     }
 }
