@@ -2,7 +2,7 @@ use crate::{
     capture::{Capture, CaptureType, ICaptureEvent},
     client::ClientManager,
     config::{Config, ConfigClient},
-    connect::LanMouseConnection,
+    connect::{ConnectionHandle, LanMouseConnection},
     crypto,
     dns::{DnsEvent, DnsResolver},
     emulation::{Emulation, EmulationEvent},
@@ -18,6 +18,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     io,
     net::{IpAddr, SocketAddr},
+    rc::Rc,
     sync::{Arc, Mutex, RwLock},
     time::Duration,
 };
@@ -46,6 +47,8 @@ pub struct Service {
     emulation: Emulation,
     /// dns resolver
     resolver: DnsResolver,
+    /// starts the same outgoing workers used by capture sends and recovery
+    connection: Rc<ConnectionHandle>,
     /// frontend listener
     frontend_listener: AsyncFrontendListener,
     /// authorized public key sha256 fingerprints
@@ -140,7 +143,9 @@ impl Service {
         // listener + connection
         let listener =
             LanMouseListener::new(config.port(), cert.clone(), authorized_keys.clone()).await?;
-        let conn = LanMouseConnection::new(cert.clone(), client_manager.clone());
+        let resolver = DnsResolver::new()?;
+        let conn = LanMouseConnection::new(cert.clone(), client_manager.clone(), resolver.lookup());
+        let connection = conn.handle();
 
         // input capture + emulation
         let capture_backend = config.capture_backend().map(|b| b.into());
@@ -174,9 +179,6 @@ impl Service {
             notify_window_id.clone(),
         );
 
-        // create dns resolver
-        let resolver = DnsResolver::new()?;
-
         let port = config.port();
         let service = Self {
             config,
@@ -184,6 +186,7 @@ impl Service {
             emulation,
             frontend_listener,
             resolver,
+            connection,
             authorized_keys,
             public_key_fingerprint,
             client_manager,
@@ -459,12 +462,6 @@ impl Service {
                 if let Some(incoming) = self.incoming_conn_info.get(&handle) {
                     self.emulation.send_leave_event(incoming.addr);
                 }
-                // the last lookup may have failed (e.g. network / mDNS not
-                // ready yet) or its result may be outdated (e.g. new DHCP
-                // lease) => retry instead of staying unreachable
-                if self.client_manager.needs_lookup(handle) {
-                    self.resolve(handle);
-                }
             }
             ICaptureEvent::CaptureDisabled => {
                 self.capture_status = Status::Disabled;
@@ -486,27 +483,17 @@ impl Service {
     }
 
     fn handle_resolver_event(&mut self, event: DnsEvent) {
-        let handle = match event {
-            DnsEvent::Resolving(handle) => {
-                self.client_manager.set_resolving(handle, true);
-                handle
-            }
-            DnsEvent::Resolved(handle, hostname, ips) => {
-                self.client_manager.set_resolving(handle, false);
-                match ips {
-                    Ok(ips) => self.client_manager.set_dns_ips(handle, ips),
-                    // keep the previous addresses, they may still be valid
-                    Err(e) => log::warn!("could not resolve {hostname}: {e}"),
-                }
-                handle
-            }
-        };
-        self.broadcast_client(handle);
+        if let Some(handle) = event.apply(&self.client_manager) {
+            self.broadcast_client(handle);
+        }
     }
 
     fn resolve(&self, handle: ClientHandle) {
-        if let Some(hostname) = self.client_manager.get_hostname(handle) {
-            self.resolver.resolve(handle, hostname);
+        if let (Some(hostname), Some(settings)) = (
+            self.client_manager.get_hostname(handle),
+            self.client_manager.connection_settings(handle),
+        ) {
+            self.resolver.resolve(handle, hostname, settings);
         }
     }
 
@@ -631,9 +618,6 @@ impl Service {
     fn activate_client(&mut self, handle: ClientHandle) {
         log::debug!("activating client {handle}");
 
-        /* resolve dns on activate */
-        self.resolve(handle);
-
         /* deactivate potential other client at this position */
         let Some(pos) = self.client_manager.get_pos(handle) else {
             return;
@@ -652,6 +636,7 @@ impl Service {
             self.broadcast_client(handle);
             log::info!("activated client {handle} ({pos})");
         }
+        self.connection.connect(handle);
     }
 
     fn change_port(&mut self, port: u16) {

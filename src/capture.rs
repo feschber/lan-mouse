@@ -236,6 +236,7 @@ impl CaptureTask {
         }
         self.release_capture().await;
         self.capture.terminate().await;
+        self.conn.terminate().await;
     }
 
     fn send_event(&self, event: ICaptureEvent) {

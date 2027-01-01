@@ -307,17 +307,48 @@ async fn read_loop(
     }
     log::info!("dtls client disconnected {addr:?}");
     let mut conns = conns.lock().await;
-    let index = conns
-        .iter()
-        .position(|(a, _)| *a == addr)
-        .expect("connection not found");
-    conns.remove(index);
+    // the peer may already be connected again from the same address
+    conns.retain(|(_, c)| !Arc::ptr_eq(c, &conn));
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use webrtc_util::conn::conn_pipe::pipe;
+
+    #[tokio::test]
+    async fn eof_does_not_replay_input_or_remove_a_replacement_connection() {
+        let (old, peer) = pipe();
+        let old: ArcConn = Arc::new(old);
+        let (replacement, _replacement_peer) = pipe();
+        let replacement: ArcConn = Arc::new(replacement);
+        let addr = "127.0.0.1:4242".parse().unwrap();
+        let conns = Rc::new(AsyncMutex::new(vec![
+            (addr, old.clone()),
+            (addr, replacement.clone()),
+        ]));
+        let (tx, mut rx) = channel();
+        let (data, len) = ProtoEvent::Leave(7).into();
+        peer.send(&data[..len]).await.unwrap();
+        peer.send(&[]).await.unwrap();
+        let read_loop = read_loop(conns.clone(), addr, 0, old, tx);
+        tokio::time::timeout(Duration::from_secs(1), read_loop)
+            .await
+            .expect("EOF did not stop the reader")
+            .unwrap();
+        assert!(matches!(
+            rx.recv().await,
+            Some(ListenEvent::Msg {
+                event: ProtoEvent::Leave(7),
+                ..
+            })
+        ));
+        assert!(rx.recv().await.is_none(), "EOF replayed the last event");
+        let conns = conns.lock().await;
+        assert_eq!(conns.len(), 1);
+        assert!(Arc::ptr_eq(&conns[0].1, &replacement));
+    }
 
     #[test]
     fn emulation_handle_is_the_fingerprint_prefix() {

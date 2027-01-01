@@ -1,12 +1,12 @@
 use std::{
     cell::{Cell, RefCell},
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     net::{IpAddr, SocketAddr},
     rc::Rc,
 };
 
 use lan_mouse_ipc::{ClientConfig, ClientHandle, ClientState, Position};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 
 use crate::config::ConfigClient;
 
@@ -19,9 +19,32 @@ pub struct ClientManager {
     /// clients whose connection state changed since the last call to `connection_changed`
     changed: Rc<RefCell<BTreeSet<ClientHandle>>>,
     change_pending: Rc<Notify>,
+    connection_settings: Rc<RefCell<HashMap<ClientHandle, watch::Sender<bool>>>>,
 }
 
 impl ClientManager {
+    /// Notifies whenever the endpoint or activation of the client changes. The
+    /// value is whether it is active. Closed when the client is removed.
+    pub(crate) fn connection_settings(
+        &self,
+        handle: ClientHandle,
+    ) -> Option<watch::Receiver<bool>> {
+        self.connection_settings
+            .borrow()
+            .get(&handle)
+            .map(watch::Sender::subscribe)
+    }
+
+    fn notify_connection(&self, handle: ClientHandle) {
+        if let Some((_, state)) = self.clients.borrow_mut().get_mut(&handle) {
+            // the notification cancels a pending lookup
+            state.resolving = false;
+            if let Some(settings) = self.connection_settings.borrow().get(&handle) {
+                settings.send_replace(state.active);
+            }
+        }
+    }
+
     /// get all clients
     pub fn clients(&self) -> Vec<(ClientConfig, ClientState)> {
         self.clients.borrow().values().cloned().collect::<Vec<_>>()
@@ -52,6 +75,10 @@ impl ClientManager {
         let handle = self.next_handle.get();
         self.next_handle.set(handle + 1);
         self.clients.borrow_mut().insert(handle, Default::default());
+        let (settings, _) = watch::channel(false);
+        self.connection_settings
+            .borrow_mut()
+            .insert(handle, settings);
         handle
     }
 
@@ -60,6 +87,7 @@ impl ClientManager {
         if let Some((c, _)) = self.clients.borrow_mut().get_mut(&handle) {
             *c = config;
         }
+        self.notify_connection(handle);
     }
 
     /// set the state of the given client
@@ -67,32 +95,39 @@ impl ClientManager {
         if let Some((_, s)) = self.clients.borrow_mut().get_mut(&handle) {
             *s = state;
         }
+        self.notify_connection(handle);
     }
 
     /// activate the given client
     /// returns, whether the client was activated
     pub fn activate_client(&self, handle: ClientHandle) -> bool {
-        let mut clients = self.clients.borrow_mut();
-        match clients.get_mut(&handle) {
+        let changed = match self.clients.borrow_mut().get_mut(&handle) {
             Some((_, s)) if !s.active => {
                 s.active = true;
                 true
             }
             _ => false,
+        };
+        if changed {
+            self.notify_connection(handle);
         }
+        changed
     }
 
     /// deactivate the given client
     /// returns, whether the client was deactivated
     pub fn deactivate_client(&self, handle: ClientHandle) -> bool {
-        let mut clients = self.clients.borrow_mut();
-        match clients.get_mut(&handle) {
+        let changed = match self.clients.borrow_mut().get_mut(&handle) {
             Some((_, s)) if s.active => {
                 s.active = false;
                 true
             }
             _ => false,
+        };
+        if changed {
+            self.notify_connection(handle);
         }
+        changed
     }
 
     /// find a client by its address
@@ -133,12 +168,8 @@ impl ClientManager {
 
     /// remove a client from the list
     pub fn remove_client(&self, client: ClientHandle) -> Option<(ClientConfig, ClientState)> {
+        self.connection_settings.borrow_mut().remove(&client);
         self.clients.borrow_mut().remove(&client)
-    }
-
-    /// whether the client exists, i.e. has not been removed
-    pub(crate) fn contains(&self, handle: ClientHandle) -> bool {
-        self.clients.borrow().contains_key(&handle)
     }
 
     /// get the config & state of the given client
@@ -158,9 +189,13 @@ impl ClientManager {
     /// update the fix ips of the client
     pub fn set_fix_ips(&self, handle: ClientHandle, fix_ips: Vec<IpAddr>) {
         if let Some((c, _)) = self.clients.borrow_mut().get_mut(&handle) {
-            c.fix_ips = fix_ips
+            if c.fix_ips == fix_ips {
+                return;
+            }
+            c.fix_ips = fix_ips;
         }
         self.update_ips(handle);
+        self.notify_connection(handle);
     }
 
     /// update the dns-ips of the client
@@ -197,6 +232,7 @@ impl ClientManager {
             s.dns_ips.clear();
             drop(clients);
             self.update_ips(handle);
+            self.notify_connection(handle);
             true
         } else {
             false
@@ -205,13 +241,16 @@ impl ClientManager {
 
     /// update the port of the client
     pub(crate) fn set_port(&self, handle: ClientHandle, port: u16) {
-        match self.clients.borrow_mut().get_mut(&handle) {
-            Some((c, s)) if c.port != port => {
+        let changed = match self.clients.borrow_mut().get_mut(&handle) {
+            Some((c, _)) if c.port != port => {
                 c.port = port;
-                s.active_addr = s.active_addr.map(|a| SocketAddr::new(a.ip(), port));
+                true
             }
-            _ => {}
+            _ => false,
         };
+        if changed {
+            self.notify_connection(handle);
+        }
     }
 
     /// update the position of the client
@@ -246,15 +285,6 @@ impl ClientManager {
         if let Some((_, s)) = self.clients.borrow_mut().get_mut(&handle) {
             s.resolving = status;
         }
-    }
-
-    /// whether the hostname should be resolved (again) before connecting:
-    /// the known addresses of a disconnected client may be outdated
-    pub(crate) fn needs_lookup(&self, handle: ClientHandle) -> bool {
-        self.clients
-            .borrow()
-            .get(&handle)
-            .is_some_and(|(_, s)| s.active_addr.is_none() && !s.resolving)
     }
 
     /// get the enter hook command
@@ -330,13 +360,6 @@ impl ClientManager {
         }
     }
 
-    pub(crate) fn active_addr(&self, handle: ClientHandle) -> Option<SocketAddr> {
-        self.clients
-            .borrow()
-            .get(&handle)
-            .and_then(|(_, s)| s.active_addr)
-    }
-
     pub(crate) fn alive(&self, handle: ClientHandle) -> bool {
         self.clients
             .borrow()
@@ -361,24 +384,6 @@ impl ClientManager {
 mod tests {
     use super::*;
     use futures::FutureExt;
-
-    #[test]
-    fn disconnected_clients_are_looked_up_again() {
-        let clients = ClientManager::default();
-        let handle = clients.add_client();
-        clients.set_dns_ips(handle, vec!["192.168.0.2".parse().unwrap()]);
-        assert!(clients.needs_lookup(handle));
-
-        clients.set_resolving(handle, true);
-        assert!(!clients.needs_lookup(handle));
-        clients.set_resolving(handle, false);
-
-        clients.set_active_addr(handle, Some("192.168.0.2:4242".parse().unwrap()));
-        assert!(!clients.needs_lookup(handle));
-
-        clients.remove_client(handle);
-        assert!(!clients.needs_lookup(handle));
-    }
 
     #[test]
     fn connection_changes_are_reported_once() {
