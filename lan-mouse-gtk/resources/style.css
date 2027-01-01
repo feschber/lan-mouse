@@ -1,12 +1,17 @@
-.peer-match > box > list .subtitle {
-    color: @success_color;
-}
-
 .peer-mismatch > box > list .subtitle {
-    font-weight: bold;
     color: @warning_color;
 }
 
-.peer-unknown > box > list .subtitle {
-    color: @warning_color;
+/* the pills are not clickable => no hover effect around them */
+.ip-list > flowboxchild {
+    padding: 0;
+    background: none;
+    box-shadow: none;
+}
+
+.ip-pill {
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: smaller;
+    background-color: alpha(currentColor, 0.1);
 }

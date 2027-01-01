@@ -2,7 +2,7 @@ use ashpd::desktop::{
     Session,
     input_capture::{
         Activated, ActivatedBarrier, Barrier, BarrierID, Capabilities, CreateSessionOptions,
-        InputCapture, Region, ReleaseOptions, Zones,
+        Deactivated, InputCapture, Region, ReleaseOptions, Zones,
     },
 };
 use async_trait::async_trait;
@@ -84,16 +84,65 @@ pub struct LibeiInputCapture {
     terminated: bool,
 }
 
-/// returns (start pos, end pos), inclusive
-fn pos_to_barrier(r: &Region, pos: Position) -> (i32, i32, i32, i32) {
-    let (x, y) = (r.x_offset(), r.y_offset());
-    let (w, h) = (r.width() as i32, r.height() as i32);
-    match pos {
-        Position::Left => (x, y, x, y + h - 1),
-        Position::Right => (x + w, y, x + w, y + h - 1),
-        Position::Top => (x, y, x + w - 1, y),
-        Position::Bottom => (x, y + h, x + w - 1, y + h),
+/// A zone as (x, y, width, height)
+type Rect = (i32, i32, i32, i32);
+
+fn zone_rect(r: &Region) -> Rect {
+    (
+        r.x_offset(),
+        r.y_offset(),
+        r.width() as i32,
+        r.height() as i32,
+    )
+}
+
+/// Returns the barriers, as inclusive (x1, y1, x2, y2) lines, for the parts of
+/// `zone`'s edge at `pos` that are on the outside of the zone set.
+///
+/// The portal only accepts barriers on the outside of the zone set, and rejects
+/// a whole barrier if any part of it touches another zone. So the edge is
+/// clipped against every other zone that lies right behind it, and each
+/// remaining segment gets its own barrier.
+fn outer_edge_barriers(zone: Rect, others: &[Rect], pos: Position) -> Vec<(i32, i32, i32, i32)> {
+    let (x, y, w, h) = zone;
+    // the line of the edge, the row or column of pixels right behind it,
+    // and the extent of the edge along that line (end exclusive)
+    let (vertical, line, behind, start, end) = match pos {
+        Position::Left => (true, x, x - 1, y, y + h),
+        Position::Right => (true, x + w, x + w, y, y + h),
+        Position::Top => (false, y, y - 1, x, x + w),
+        Position::Bottom => (false, y + h, y + h, x, x + w),
+    };
+
+    let mut segments = vec![(start, end)];
+    for &(ox, oy, ow, oh) in others {
+        let (across, along) = if vertical {
+            ((ox, ox + ow), (oy, oy + oh))
+        } else {
+            ((oy, oy + oh), (ox, ox + ow))
+        };
+        if behind < across.0 || behind >= across.1 {
+            continue;
+        }
+        segments = segments
+            .into_iter()
+            .flat_map(|(s, e)| [(s, e.min(along.0)), (s.max(along.1), e)])
+            .filter(|(s, e)| s < e)
+            .collect();
     }
+
+    segments
+        .into_iter()
+        // a barrier must have a length
+        .filter(|(s, e)| e - s > 1)
+        .map(|(s, e)| {
+            if vertical {
+                (line, s, line, e - 1)
+            } else {
+                (s, line, e - 1, line)
+            }
+        })
+        .collect()
 }
 
 /// Ashpd does not expose fields
@@ -126,21 +175,28 @@ fn select_barriers(
     let mut pos_for_barrier = HashMap::new();
     let mut barriers: Vec<ICBarrier> = vec![];
 
+    let rects: Vec<Rect> = zones.regions().iter().map(zone_rect).collect();
     for pos in clients {
-        let mut client_barriers = zones
-            .regions()
-            .iter()
-            .map(|r| {
+        let len = barriers.len();
+        for (i, &zone) in rects.iter().enumerate() {
+            let others: Vec<Rect> = rects
+                .iter()
+                .enumerate()
+                .filter(|&(j, _)| j != i)
+                .map(|(_, &r)| r)
+                .collect();
+            for position in outer_edge_barriers(zone, &others, *pos) {
                 let id = *next_barrier_id;
                 *next_barrier_id = next_barrier_id
                     .checked_add(1)
                     .expect("barrier id out of range");
-                let position = pos_to_barrier(r, *pos);
                 pos_for_barrier.insert(id, *pos);
-                ICBarrier::new(id, position)
-            })
-            .collect();
-        barriers.append(&mut client_barriers);
+                barriers.push(ICBarrier::new(id, position));
+            }
+        }
+        if barriers.len() == len {
+            log::warn!("no outer screen edge for client at {pos:?}, it cannot be entered");
+        }
     }
     (barriers, pos_for_barrier)
 }
@@ -172,6 +228,12 @@ async fn update_barriers(
         .await?;
     let response = response.response()?;
     log::debug!("{response:?}");
+    if !response.failed_barriers().is_empty() {
+        log::warn!(
+            "the compositor rejected barriers {:?}",
+            response.failed_barriers()
+        );
+    }
     Ok((barriers, id_map))
 }
 
@@ -535,6 +597,7 @@ async fn do_capture_session(
     let capture_session_task = async {
         // receiver for activation tokens
         let mut activated = input_capture.receive_activated().await?;
+        let mut deactivated = input_capture.receive_deactivated().await?;
         let mut ei_devices_changed = false;
         loop {
             tokio::select! {
@@ -552,16 +615,27 @@ async fn do_capture_session(
                         _ = notify_release.notified() => { /* capture release */
                             log::debug!("release session requested");
                         },
+                        _ = wait_for_deactivation(&mut deactivated, activated.activation_id()) => {
+                            log::debug!("deactivated by the compositor");
+                            current_pos.take();
+                            send_end(event_tx, pos);
+                            continue;
+                        },
                         _ = release_session.notified() => { /* release session */
                             log::debug!("ei devices changed");
+                            send_end(event_tx, pos);
                             ei_devices_changed = true;
                         },
                         _ = cancel_session.cancelled() => { /* kill session notify */
                             log::debug!("session cancel requested");
+                            send_end(event_tx, pos);
                             break
                         },
                     }
 
+                    // input of the next capture may arrive before its activation
+                    // and must not be attributed to this position
+                    current_pos.take();
                     release_capture(input_capture, session, activated, pos).await?;
 
                 }
@@ -635,6 +709,33 @@ async fn drive_capture_session(
     b?;
 
     Ok(())
+}
+
+/// Waits until the compositor ends the given activation.
+///
+/// The signal may also arrive for a previous activation that was already
+/// released, which must not end the current one.
+async fn wait_for_deactivation(
+    deactivated: &mut (impl Stream<Item = Deactivated> + Unpin),
+    activation_id: Option<u32>,
+) {
+    while let Some(deactivated) = deactivated.next().await {
+        log::debug!("deactivated: {deactivated:?}");
+        if activation_id.is_some() && deactivated.activation_id() == activation_id {
+            break;
+        }
+    }
+}
+
+/// Reports that the capture ended without being released.
+///
+/// Does not wait for the event to be received, because no events are read
+/// while captures are created or the backend is terminated.
+fn send_end(event_tx: &Sender<(Position, CaptureEvent)>, pos: Position) {
+    let event_tx = event_tx.clone();
+    tokio::task::spawn_local(async move {
+        let _ = event_tx.send((pos, CaptureEvent::End)).await;
+    });
 }
 
 async fn release_capture(
@@ -1035,5 +1136,74 @@ mod tests {
             libei_stream_error(reis::Error::Io(io::ErrorKind::PermissionDenied.into())),
             CaptureError::Reis(reis::Error::Io(error)) if error.kind() == io::ErrorKind::PermissionDenied
         ));
+    }
+
+    const SINGLE: Rect = (0, 0, 1920, 1080);
+
+    #[test]
+    fn single_zone_uses_whole_edges() {
+        assert_eq!(
+            outer_edge_barriers(SINGLE, &[], Position::Left),
+            vec![(0, 0, 0, 1079)]
+        );
+        assert_eq!(
+            outer_edge_barriers(SINGLE, &[], Position::Right),
+            vec![(1920, 0, 1920, 1079)]
+        );
+        assert_eq!(
+            outer_edge_barriers(SINGLE, &[], Position::Top),
+            vec![(0, 0, 1919, 0)]
+        );
+        assert_eq!(
+            outer_edge_barriers(SINGLE, &[], Position::Bottom),
+            vec![(0, 1080, 1919, 1080)]
+        );
+    }
+
+    #[test]
+    fn shared_edge_gets_no_barrier() {
+        let left = (0, 0, 1920, 1080);
+        let right = (1920, 0, 1920, 1080);
+        assert_eq!(outer_edge_barriers(left, &[right], Position::Right), vec![]);
+        assert_eq!(outer_edge_barriers(right, &[left], Position::Left), vec![]);
+        assert_eq!(
+            outer_edge_barriers(right, &[left], Position::Right),
+            vec![(3840, 0, 3840, 1079)]
+        );
+        assert_eq!(
+            outer_edge_barriers(left, &[right], Position::Left),
+            vec![(0, 0, 0, 1079)]
+        );
+    }
+
+    #[test]
+    fn partly_shared_edge_keeps_outer_part() {
+        // the layout from feschber/lan-mouse#573
+        let edp = (1920, 0, 1920, 1080);
+        let hdmi = (-1920, -1408, 3840, 2160);
+        assert_eq!(
+            outer_edge_barriers(hdmi, &[edp], Position::Right),
+            vec![(1920, -1408, 1920, -1)]
+        );
+        assert_eq!(
+            outer_edge_barriers(edp, &[hdmi], Position::Right),
+            vec![(3840, 0, 3840, 1079)]
+        );
+    }
+
+    #[test]
+    fn edge_shared_in_the_middle_is_split() {
+        let tall = (0, 0, 1000, 3000);
+        let small = (1000, 1000, 500, 500);
+        assert_eq!(
+            outer_edge_barriers(tall, &[small], Position::Right),
+            vec![(1000, 0, 1000, 999), (1000, 1500, 1000, 2999)]
+        );
+        // zones that only touch the edge's corner do not clip it
+        let corner = (1000, 3000, 500, 500);
+        assert_eq!(
+            outer_edge_barriers(tall, &[corner], Position::Right),
+            vec![(1000, 0, 1000, 2999)]
+        );
     }
 }

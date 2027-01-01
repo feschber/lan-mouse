@@ -12,10 +12,6 @@ repository = "https://github.com/feschber/lan-mouse"
 tag = false
 
 [[example]]
-name = "keymap_fd_churn"
-required-features = ["wlroots"]
-
-[[example]]
 name = "double_click"
 required-features = ["wlroots"]
 
@@ -37,6 +33,11 @@ tokio = { version = "1.32.0", features = [
     "time"
 ] }
 once_cell = "1.19.0"
+local-channel = "0.1.5"
+tokio-util = "0.7.11"
+
+[dev-dependencies]
+tokio = { version = "1.32.0", features = ["test-util"] }
 
 [target.'cfg(all(unix, not(target_os="macos")))'.dependencies]
 bitflags = "2.6.0"
@@ -59,6 +60,8 @@ ashpd = { version = "0.13.9", default-features = false, features = [
     "tokio",
 ], optional = true }
 reis = { version = "0.7.0", features = ["tokio"], optional = true }
+evdev = { version = "0.13", optional = true }
+rustix = { version = "1.0", features = ["fs"], optional = true }
 
 [target.'cfg(target_os="macos")'.dependencies]
 bitflags = "2.6.0"
@@ -81,6 +84,7 @@ windows = { version = "0.61.2", features = [
 [features]
 default = ["wlroots", "x11", "remote_desktop_portal", "libei"]
 wlroots = [
+    "dep:rustix",
     "dep:wayland-client",
     "dep:wayland-protocols",
     "dep:wayland-protocols-wlr",
@@ -89,3 +93,4 @@ wlroots = [
 x11 = ["dep:x11"]
 remote_desktop_portal = ["dep:ashpd", "ashpd/inhibit"]
 libei = ["dep:reis", "dep:ashpd", "ashpd/inhibit"]
+uinput = ["dep:evdev"]
