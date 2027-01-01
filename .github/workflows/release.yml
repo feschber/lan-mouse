@@ -131,6 +131,39 @@ jobs:
         path: target/release/bundle/windows/lan-mouse-setup-x86_64.exe
         if-no-files-found: error
 
+  windows-arm64-release-build:
+    # gvsbuild can't build GTK for arm64, so this uses GTK and Rust from MSYS2.
+    runs-on: windows-11-arm
+    # a failure here must not hold back the release
+    continue-on-error: true
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+    - uses: msys2/setup-msys2@v2
+      with:
+        msystem: CLANGARM64
+        update: true
+        install: zip
+        pacboy: rust:p clang:p pkgconf:p gtk4:p libadwaita:p ntldd:p
+    - uses: actions/checkout@v6
+    - name: Release Build
+      run: cargo build --release
+    - name: Create Archive
+      run: |
+        mkdir lan-mouse-windows
+        cp target/release/lan-mouse.exe lan-mouse-windows
+        ntldd -R target/release/lan-mouse.exe | grep -io '[^ ]*clangarm64[^ ]*\.dll' | sort -u \
+          | cygpath -u -f - | xargs cp -t lan-mouse-windows
+        cd lan-mouse-windows
+        zip -r ../lan-mouse-windows-arm64.zip .
+    - name: Upload build artifact
+      uses: actions/upload-artifact@v6
+      with:
+        name: lan-mouse-windows-arm64
+        path: lan-mouse-windows-arm64.zip
+        if-no-files-found: error
+
   macos-release-build:
     # Build against conda-forge's GTK stack rather than Homebrew's: Homebrew's
     # libraries require the macOS version of the runner, conda-forge's run on
@@ -229,7 +262,7 @@ jobs:
 
   release:
     name: "Release"
-    needs: [windows-release-build, linux-release-build, linux-arm64-release-build, macos-release-build]
+    needs: [windows-release-build, windows-arm64-release-build, linux-release-build, linux-arm64-release-build, macos-release-build]
     runs-on: "ubuntu-latest"
     steps:
     - name: Download build artifacts
@@ -268,4 +301,5 @@ jobs:
           lan-mouse-macos-intel/lan-mouse-macos-intel.zip
           lan-mouse-macos-arm64/lan-mouse-macos-arm64.zip
           lan-mouse-windows-x86_64/lan-mouse-windows-x86_64.zip
+          lan-mouse-windows-arm64/lan-mouse-windows-arm64.zip
           lan-mouse-windows-setup/lan-mouse-setup-x86_64.exe
