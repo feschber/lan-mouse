@@ -195,6 +195,20 @@ impl InputCapture {
         self.capture.release().await
     }
 
+    /// Release mouse and move the local pointer inward from `pos` when `inset` is set.
+    pub async fn release_with_inset(
+        &mut self,
+        inset: Option<Position>,
+    ) -> Result<(), CaptureError> {
+        self.release().await?;
+        if let Some(pos) = inset {
+            if let Err(e) = self.capture.inset_pointer(pos) {
+                log::warn!("could not move pointer away from {pos} barrier: {e}");
+            }
+        }
+        Ok(())
+    }
+
     /// Start capturing at `pos` as if the pointer had moved onto the
     /// screen edge at that position. Used by frontends to enter a
     /// client from a key binding or IPC request instead of moving the
@@ -343,6 +357,12 @@ trait Capture: Stream<Item = Result<(Position, CaptureEvent), CaptureError>> + U
     /// whether [`Capture::activate`] is supported by this backend
     fn can_activate(&self) -> bool {
         false
+    }
+
+    /// move the local pointer inward from `pos` after releasing an
+    /// IPC-activated capture so it does not stay parked on the barrier.
+    fn inset_pointer(&mut self, _pos: Position) -> Result<(), CaptureError> {
+        Ok(())
     }
 
     /// destroy the input capture

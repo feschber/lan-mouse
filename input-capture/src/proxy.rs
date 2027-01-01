@@ -65,7 +65,7 @@ pub struct InputCaptureProxy {
 enum CaptureRequest {
     Create(CaptureHandle, Position),
     Destroy(CaptureHandle),
-    Release,
+    Release(Option<Position>),
     Reenable,
     Activate(Position),
 }
@@ -200,7 +200,14 @@ impl InputCaptureProxy {
     pub fn release(&mut self) {
         self.active = false;
         self.pressed_keys.clear();
-        self.released = self.request(CaptureRequest::Release);
+        self.released = self.request(CaptureRequest::Release(None));
+    }
+
+    /// Release the mouse and move the local pointer inward from `pos`.
+    pub fn release_with_inset(&mut self, pos: Position) {
+        self.active = false;
+        self.pressed_keys.clear();
+        self.released = self.request(CaptureRequest::Release(Some(pos)));
     }
 
     /// check whether the given keys are pressed
@@ -336,7 +343,7 @@ where
                         CaptureRequest::Reenable => break,
                         CaptureRequest::Create(h, p) => self.captures.push((h, p)),
                         CaptureRequest::Destroy(h) => self.captures.retain(|&(c, _)| c != h),
-                        CaptureRequest::Release => { /* nothing to do */ }
+                        CaptureRequest::Release(_) => { /* nothing to do */ }
                         CaptureRequest::Activate(_) => {
                             log::warn!("cannot activate capture: input capture is disabled");
                         }
@@ -391,7 +398,7 @@ where
                         self.captures.retain(|&(c, _)| c != h);
                         capture.destroy(h).await?;
                     }
-                    CaptureRequest::Release => capture.release().await?,
+                    CaptureRequest::Release(inset) => capture.release_with_inset(inset).await?,
                     CaptureRequest::Activate(pos) => {
                         if let Err(e) = capture.activate(pos).await {
                             // a backend that cannot be activated must not tear down the capture session

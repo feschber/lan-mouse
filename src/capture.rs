@@ -94,6 +94,7 @@ impl Capture {
             release_bind,
             serial: 0,
             pending_inset: None,
+            ipc_active_pos: None,
         };
         let task = spawn_local(capture_task.run());
         Self {
@@ -193,6 +194,7 @@ struct CaptureTask {
     /// serial of the last [`ProtoEvent::Enter`]
     serial: u32,
     pending_inset: Option<(Position, Instant)>,
+    ipc_active_pos: Option<Position>,
 }
 
 impl CaptureTask {
@@ -357,10 +359,19 @@ impl CaptureTask {
             CaptureEvent::Begin => {
                 self.serial += 1;
                 // activated a new client
-                if self.send(self.enter_event(handle), handle).await
-                    && self.active_client.replace(handle) != Some(handle)
-                {
-                    self.send_event(ICaptureEvent::ClientEntered(handle));
+                if self.send(self.enter_event(handle), handle).await {
+                    let pos = self.get_pos(handle);
+                    if self
+                        .pending_inset
+                        .is_some_and(|(p, at)| p == pos && at.elapsed() < Duration::from_secs(2))
+                    {
+                        self.ipc_active_pos = Some(pos);
+                    } else {
+                        self.ipc_active_pos = None;
+                    }
+                    if self.active_client.replace(handle) != Some(handle) {
+                        self.send_event(ICaptureEvent::ClientEntered(handle));
+                    }
                 }
             }
             CaptureEvent::Input(e) => {
@@ -412,12 +423,21 @@ impl CaptureTask {
         }
     }
 
+    fn release_local_capture(&mut self, inset: Option<Position>) {
+        if let Some(pos) = inset {
+            self.capture.release_with_inset(pos);
+        } else {
+            self.capture.release();
+        }
+    }
+
     async fn release_capture(&mut self) {
         self.release_capture_with(true).await
     }
 
     async fn release_capture_with(&mut self, notify_peer: bool) {
         self.pending_inset = None;
+        let return_inset = self.ipc_active_pos.take();
         // If we have an active client, notify them we're leaving
         if let Some(handle) = self.active_client.take() {
             // Surface the leave to the service layer so it can fire
@@ -427,7 +447,7 @@ impl CaptureTask {
             self.send_event(ICaptureEvent::ClientLeft(handle));
             if !notify_peer {
                 self.capture.take_pressed_keys();
-                self.capture.release();
+                self.release_local_capture(return_inset);
                 return;
             }
             // Synthesize key-up events for every key still held in the
@@ -470,7 +490,7 @@ impl CaptureTask {
                 log::warn!("failed to send Leave to client {handle}: {e}");
             }
         }
-        self.capture.release();
+        self.release_local_capture(return_inset);
     }
 }
 

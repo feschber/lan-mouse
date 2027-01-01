@@ -333,6 +333,25 @@ fn approach_point(pos: Position, (x, y, w, h): Rect) -> (f64, f64) {
     }
 }
 
+const RELEASE_INSET: f64 = 540.0;
+
+/// Point inside the output where the pointer is parked after releasing a
+/// capture started by [`State::activate`].
+///
+/// Clamped to half the output span so smaller displays land at their
+/// center instead of crossing into an opposite edge or another output.
+fn release_inset_point(pos: Position, (x, y, w, h): Rect) -> (f64, f64) {
+    let (x, y, w, h) = (f64::from(x), f64::from(y), f64::from(w), f64::from(h));
+    let inset_x = RELEASE_INSET.min(w / 2.0);
+    let inset_y = RELEASE_INSET.min(h / 2.0);
+    match pos {
+        Position::Left => (x + inset_x, y + h / 2.0),
+        Position::Right => (x + w - inset_x, y + h / 2.0),
+        Position::Top => (x + w / 2.0, y + inset_y),
+        Position::Bottom => (x + w / 2.0, y + h - inset_y),
+    }
+}
+
 /// Resolution used to express an absolute position as a fraction of the
 /// layout, as the protocol takes integers plus an extent. Higher values
 /// give sub-pixel precision.
@@ -674,6 +693,46 @@ impl State {
         Ok(())
     }
 
+    /// Move the pointer away from the barrier at `pos` after releasing an
+    /// IPC-triggered capture so it does not stay parked on the 1px strip.
+    fn inset_pointer(&mut self, pos: Position) -> Result<(), CaptureError> {
+        let window = self
+            .active_windows
+            .iter()
+            .find(|w| w.pos == pos)
+            .cloned()
+            .ok_or(CaptureError::NoCaptureAtPosition(pos))?;
+        let layout = layout_box(&self.outputs).ok_or(CaptureError::NoCaptureAtPosition(pos))?;
+
+        let manager = self
+            .globals
+            .virtual_pointer_manager
+            .clone()
+            .ok_or(CaptureError::ActivateUnsupported)?;
+        if self.virtual_pointer.is_none() {
+            self.virtual_pointer = Some(manager.create_virtual_pointer(None, &self.qh, ()));
+        }
+        let pointer = self.virtual_pointer.as_ref().expect("virtual pointer");
+
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u32;
+        let point = release_inset_point(pos, window.output_rect);
+        let (x, y) =
+            normalize_point(point, layout).ok_or(CaptureError::NoCaptureAtPosition(pos))?;
+        pointer.motion_absolute(
+            now,
+            x,
+            y,
+            ABSOLUTE_MOTION_RESOLUTION,
+            ABSOLUTE_MOTION_RESOLUTION,
+        );
+        pointer.frame();
+        log::info!("moving pointer inward from the {pos} barrier after release");
+        Ok(())
+    }
+
     fn add_client(&mut self, pos: Position) {
         self.active_positions.insert(pos);
         let outputs = get_output_configuration(self, pos);
@@ -808,6 +867,12 @@ impl Capture for LayerShellInputCapture {
             .globals
             .virtual_pointer_manager
             .is_some()
+    }
+
+    fn inset_pointer(&mut self, pos: Position) -> Result<(), CaptureError> {
+        let inner = self.0.get_mut();
+        inner.state.inset_pointer(pos)?;
+        Ok(inner.flush_events()?)
     }
 
     async fn terminate(&mut self) -> Result<(), CaptureError> {
@@ -1240,6 +1305,26 @@ mod tests {
         assert_eq!(approach_point(Position::Right, OUTPUT), (2010.0, 590.0));
         assert_eq!(approach_point(Position::Top, OUTPUT), (1060.0, 60.0));
         assert_eq!(approach_point(Position::Bottom, OUTPUT), (1060.0, 1120.0));
+    }
+
+    #[test]
+    fn release_inset_points_move_inward_and_clamp_to_center() {
+        assert_eq!(release_inset_point(Position::Left, OUTPUT), (640.0, 590.0));
+        assert_eq!(
+            release_inset_point(Position::Right, OUTPUT),
+            (1480.0, 590.0)
+        );
+        assert_eq!(release_inset_point(Position::Top, OUTPUT), (1060.0, 590.0));
+        assert_eq!(
+            release_inset_point(Position::Bottom, OUTPUT),
+            (1060.0, 590.0)
+        );
+
+        let small: Rect = (0, 0, 800, 600);
+        assert_eq!(release_inset_point(Position::Left, small), (400.0, 300.0));
+        assert_eq!(release_inset_point(Position::Right, small), (400.0, 300.0));
+        assert_eq!(release_inset_point(Position::Top, small), (400.0, 300.0));
+        assert_eq!(release_inset_point(Position::Bottom, small), (400.0, 300.0));
     }
 
     #[test]
