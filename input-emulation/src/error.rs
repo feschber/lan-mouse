@@ -40,6 +40,18 @@ pub enum EmulationError {
     LibeiStalled(Duration),
 }
 
+impl EmulationError {
+    /// The established session is unusable, but a new one can replace it.
+    pub fn is_session_loss(&self) -> bool {
+        match self {
+            Self::EndOfStream => true,
+            #[cfg(libei)]
+            Self::LibeiStalled(_) => true,
+            _ => false,
+        }
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum EmulationCreationError {
     #[cfg(wlroots)]

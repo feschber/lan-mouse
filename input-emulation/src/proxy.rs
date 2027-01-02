@@ -2,6 +2,7 @@ use std::{
     collections::HashSet,
     future::Future,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use input_event::Event;
@@ -25,7 +26,8 @@ pub enum EmulationProxyEvent {
 /// the user denied the request or the backend failed.
 ///
 /// Clients can be created and removed at any time. They are remembered while
-/// emulation is unavailable, input is discarded. Errors disable the emulation
+/// emulation is unavailable, input is discarded. A lost session is recreated
+/// automatically. Other errors, including a denied request, disable the emulation
 /// until [`InputEmulationProxy::reenable`] is called.
 ///
 /// The emulation runs in its own task, so that a slow backend does not block
@@ -120,7 +122,8 @@ impl InputEmulationProxy {
         self.request(ProxyRequest::Remove(handle));
     }
 
-    /// request input emulation again, if it is disabled
+    /// Request input emulation again, if it is disabled. This also replaces a
+    /// request that is still pending, e.g. because its dialog was missed.
     pub fn reenable(&self) {
         self.request(ProxyRequest::Reenable);
     }
@@ -141,6 +144,9 @@ impl InputEmulationProxy {
     }
 }
 
+/// delay before a lost session is recreated
+const RECOVERY_DELAY: Duration = Duration::from_secs(1);
+
 struct ProxyTask<F> {
     new_emulation: F,
     cancellation_token: CancellationToken,
@@ -158,31 +164,63 @@ where
 {
     async fn run(mut self, notify_startup: Option<CancellationToken>) {
         if let Some(startup) = notify_startup {
-            if self.wait_for(startup.cancelled()).await.is_none() {
-                return;
+            tokio::select! {
+                _ = startup.cancelled() => {}
+                // not requested yet => nothing to reenable
+                _ = async { while self.wait_for_reenable().await {} } => return,
             }
         }
-        loop {
-            if let Err(e) = self.do_emulation().await {
-                log::warn!("input emulation exited: {e}");
-            }
-            // wait for reenable request
-            loop {
-                match self.next_request().await {
-                    Some(ProxyRequest::Reenable) => break,
-                    Some(request) => self.handle_while_disabled(request),
-                    None => return,
-                }
+        // `do_emulation` only succeeds if the proxy is terminated
+        while let Err(e) = self.do_emulation().await {
+            log::warn!("input emulation exited: {e}");
+            if !self.wait_for_recovery(e).await {
+                return;
             }
         }
     }
 
+    /// Waits until emulation should be recreated.
+    /// Returns `false` if the proxy was terminated instead.
+    async fn wait_for_recovery(&mut self, error: InputEmulationError) -> bool {
+        // Creation failures (including denied permission) require explicit consent.
+        let session_lost = matches!(
+            error,
+            InputEmulationError::Emulate(e) if e.is_session_loss()
+        );
+        tokio::select! {
+            reenable = self.wait_for_reenable() => reenable,
+            _ = tokio::time::sleep(RECOVERY_DELAY), if session_lost => true,
+        }
+    }
+
+    /// Handles requests while there is no backend until emulation is reenabled.
+    /// Returns `false` if the proxy was terminated instead.
+    async fn wait_for_reenable(&mut self) -> bool {
+        while let Some(request) = self.next_request().await {
+            match request {
+                ProxyRequest::Reenable => return true,
+                ProxyRequest::Create(handle) => {
+                    self.handles.insert(handle);
+                }
+                ProxyRequest::Remove(handle) => {
+                    self.handles.remove(&handle);
+                }
+                ProxyRequest::Input(..) => { /* never replayed into a later session */ }
+            }
+        }
+        false
+    }
+
     async fn do_emulation(&mut self) -> Result<(), InputEmulationError> {
-        log::info!("creating input emulation ...");
-        let new_emulation = (self.new_emulation)();
-        let mut emulation = match self.wait_for(new_emulation).await {
-            Some(emulation) => emulation.map_err(Into::into)?,
-            None => return Ok(()),
+        let mut emulation = loop {
+            log::info!("creating input emulation ...");
+            let new_emulation = (self.new_emulation)();
+            tokio::select! {
+                emulation = new_emulation => break emulation.map_err(Into::into)?,
+                reenable = self.wait_for_reenable() => if !reenable {
+                    return Ok(());
+                },
+            }
         };
         self.send_event(EmulationProxyEvent::Enabled);
         let result = self.do_emulation_session(&mut emulation).await;
@@ -199,7 +237,17 @@ where
         for &handle in &self.handles {
             emulation.create(handle).await;
         }
-        while let Some(request) = self.next_request().await {
+        loop {
+            let request = tokio::select! {
+                result = emulation.dispatch() => {
+                    result?;
+                    continue;
+                }
+                request = self.next_request() => match request {
+                    Some(request) => request,
+                    None => return Ok(()),
+                },
+            };
             match request {
                 ProxyRequest::Create(handle) => {
                     self.handles.insert(handle);
@@ -220,32 +268,6 @@ where
                 }
                 ProxyRequest::Reenable => { /* already active */ }
             }
-        }
-        Ok(())
-    }
-
-    /// Waits for `future` while handling requests.
-    /// Returns `None` if the proxy is terminated in the meantime.
-    async fn wait_for<T>(&mut self, future: impl Future<Output = T>) -> Option<T> {
-        tokio::pin!(future);
-        loop {
-            tokio::select! {
-                result = &mut future => return Some(result),
-                request = self.next_request() => self.handle_while_disabled(request?),
-            }
-        }
-    }
-
-    fn handle_while_disabled(&mut self, request: ProxyRequest) {
-        match request {
-            ProxyRequest::Create(handle) => {
-                self.handles.insert(handle);
-            }
-            ProxyRequest::Remove(handle) => {
-                self.handles.remove(&handle);
-            }
-            ProxyRequest::Input(..) => { /* emulation inactive => ignore */ }
-            ProxyRequest::Reenable => { /* already requested */ }
         }
     }
 
@@ -269,7 +291,7 @@ mod tests {
     use crate::{Emulation, EmulationCreationError};
     use async_trait::async_trait;
     use input_event::{KeyboardEvent, PointerEvent};
-    use std::time::Duration;
+    use std::task::{Context, Poll};
     use tokio::{task::LocalSet, time::timeout};
 
     const INPUT: Event = Event::Pointer(PointerEvent::Motion {
@@ -457,6 +479,89 @@ mod tests {
             drop(proxy);
             settle().await;
             assert_eq!(take(&calls), [Call::Terminate]);
+        })
+        .await
+    }
+
+    /// loses its session without any input
+    struct LostEmulation;
+
+    #[async_trait]
+    impl Emulation for LostEmulation {
+        fn poll_dispatch(&mut self, _: &mut Context<'_>) -> Poll<Result<(), EmulationError>> {
+            Poll::Ready(Err(EmulationError::EndOfStream))
+        }
+        async fn consume(&mut self, _: Event, _: EmulationHandle) -> Result<(), EmulationError> {
+            Ok(())
+        }
+        async fn create(&mut self, _: EmulationHandle) {}
+        async fn destroy(&mut self, _: EmulationHandle) {}
+        async fn terminate(&mut self) {}
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lost_session_is_recreated_after_a_delay_without_input() {
+        local(async {
+            let mut proxy = InputEmulationProxy::spawn(None, || async {
+                Ok::<_, EmulationCreationError>(InputEmulation {
+                    emulation: Box::new(LostEmulation),
+                    handles: Default::default(),
+                    pressed: Default::default(),
+                })
+            });
+            assert_eq!(proxy.event().await, EmulationProxyEvent::Enabled);
+            assert_eq!(proxy.event().await, EmulationProxyEvent::Disabled);
+            let lost = tokio::time::Instant::now();
+            assert_eq!(proxy.event().await, EmulationProxyEvent::Enabled);
+            assert_eq!(lost.elapsed(), RECOVERY_DELAY);
+            proxy.terminate().await;
+        })
+        .await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn creation_failure_waits_for_reenable() {
+        local(async {
+            let mut denied = true;
+            let mut proxy = InputEmulationProxy::spawn(None, move || {
+                let denied = std::mem::replace(&mut denied, false);
+                async move {
+                    if denied {
+                        return Err(EmulationCreationError::NoAvailableBackend);
+                    }
+                    InputEmulation::new(Some(Backend::Dummy), Default::default()).await
+                }
+            });
+            let wait = timeout(Duration::from_secs(60), proxy.event()).await;
+            assert!(wait.is_err());
+            proxy.reenable();
+            assert_eq!(proxy.event().await, EmulationProxyEvent::Enabled);
+            proxy.terminate().await;
+        })
+        .await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_reenable_replaces_a_pending_request() {
+        local(async {
+            let mut pending = true;
+            let mut proxy = InputEmulationProxy::spawn(None, move || {
+                let pending = std::mem::replace(&mut pending, false);
+                async move {
+                    if pending {
+                        // the user never answers
+                        std::future::pending::<()>().await;
+                    }
+                    InputEmulation::new(Some(Backend::Dummy), Default::default()).await
+                }
+            });
+            proxy.create(1);
+            proxy.remove(1);
+            let wait = timeout(Duration::from_secs(60), proxy.event()).await;
+            assert!(wait.is_err());
+            proxy.reenable();
+            assert_eq!(proxy.event().await, EmulationProxyEvent::Enabled);
+            proxy.terminate().await;
         })
         .await
     }

@@ -1,15 +1,17 @@
-use futures::{StreamExt, future};
+use futures::StreamExt;
 use std::{
-    env, fs, io,
+    future::Future,
+    io,
     os::{
         fd::{AsFd, OwnedFd},
         unix::net::UnixStream,
     },
-    path::PathBuf,
+    pin::Pin,
     sync::{
         Arc, Mutex, RwLock,
         atomic::{AtomicBool, Ordering},
     },
+    task::{Context, Poll},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
@@ -19,10 +21,6 @@ use tokio::{
     time::Instant,
 };
 
-use ashpd::desktop::{
-    PersistMode, Session,
-    remote_desktop::{DeviceType, RemoteDesktop, SelectDevicesOptions},
-};
 use async_trait::async_trait;
 
 use reis::{
@@ -36,7 +34,7 @@ use reis::{
 
 use input_event::{Event, KeyboardEvent, PointerEvent};
 
-use crate::{WindowIdentifier, error::EmulationError};
+use crate::{WindowIdentifier, error::EmulationError, portal::RemoteDesktopSession};
 
 use super::{Emulation, EmulationHandle, error::LibeiEmulationCreationError};
 
@@ -62,85 +60,18 @@ pub(crate) struct LibeiEmulation {
     flush_task: JoinHandle<()>,
     error: Arc<Mutex<Option<EmulationError>>>,
     libei_error: Arc<AtomicBool>,
-    _remote_desktop: RemoteDesktop,
-    session: Session<RemoteDesktop>,
-}
-
-/// Get the path to the RemoteDesktop token file
-fn get_token_file_path() -> PathBuf {
-    let cache_dir = env::var("XDG_CACHE_HOME")
-        .ok()
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            let home = env::var("HOME").expect("HOME not set");
-            PathBuf::from(home).join(".cache")
-        });
-
-    cache_dir.join("lan-mouse").join("remote-desktop.token")
-}
-
-/// Read the RemoteDesktop token from file
-fn read_token() -> Option<String> {
-    let token_path = get_token_file_path();
-    match fs::read_to_string(&token_path) {
-        Ok(token) => Some(token.trim().to_string()),
-        Err(_) => None,
-    }
-}
-
-/// Write the RemoteDesktop token to file
-fn write_token(token: &str) -> io::Result<()> {
-    let token_path = get_token_file_path();
-    if let Some(parent) = token_path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-
-    fs::write(&token_path, token)?;
-    Ok(())
-}
-
-async fn get_ei_fd(
-    window_identifier: Option<ashpd::WindowIdentifier>,
-) -> Result<(RemoteDesktop, Session<RemoteDesktop>, OwnedFd), ashpd::Error> {
-    let remote_desktop = RemoteDesktop::new().await?;
-
-    let restore_token = read_token();
-
-    log::debug!("creating session ...");
-    let session = remote_desktop.create_session(Default::default()).await?;
-
-    log::debug!("selecting devices ...");
-    let options = SelectDevicesOptions::default()
-        .set_devices(DeviceType::Keyboard | DeviceType::Pointer)
-        .set_persist_mode(PersistMode::ExplicitlyRevoked)
-        .set_restore_token(restore_token.as_deref());
-    remote_desktop.select_devices(&session, options).await?;
-
-    log::info!("requesting permission for input emulation");
-    let start_response = remote_desktop
-        .start(&session, window_identifier.as_ref(), Default::default())
-        .await?
-        .response()?;
-
-    // The restore token is only valid once, we need to re-save it each time
-    if let Some(token_str) = start_response.restore_token() {
-        if let Err(e) = write_token(token_str) {
-            log::warn!("failed to save RemoteDesktop token: {}", e);
-        }
-    }
-
-    let fd = remote_desktop
-        .connect_to_eis(&session, Default::default())
-        .await?;
-    Ok((remote_desktop, session, fd))
+    portal: RemoteDesktopSession,
 }
 
 impl LibeiEmulation {
     pub(crate) async fn new(
         window_identifier: Arc<Mutex<Option<WindowIdentifier>>>,
     ) -> Result<Self, LibeiEmulationCreationError> {
-        let window_identifier = window_identifier.lock().unwrap().clone().map(|i| i.into());
-        let (_remote_desktop, session, eifd) = get_ei_fd(window_identifier).await?;
+        let portal = RemoteDesktopSession::new(window_identifier).await?;
+        let eifd = portal
+            .proxy
+            .connect_to_eis(&portal.session, Default::default())
+            .await?;
         let stream = UnixStream::from(eifd);
         stream.set_nonblocking(true)?;
         let context = ei::Context::new(stream)?;
@@ -188,8 +119,7 @@ impl LibeiEmulation {
             flush_task,
             error,
             libei_error,
-            _remote_desktop,
-            session,
+            portal,
         })
     }
 }
@@ -203,6 +133,19 @@ impl Drop for LibeiEmulation {
 
 #[async_trait]
 impl Emulation for LibeiEmulation {
+    fn poll_dispatch(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), EmulationError>> {
+        if self.portal.poll_closed(cx).is_ready()
+            || self.libei_error.load(Ordering::SeqCst)
+            || Pin::new(&mut self.ei_task).poll(cx).is_ready()
+            || Pin::new(&mut self.flush_task).poll(cx).is_ready()
+        {
+            self.libei_error.store(true, Ordering::SeqCst);
+            Poll::Ready(check_connection(&self.libei_error, &self.error))
+        } else {
+            Poll::Pending
+        }
+    }
+
     async fn consume(
         &mut self,
         event: Event,
@@ -285,17 +228,38 @@ impl Emulation for LibeiEmulation {
                 KeyboardEvent::Modifiers { .. } => {}
             },
         }
-        flush_or_retry_later(&self.context, &self.retry_flush)?;
-        Ok(())
+        flush_or_retry_later(&self.context, &self.retry_flush)
     }
 
     async fn create(&mut self, _: EmulationHandle) {}
     async fn destroy(&mut self, _: EmulationHandle) {}
 
     async fn terminate(&mut self) {
-        let _ = self.session.close().await;
+        self.portal.close().await;
         self.ei_task.abort();
         self.flush_task.abort();
+    }
+}
+
+fn libei_io_error(error: io::Error) -> EmulationError {
+    match error.kind() {
+        // A compositor can reset EIS on lock instead of sending Disconnected.
+        io::ErrorKind::ConnectionReset
+        | io::ErrorKind::ConnectionAborted
+        | io::ErrorKind::BrokenPipe
+        | io::ErrorKind::NotConnected
+        | io::ErrorKind::UnexpectedEof => {
+            log::debug!("libei transport closed: {error}");
+            EmulationError::EndOfStream
+        }
+        _ => error.into(),
+    }
+}
+
+fn libei_stream_error(error: reis::Error) -> EmulationError {
+    match error {
+        reis::Error::Io(error) => libei_io_error(error),
+        error => error.into(),
     }
 }
 
@@ -323,13 +287,13 @@ fn check_connection(
 /// If the socket is full, `reis` keeps the unsent bytes in its write buffer
 /// (`wire::backend::Buffer::flush_write`), so nothing is lost. The flush task is woken
 /// to send them once the socket accepts data again.
-fn flush_or_retry_later(context: &ei::Context, retry_flush: &Notify) -> io::Result<()> {
+fn flush_or_retry_later(context: &ei::Context, retry_flush: &Notify) -> Result<(), EmulationError> {
     match context.flush().map_err(io::Error::from) {
         Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
             retry_flush.notify_one();
             Ok(())
         }
-        result => result,
+        result => result.map_err(libei_io_error),
     }
 }
 
@@ -365,13 +329,14 @@ async fn flush_until_sent(
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 log::debug!("libei socket is full, waiting for it to become writable");
             }
-            Err(e) => return Err(e.into()),
+            Err(e) => return Err(libei_io_error(e)),
         }
         // Readiness is edge triggered: clear it before flushing again, so a socket that
         // is still full is waited for instead of reported as ready.
         tokio::time::timeout_at(deadline, write_ready.writable())
             .await
-            .map_err(|_| EmulationError::LibeiStalled(stall_timeout))??
+            .map_err(|_| EmulationError::LibeiStalled(stall_timeout))?
+            .map_err(libei_io_error)?
             .clear_ready();
     }
 }
@@ -385,16 +350,9 @@ async fn ei_task(
     libei_error: Arc<AtomicBool>,
     error: Arc<Mutex<Option<EmulationError>>>,
 ) {
-    loop {
-        match ei_event_handler(&mut events, &context, &retry_flush, &devices).await {
-            Ok(()) => {}
-            Err(e) => {
-                libei_error.store(true, Ordering::SeqCst);
-                error.lock().unwrap().replace(e);
-                // wait for termination -> otherwise we will loop forever
-                future::pending::<()>().await;
-            }
-        }
+    if let Err(e) = ei_event_handler(&mut events, &context, &retry_flush, &devices).await {
+        error.lock().unwrap().replace(e);
+        libei_error.store(true, Ordering::SeqCst);
     }
 }
 
@@ -405,7 +363,11 @@ async fn ei_event_handler(
     devices: &Devices,
 ) -> Result<(), EmulationError> {
     loop {
-        let event = events.next().await.ok_or(EmulationError::EndOfStream)??;
+        let event = events
+            .next()
+            .await
+            .ok_or(EmulationError::EndOfStream)?
+            .map_err(libei_stream_error)?;
         let capabilities = DeviceCapability::Pointer
             | DeviceCapability::PointerAbsolute
             | DeviceCapability::Keyboard
@@ -494,7 +456,7 @@ async fn ei_event_handler(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Read;
+    use std::io::{ErrorKind, Read, Write};
     use tokio::io::AsyncReadExt;
 
     /// Bytes of payload per buffered message, well below the libei message size limit.
@@ -636,6 +598,75 @@ mod tests {
         peer.set_nonblocking(true).unwrap();
         let mut buf = [0u8; 4096];
         assert!(peer.read(&mut buf).unwrap() > 0);
+    }
+
+    #[tokio::test]
+    async fn disconnect_during_backpressure_ends_the_session() {
+        let socket = full_socket();
+        let retry_flush = Notify::new();
+        buffer_while_full(&socket, &retry_flush);
+        drop(socket.peer);
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            flush_task(
+                &socket.context,
+                &socket.write_ready,
+                &retry_flush,
+                Duration::from_secs(10),
+            ),
+        )
+        .await
+        .expect("closed socket did not wake the flush task");
+
+        assert!(matches!(result, EmulationError::EndOfStream), "{result}");
+    }
+
+    #[test]
+    fn reset_eis_socket_is_reported_as_session_end() {
+        let (mut client, server) = UnixStream::pair().expect("local EIS transport");
+        client.write_all(b"unread").expect("queue data for peer");
+        drop(server);
+        let error = client
+            .read(&mut [0])
+            .expect_err("closing a peer with unread data resets the socket");
+        assert_eq!(error.kind(), ErrorKind::ConnectionReset);
+        assert!(matches!(
+            libei_stream_error(reis::Error::Io(error)),
+            EmulationError::EndOfStream
+        ));
+    }
+
+    #[test]
+    fn closed_write_transports_are_reported_as_session_end() {
+        for kind in [
+            ErrorKind::ConnectionAborted,
+            ErrorKind::BrokenPipe,
+            ErrorKind::NotConnected,
+            ErrorKind::UnexpectedEof,
+        ] {
+            assert!(
+                matches!(libei_io_error(kind.into()), EmulationError::EndOfStream),
+                "{kind:?} should trigger session recovery"
+            );
+        }
+    }
+
+    #[test]
+    fn transport_permission_errors_are_not_treated_as_session_loss() {
+        let error = libei_stream_error(reis::Error::Io(ErrorKind::PermissionDenied.into()));
+        assert!(matches!(
+            error,
+            EmulationError::Io(error) if error.kind() == ErrorKind::PermissionDenied
+        ));
+    }
+
+    #[test]
+    fn protocol_errors_are_not_treated_as_session_loss() {
+        assert!(matches!(
+            libei_stream_error(reis::Error::UnexpectedHandshakeEvent),
+            EmulationError::Libei(reis::Error::UnexpectedHandshakeEvent)
+        ));
     }
 
     #[test]

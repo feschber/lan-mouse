@@ -33,6 +33,8 @@ once_cell = "1.19.0"
 async-trait = "0.1.81"
 tokio-util = "0.7.11"
 
+[dev-dependencies]
+tokio = { version = "1.32.0", features = ["test-util"] }
 
 [target.'cfg(all(unix, not(target_os="macos")))'.dependencies]
 wayland-client = { version = "0.31.1", optional = true }
@@ -78,4 +80,4 @@ layer_shell = [
     "dep:wayland-protocols-wlr",
 ]
 x11 = ["dep:x11"]
-libei = ["dep:reis", "dep:ashpd"]
+libei = ["dep:reis", "dep:ashpd", "input-event/desktop_lock"]

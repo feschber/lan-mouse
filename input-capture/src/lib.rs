@@ -10,6 +10,7 @@ use futures::StreamExt;
 use futures_core::Stream;
 
 use input_event::{Event, KeyboardEvent, scancode};
+use tokio::sync::watch;
 
 pub use error::{CaptureCreationError, CaptureError, InputCaptureError};
 pub use proxy::{CaptureProxyEvent, InputCaptureProxy};
@@ -229,6 +230,12 @@ impl InputCapture {
         })
     }
 
+    /// Whether the backend can currently capture input, which may change, e.g.
+    /// while a new session is authorized. `None` if it always can.
+    fn availability(&self) -> Option<watch::Receiver<bool>> {
+        self.capture.availability()
+    }
+
     /// check whether the given keys are pressed
     pub fn keys_pressed(&self, keys: &[scancode::Linux]) -> bool {
         keys.iter().all(|k| self.pressed_keys.contains(k))
@@ -298,6 +305,11 @@ impl Stream for InputCapture {
 
 #[async_trait]
 trait Capture: Stream<Item = Result<(Position, CaptureEvent), CaptureError>> + Unpin {
+    /// see [`InputCapture::availability`]
+    fn availability(&self) -> Option<watch::Receiver<bool>> {
+        None
+    }
+
     /// create a new client with the given id
     async fn create(&mut self, pos: Position) -> Result<(), CaptureError>;
 

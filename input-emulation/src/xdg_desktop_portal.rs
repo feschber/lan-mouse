@@ -1,30 +1,22 @@
-use ashpd::{
-    desktop::{
-        PersistMode, Session,
-        remote_desktop::{
-            Axis, DeviceType, KeyState, NotifyPointerAxisOptions, RemoteDesktop,
-            SelectDevicesOptions,
-        },
-    },
-    zbus::AsyncDrop,
+use std::{
+    sync::{Arc, Mutex},
+    task::{Context, Poll},
 };
-use async_trait::async_trait;
-use std::sync::{Arc, Mutex};
 
-use futures::FutureExt;
+use ashpd::desktop::remote_desktop::{Axis, KeyState, NotifyPointerAxisOptions};
+use async_trait::async_trait;
 use input_event::{
     Event::{Keyboard, Pointer},
     KeyboardEvent, PointerEvent,
 };
 
-use crate::{WindowIdentifier, error::EmulationError};
+use crate::{WindowIdentifier, error::EmulationError, portal::RemoteDesktopSession};
 
 use super::scroll_accumulator::Scroll120Accumulator;
 use super::{Emulation, EmulationHandle, error::XdpEmulationCreationError};
 
 pub(crate) struct DesktopPortalEmulation {
-    proxy: RemoteDesktop,
-    session: Session<RemoteDesktop>,
+    portal: RemoteDesktopSession,
     scroll_accumulator: Scroll120Accumulator,
 }
 
@@ -32,50 +24,19 @@ impl DesktopPortalEmulation {
     pub(crate) async fn new(
         window_identifier: Arc<Mutex<Option<WindowIdentifier>>>,
     ) -> Result<DesktopPortalEmulation, XdpEmulationCreationError> {
-        let window_identifier: Option<ashpd::WindowIdentifier> =
-            window_identifier.lock().unwrap().clone().map(|i| i.into());
-        log::debug!("connecting to org.freedesktop.portal.RemoteDesktop portal ...");
-        let proxy = RemoteDesktop::new().await?;
-
-        // retry when user presses the cancel button
-        log::debug!("creating session ...");
-        let session = proxy.create_session(Default::default()).await?;
-
-        log::debug!("selecting devices ...");
-        let options = SelectDevicesOptions::default()
-            .set_devices(DeviceType::Keyboard | DeviceType::Pointer)
-            .set_persist_mode(PersistMode::ExplicitlyRevoked);
-        proxy.select_devices(&session, options).await?;
-
-        log::info!("requesting permission for input emulation");
-        let _devices = proxy
-            .start(&session, window_identifier.as_ref(), Default::default())
-            .await?
-            .response()?;
-
-        log::debug!("started session");
-        let session = session;
-
         Ok(Self {
+            portal: RemoteDesktopSession::new(window_identifier).await?,
             scroll_accumulator: Default::default(),
-            proxy,
-            session,
         })
     }
-}
 
-#[async_trait]
-impl Emulation for DesktopPortalEmulation {
-    async fn consume(
-        &mut self,
-        event: input_event::Event,
-        _client: EmulationHandle,
-    ) -> Result<(), EmulationError> {
+    async fn notify(&mut self, event: input_event::Event) -> Result<(), ashpd::Error> {
+        let RemoteDesktopSession { proxy, session, .. } = &self.portal;
         match event {
             Pointer(p) => match p {
                 PointerEvent::Motion { time: _, dx, dy } => {
-                    self.proxy
-                        .notify_pointer_motion(&self.session, dx, dy, Default::default())
+                    proxy
+                        .notify_pointer_motion(session, dx, dy, Default::default())
                         .await?;
                 }
                 PointerEvent::Button {
@@ -87,13 +48,8 @@ impl Emulation for DesktopPortalEmulation {
                         0 => KeyState::Released,
                         _ => KeyState::Pressed,
                     };
-                    self.proxy
-                        .notify_pointer_button(
-                            &self.session,
-                            button as i32,
-                            state,
-                            Default::default(),
-                        )
+                    proxy
+                        .notify_pointer_button(session, button as i32, state, Default::default())
                         .await?;
                 }
                 PointerEvent::AxisDiscrete120 { axis, value } => {
@@ -106,13 +62,8 @@ impl Emulation for DesktopPortalEmulation {
                             0 => Axis::Vertical,
                             _ => Axis::Horizontal,
                         };
-                        self.proxy
-                            .notify_pointer_axis_discrete(
-                                &self.session,
-                                axis,
-                                steps,
-                                Default::default(),
-                            )
+                        proxy
+                            .notify_pointer_axis_discrete(session, axis, steps, Default::default())
                             .await?;
                     }
                 }
@@ -129,9 +80,9 @@ impl Emulation for DesktopPortalEmulation {
                         Axis::Vertical => (0., value),
                         Axis::Horizontal => (value, 0.),
                     };
-                    self.proxy
+                    proxy
                         .notify_pointer_axis(
-                            &self.session,
+                            session,
                             dx,
                             dy,
                             NotifyPointerAxisOptions::default().set_finish(true),
@@ -150,13 +101,8 @@ impl Emulation for DesktopPortalEmulation {
                             0 => KeyState::Released,
                             _ => KeyState::Pressed,
                         };
-                        self.proxy
-                            .notify_keyboard_keycode(
-                                &self.session,
-                                key as i32,
-                                state,
-                                Default::default(),
-                            )
+                        proxy
+                            .notify_keyboard_keycode(session, key as i32, state, Default::default())
                             .await?;
                     }
                     KeyboardEvent::Modifiers { .. } => {
@@ -167,33 +113,151 @@ impl Emulation for DesktopPortalEmulation {
         }
         Ok(())
     }
+}
+
+#[async_trait]
+impl Emulation for DesktopPortalEmulation {
+    async fn consume(
+        &mut self,
+        event: input_event::Event,
+        _client: EmulationHandle,
+    ) -> Result<(), EmulationError> {
+        self.notify(event).await.map_err(notify_error)
+    }
 
     async fn create(&mut self, _client: EmulationHandle) {}
     async fn destroy(&mut self, _client: EmulationHandle) {}
+
+    fn poll_dispatch(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), EmulationError>> {
+        self.portal
+            .poll_closed(cx)
+            .map(|()| Err(EmulationError::EndOfStream))
+    }
+
     async fn terminate(&mut self) {
-        if let Err(e) = self.session.close().await {
-            log::warn!("session.close(): {e}");
-        };
-        if let Err(e) = self.session.receive_closed().await {
-            log::warn!("session.receive_closed(): {e}");
-        };
+        self.portal.close().await;
     }
 }
 
-impl AsyncDrop for DesktopPortalEmulation {
-    #[doc = r" Perform the async cleanup."]
-    #[allow(clippy::type_complexity, clippy::type_repetition_in_bounds)]
-    fn async_drop<'async_trait>(
-        self,
-    ) -> ::core::pin::Pin<
-        Box<dyn ::core::future::Future<Output = ()> + ::core::marker::Send + 'async_trait>,
-    >
-    where
-        Self: 'async_trait,
-    {
-        async move {
-            let _ = self.session.close().await;
+fn notify_error(error: ashpd::Error) -> EmulationError {
+    use ashpd::{Error, PortalError};
+
+    let invalid_session = match &error {
+        Error::Portal(PortalError::Failed(message) | PortalError::InvalidArgument(message)) => {
+            message == "Invalid session"
         }
-        .boxed()
+        Error::Portal(PortalError::ZBus(error)) | Error::Zbus(error) => {
+            matches!(
+                error,
+                ashpd::zbus::Error::MethodError(name, Some(message), _)
+                    if name.as_str() == "org.freedesktop.zbus.Error"
+                        && message == "Invalid session"
+            )
+        }
+        _ => false,
+    };
+    if invalid_session {
+        EmulationError::EndOfStream
+    } else {
+        EmulationError::Ashpd(error)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ashpd::{Error, PortalError, desktop::ResponseError, zbus::Message};
+
+    use super::notify_error;
+    use crate::error::EmulationError;
+
+    fn method_error(name: &str, message: &str) -> ashpd::zbus::Error {
+        let call = Message::method_call("/org/freedesktop/portal/desktop", "NotifyPointerMotion")
+            .unwrap()
+            .build(&())
+            .unwrap();
+        Message::error(&call.header(), name)
+            .unwrap()
+            .build(&message)
+            .unwrap()
+            .into()
+    }
+
+    #[test]
+    fn notify_error_recovers_observed_legacy_invalid_session() {
+        let error = Error::Portal(PortalError::ZBus(method_error(
+            "org.freedesktop.zbus.Error",
+            "Invalid session",
+        )));
+        assert_eq!(
+            error.to_string(),
+            "Portal request failed: org.freedesktop.zbus.Error: Invalid session"
+        );
+        assert!(matches!(notify_error(error), EmulationError::EndOfStream));
+    }
+
+    #[test]
+    fn notify_error_recovers_direct_zbus_invalid_session() {
+        let error = Error::Zbus(method_error(
+            "org.freedesktop.zbus.Error",
+            "Invalid session",
+        ));
+        assert!(matches!(notify_error(error), EmulationError::EndOfStream));
+    }
+
+    #[test]
+    fn notify_error_recovers_named_portal_invalid_session() {
+        for error in [
+            PortalError::Failed("Invalid session".into()),
+            PortalError::InvalidArgument("Invalid session".into()),
+        ] {
+            assert!(matches!(
+                notify_error(Error::Portal(error)),
+                EmulationError::EndOfStream
+            ));
+        }
+    }
+
+    #[test]
+    fn notify_error_preserves_permission_errors_even_with_invalid_session_body() {
+        for error in [
+            Error::Portal(PortalError::NotAllowed("Invalid session".into())),
+            Error::Portal(PortalError::ZBus(method_error(
+                "org.freedesktop.DBus.Error.AccessDenied",
+                "Invalid session",
+            ))),
+        ] {
+            assert!(matches!(notify_error(error), EmulationError::Ashpd(_)));
+        }
+    }
+
+    #[test]
+    fn notify_error_preserves_cancellation() {
+        for error in [
+            Error::Response(ResponseError::Cancelled),
+            Error::Portal(PortalError::Cancelled("Invalid session".into())),
+        ] {
+            assert!(matches!(notify_error(error), EmulationError::Ashpd(_)));
+        }
+    }
+
+    #[test]
+    fn notify_error_preserves_unrelated_failures_and_original_details() {
+        for error in [
+            Error::Portal(PortalError::Failed("Permission denied".into())),
+            Error::Portal(PortalError::ZBus(method_error(
+                "org.freedesktop.zbus.Error",
+                "Permission denied",
+            ))),
+            Error::Portal(PortalError::Failed(
+                "Invalid session permission requested".into(),
+            )),
+            Error::NoResponse,
+        ] {
+            let expected = error.to_string();
+            let EmulationError::Ashpd(actual) = notify_error(error) else {
+                panic!("unrelated error was classified as session closure");
+            };
+            assert_eq!(actual.to_string(), expected);
+        }
     }
 }

@@ -4,6 +4,7 @@ use std::{
     future::Future,
     rc::Rc,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use futures::StreamExt;
@@ -12,6 +13,7 @@ use tokio::{
     sync::{
         Notify,
         mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
+        watch,
     },
     task::{JoinHandle, spawn_local},
 };
@@ -38,7 +40,8 @@ pub enum CaptureProxyEvent {
 ///
 /// Captures can be created and destroyed at any time. They are remembered while
 /// input capture is unavailable and set up as soon as it is (re-)enabled.
-/// Errors disable the capture until [`InputCaptureProxy::reenable`] is called.
+/// A lost session is recreated automatically. Other errors, including a denied
+/// request, disable the capture until [`InputCaptureProxy::reenable`] is called.
 ///
 /// The capture runs in its own task, which terminates the backend when the proxy
 /// is terminated or dropped. Must be created within a [`tokio::task::LocalSet`].
@@ -96,6 +99,7 @@ impl InputCaptureProxy {
             events: events.clone(),
             captures: Default::default(),
             last_request: 0,
+            enabled: false,
         };
         Self {
             request_tx,
@@ -162,7 +166,8 @@ impl InputCaptureProxy {
         self.active
     }
 
-    /// request input capture again, if it is disabled
+    /// Request input capture again, if it is disabled. This also replaces a request
+    /// that is still pending, e.g. because its dialog was missed.
     pub fn reenable(&mut self) {
         self.request(CaptureRequest::Reenable);
     }
@@ -292,6 +297,18 @@ struct ProxyTask<F> {
     captures: Vec<(CaptureHandle, Position)>,
     /// number of the last request that was handled
     last_request: u64,
+    /// whether capture was last reported as available
+    enabled: bool,
+}
+
+/// delay before a lost session is recreated
+const RECOVERY_DELAY: Duration = Duration::from_secs(1);
+
+/// why a capture ended without an error
+enum Exit {
+    /// the backend should be recreated immediately
+    Reenable,
+    Cancelled,
 }
 
 impl<F, Fut, E> ProxyTask<F>
@@ -309,40 +326,80 @@ where
             }
         }
         loop {
-            if let Err(e) = self.do_capture().await {
-                log::warn!("input capture exited: {e}");
-            }
-            // wait for reenable request
-            loop {
-                tokio::select! {
-                    request = self.next_request() => match request {
-                        CaptureRequest::Reenable => break,
-                        CaptureRequest::Create(h, p) => self.captures.push((h, p)),
-                        CaptureRequest::Destroy(h) => self.captures.retain(|&(c, _)| c != h),
-                        CaptureRequest::Release => { /* nothing to do */ }
-                    },
-                    _ = cancellation_token.cancelled() => return,
+            match self.do_capture().await {
+                Ok(Exit::Reenable) => {}
+                Ok(Exit::Cancelled) => return,
+                Err(e) => {
+                    log::warn!("input capture exited: {e}");
+                    if !self.wait_for_recovery(e).await {
+                        return;
+                    }
                 }
             }
         }
     }
 
-    async fn do_capture(&mut self) -> Result<(), InputCaptureError> {
-        // allow cancelling the capture request
-        let mut capture = tokio::select! {
-            r = (self.new_capture)() => r.map_err(Into::into)?,
-            _ = self.cancellation_token.cancelled() => return Ok(()),
+    /// Waits until capture should be recreated.
+    /// Returns `false` if the proxy was terminated instead.
+    async fn wait_for_recovery(&mut self, error: InputCaptureError) -> bool {
+        // Creation failures (including denied permission) require explicit consent.
+        let session_lost = matches!(
+            error,
+            InputCaptureError::Capture(CaptureError::ActivationClosed | CaptureError::EndOfStream)
+        );
+        tokio::select! {
+            reenable = self.wait_for_reenable() => reenable,
+            _ = tokio::time::sleep(RECOVERY_DELAY), if session_lost => true,
+        }
+    }
+
+    /// Handles requests while there is no backend until capture is reenabled.
+    /// Returns `false` if the proxy was terminated instead.
+    async fn wait_for_reenable(&mut self) -> bool {
+        let cancellation_token = self.cancellation_token.clone();
+        loop {
+            tokio::select! {
+                biased;
+                _ = cancellation_token.cancelled() => return false,
+                request = self.next_request() => match request {
+                    CaptureRequest::Reenable => return true,
+                    CaptureRequest::Create(h, p) => self.captures.push((h, p)),
+                    CaptureRequest::Destroy(h) => self.captures.retain(|&(c, _)| c != h),
+                    CaptureRequest::Release => { /* nothing to do */ }
+                },
+            }
+        }
+    }
+
+    async fn do_capture(&mut self) -> Result<Exit, InputCaptureError> {
+        let mut capture = loop {
+            let new_capture = (self.new_capture)();
+            tokio::select! {
+                biased;
+                reenable = self.wait_for_reenable() => if !reenable {
+                    return Ok(Exit::Cancelled);
+                },
+                capture = new_capture => break capture.map_err(Into::into)?,
+            }
+            log::info!("restarting pending input capture request");
         };
-        self.push(CaptureProxyEvent::Enabled);
         let result = self.do_capture_session(&mut capture).await;
         // FIXME replace with async drop when stabilized
         let terminated = capture.terminate().await;
-        self.push(CaptureProxyEvent::Disabled);
-        result?;
-        Ok(terminated?)
+        self.set_enabled(false);
+        let exit = result?;
+        if let Err(e) = terminated {
+            log::warn!("failed to terminate input capture: {e}");
+        }
+        Ok(exit)
     }
 
-    async fn do_capture_session(&mut self, capture: &mut InputCapture) -> Result<(), CaptureError> {
+    async fn do_capture_session(
+        &mut self,
+        capture: &mut InputCapture,
+    ) -> Result<Exit, CaptureError> {
+        let mut availability = capture.availability();
+        self.set_enabled(availability.as_ref().is_none_or(|a| *a.borrow()));
         for &(handle, pos) in &self.captures {
             capture.create(handle, pos).await?;
         }
@@ -351,16 +408,18 @@ where
             tokio::select! {
                 // hand out an event to all captures before handling a release
                 biased;
-                _ = cancellation_token.cancelled() => return Ok(()),
+                _ = cancellation_token.cancelled() => return Ok(Exit::Cancelled),
+                available = availability_changed(&mut availability) => self.set_enabled(available),
                 event = capture.next() => match event {
                     Some(event) => {
                         let (handle, event) = event?;
                         self.push(CaptureProxyEvent::Capture(handle, event));
                     }
-                    None => return Ok(()),
+                    None => return Err(CaptureError::EndOfStream),
                 },
                 request = self.next_request() => match request {
-                    CaptureRequest::Reenable => { /* already active */ }
+                    CaptureRequest::Reenable if self.enabled => { /* already active */ }
+                    CaptureRequest::Reenable => return Ok(Exit::Reenable),
                     CaptureRequest::Create(h, p) => {
                         self.captures.push((h, p));
                         capture.create(h, p).await?;
@@ -389,6 +448,26 @@ where
     fn push(&self, event: CaptureProxyEvent) {
         self.events.push(self.last_request, event);
     }
+
+    fn set_enabled(&mut self, enabled: bool) {
+        if std::mem::replace(&mut self.enabled, enabled) != enabled {
+            self.push(match enabled {
+                true => CaptureProxyEvent::Enabled,
+                false => CaptureProxyEvent::Disabled,
+            });
+        }
+    }
+}
+
+/// Waits until a backend becomes (un-)available. Cancel safe.
+async fn availability_changed(availability: &mut Option<watch::Receiver<bool>>) -> bool {
+    if let Some(availability) = availability {
+        if availability.changed().await.is_ok() {
+            return *availability.borrow_and_update();
+        }
+    }
+    // always available or about to end
+    std::future::pending().await
 }
 
 #[cfg(test)]
@@ -414,6 +493,7 @@ mod tests {
     struct TestCapture {
         events: Receiver<BackendEvent>,
         terminated: Arc<Mutex<bool>>,
+        availability: Option<watch::Receiver<bool>>,
     }
 
     impl Drop for TestCapture {
@@ -434,6 +514,9 @@ mod tests {
 
     #[async_trait]
     impl Capture for TestCapture {
+        fn availability(&self) -> Option<watch::Receiver<bool>> {
+            self.availability.clone()
+        }
         async fn create(&mut self, _: Position) -> Result<(), CaptureError> {
             tokio::task::yield_now().await;
             Ok(())
@@ -451,21 +534,30 @@ mod tests {
         }
     }
 
-    /// the first backend is controlled by the returned sender, later ones fail to start
-    fn proxy() -> (InputCaptureProxy, Sender<BackendEvent>, Arc<Mutex<bool>>) {
-        let (tx, events) = channel(1000);
-        let terminated = Arc::new(Mutex::new(false));
-        let mut capture = Some(InputCapture {
+    fn test_capture(
+        events: Receiver<BackendEvent>,
+        terminated: Arc<Mutex<bool>>,
+        availability: Option<watch::Receiver<bool>>,
+    ) -> InputCapture {
+        InputCapture {
             capture: Box::new(TestCapture {
                 events,
-                terminated: terminated.clone(),
+                terminated,
+                availability,
             }),
             pressed_keys: Default::default(),
             position_map: Default::default(),
             id_map: Default::default(),
             pending: Default::default(),
             active: None,
-        });
+        }
+    }
+
+    /// the first backend is controlled by the returned sender, later ones fail to start
+    fn proxy() -> (InputCaptureProxy, Sender<BackendEvent>, Arc<Mutex<bool>>) {
+        let (tx, events) = channel(1000);
+        let terminated = Arc::new(Mutex::new(false));
+        let mut capture = Some(test_capture(events, terminated.clone(), None));
         let proxy = InputCaptureProxy::spawn(None, move || {
             let capture = capture.take();
             async move { capture.ok_or(CaptureCreationError::NoAvailableBackend) }
@@ -735,6 +827,110 @@ mod tests {
             drop(proxy);
             settle().await;
             assert!(*terminated.lock().unwrap());
+        })
+        .await
+    }
+
+    /// Proxy that can create any number of backends, along with their senders.
+    fn restartable_proxy(
+        mut availability: impl FnMut() -> Option<watch::Receiver<bool>> + 'static,
+    ) -> (InputCaptureProxy, UnboundedReceiver<Sender<BackendEvent>>) {
+        let (backend_tx, backends) = unbounded_channel();
+        let proxy = InputCaptureProxy::spawn(None, move || {
+            let (tx, events) = channel(10);
+            backend_tx.send(tx).unwrap();
+            let capture = test_capture(events, Default::default(), availability());
+            async move { Ok::<_, CaptureCreationError>(capture) }
+        });
+        (proxy, backends)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lost_session_is_recreated_after_a_delay() {
+        local(async {
+            let (mut proxy, mut backends) = restartable_proxy(|| None);
+            assert_eq!(proxy.event().await, CaptureProxyEvent::Enabled);
+            for error in [CaptureError::EndOfStream, CaptureError::ActivationClosed] {
+                let lost = tokio::time::Instant::now();
+                let backend = backends.recv().await.unwrap();
+                backend.try_send(Err(error)).unwrap();
+                assert_eq!(proxy.event().await, CaptureProxyEvent::Disabled);
+                assert_eq!(proxy.event().await, CaptureProxyEvent::Enabled);
+                assert_eq!(lost.elapsed(), RECOVERY_DELAY);
+            }
+            proxy.terminate().await;
+        })
+        .await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn other_errors_wait_for_reenable() {
+        local(async {
+            let (mut proxy, mut backends) = restartable_proxy(|| None);
+            assert_eq!(proxy.event().await, CaptureProxyEvent::Enabled);
+            let denied = std::io::ErrorKind::PermissionDenied;
+            let backend = backends.recv().await.unwrap();
+            backend
+                .try_send(Err(CaptureError::Io(denied.into())))
+                .unwrap();
+            assert_eq!(proxy.event().await, CaptureProxyEvent::Disabled);
+            let wait = timeout(Duration::from_secs(60), proxy.event()).await;
+            assert!(wait.is_err());
+            proxy.reenable();
+            assert_eq!(proxy.event().await, CaptureProxyEvent::Enabled);
+            proxy.terminate().await;
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn reenable_replaces_a_pending_request() {
+        local(async {
+            let mut pending = true;
+            let mut proxy = InputCaptureProxy::spawn(None, move || {
+                let pending = std::mem::replace(&mut pending, false);
+                async move {
+                    if pending {
+                        // the user never answers
+                        std::future::pending::<()>().await;
+                    }
+                    InputCapture::new(Some(Backend::Dummy), Default::default()).await
+                }
+            });
+            proxy.create(1, Position::Left);
+            assert!(is_idle(&mut proxy).await);
+            proxy.reenable();
+            assert_eq!(proxy.event().await, CaptureProxyEvent::Enabled);
+            // created while the first request was pending
+            let begin = CaptureProxyEvent::Capture(1, CaptureEvent::Begin);
+            assert_eq!(proxy.event().await, begin);
+            proxy.terminate().await;
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn backend_can_be_replaced_while_it_is_unavailable() {
+        local(async {
+            let (available_tx, available) = watch::channel(false);
+            let (mut proxy, mut backends) = restartable_proxy(move || Some(available.clone()));
+            let first = backends.recv().await.unwrap();
+            assert!(is_idle(&mut proxy).await);
+            available_tx.send_replace(true);
+            assert_eq!(proxy.event().await, CaptureProxyEvent::Enabled);
+            // does not interrupt a working backend
+            proxy.reenable();
+            assert!(is_idle(&mut proxy).await);
+            assert!(!first.is_closed());
+
+            available_tx.send_replace(false);
+            assert_eq!(proxy.event().await, CaptureProxyEvent::Disabled);
+            proxy.reenable();
+            backends.recv().await.unwrap();
+            assert!(first.is_closed());
+            available_tx.send_replace(true);
+            assert_eq!(proxy.event().await, CaptureProxyEvent::Enabled);
+            proxy.terminate().await;
         })
         .await
     }
