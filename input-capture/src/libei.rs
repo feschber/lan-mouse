@@ -37,7 +37,7 @@ use futures_core::Stream;
 
 use input_event::Event;
 
-use crate::{CaptureEvent, WindowIdentifier};
+use crate::{CaptureEvent, WindowIdentifier, desktop_lock::while_unlocked};
 
 use super::{
     Capture as LanMouseInputCapture, Position,
@@ -343,8 +343,12 @@ impl LibeiInputCapture {
     pub async fn new(
         window_identifier: Arc<Mutex<Option<WindowIdentifier>>>,
     ) -> std::result::Result<Self, LibeiCaptureCreationError> {
-        let portal = CapturePortal::new(window_identifier).await?;
-        let first_session = portal.create_session().await?;
+        let (portal, first_session) = loop {
+            let portal = CapturePortal::new(window_identifier.clone()).await?;
+            if let Some(session) = while_unlocked(portal.create_session()).await {
+                break (portal, session?);
+            }
+        };
         let (availability_tx, availability) = watch::channel(false);
 
         let (event_tx, event_rx) = mpsc::channel(1);
@@ -379,7 +383,7 @@ impl LibeiInputCapture {
 }
 
 async fn await_session<T>(
-    create: impl Future<Output = Result<T, ashpd::Error>>,
+    create: impl Future<Output = Result<T, CaptureError>>,
     updates: &mut Receiver<LibeiNotifyEvent>,
     clients: &mut Vec<Position>,
     zones_changed: &mut (impl Stream<Item = ()> + Unpin),
@@ -456,8 +460,16 @@ async fn do_capture(
         if !active_clients.is_empty() {
             availability.send_replace(false);
             if session.is_none() {
+                let create = async {
+                    match while_unlocked(portal.create_session()).await {
+                        Some(session) => Ok(session?),
+                        // Only closing the connection withdraws the request, so
+                        // the whole backend has to be recreated.
+                        None => Err(CaptureError::ActivationClosed),
+                    }
+                };
                 session = await_session(
-                    portal.create_session(),
+                    create,
                     &mut capture_event,
                     &mut active_clients,
                     &mut zones_changed,
@@ -1016,7 +1028,7 @@ mod tests {
         let resource = CaptureResource(dropped.clone());
         let create = async move {
             let _resource = resource;
-            pending::<Result<(), ashpd::Error>>().await
+            pending::<Result<(), CaptureError>>().await
         };
         let (_tx, mut updates) = mpsc::channel(1);
         let mut clients = vec![Position::Right];

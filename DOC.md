@@ -51,6 +51,13 @@ Manually enabling Input Capture restarts even a pending authorization. Capture
 uses a dedicated portal connection so cancelling backend creation also releases
 its outstanding portal requests without interrupting input emulation.
 
+GNOME ends the capture session when the desktop locks. A permission dialog
+requested in the meantime can not be answered, so a new session is only
+requested while the desktop is unlocked. Input devices can be removed before the
+lock is reported: a request that is still pending when the desktop locks is
+withdrawn by closing its connection, and repeated after unlocking. Portals
+without session monitoring request the session immediately, with a warning.
+
 Client removals and release-binding changes are preserved during recovery;
 shutdown cancels both the pending retry and pending session creation.
 
