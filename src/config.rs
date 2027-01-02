@@ -69,6 +69,8 @@ struct ConfigToml {
     cert_path: Option<PathBuf>,
     clients: Option<Vec<TomlClient>>,
     authorized_fingerprints: Option<HashMap<String, String>>,
+    /// IP address the DTLS listener binds to (default 0.0.0.0)
+    listen_addr: Option<IpAddr>,
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug, Eq, PartialEq)]
@@ -638,6 +640,14 @@ impl Config {
 
     pub fn wait_for_window(&self) -> bool {
         self.args.wait_for_window
+    }
+
+    /// address the listener binds to (config listen_addr, default 0.0.0.0)
+    pub fn listen_addr(&self) -> IpAddr {
+        self.config_toml
+            .as_ref()
+            .and_then(|c| c.listen_addr)
+            .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED))
     }
 
     /// list of configured clients

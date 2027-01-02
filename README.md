@@ -399,6 +399,8 @@ To automatically load clients on startup, the file `$XDG_CONFIG_HOME/lan-mouse/c
 
 To create this file you can copy the following example config:
 
+The listener binds to `0.0.0.0` (all IPv4 interfaces) by default. Set `listen_addr` to bind it to a single local address instead, for example the address of a VPN interface. Changing `listen_addr` requires a restart.
+
 ### Example config
 > [!TIP]
 > key symbols in the release bind are named according
@@ -413,6 +415,11 @@ release_bind = [ "KeyA", "KeyS", "KeyD", "KeyF" ]
 
 # optional port (defaults to 4242)
 port = 4242
+
+# optional address the listener binds to (defaults to 0.0.0.0, all IPv4 interfaces)
+# set it to a single local address to listen on one interface only,
+# e.g. a VPN address: listen_addr = "100.64.0.1"
+# changing listen_addr requires a restart
 
 # list of authorized tls certificate fingerprints that
 # are accepted for incoming traffic

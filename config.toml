@@ -6,6 +6,11 @@ release_bind = [ "KeyA", "KeyS", "KeyD", "KeyF" ]
 # optional port (defaults to 4242)
 port = 4242
 
+# optional address the listener binds to (defaults to 0.0.0.0, all IPv4 interfaces)
+# set it to a single local address to listen on one interface only,
+# e.g. a VPN address: listen_addr = "100.64.0.1"
+# changing listen_addr requires a restart
+
 # list of authorized tls certificate fingerprints that
 # are accepted for incoming traffic
 [authorized_fingerprints]
