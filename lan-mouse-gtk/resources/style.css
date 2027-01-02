@@ -15,3 +15,12 @@
     font-size: smaller;
     background-color: alpha(currentColor, 0.1);
 }
+
+/* An idle spinner is invisible but still takes up space => shrink it.
+ * Hiding it instead freezes the animation when it is shown again and
+ * gtk does not support drawing icons of size 0. */
+spinner.dns-spinner:not(:checked) {
+    -gtk-icon-size: 1px;
+    min-width: 0;
+    min-height: 0;
+}

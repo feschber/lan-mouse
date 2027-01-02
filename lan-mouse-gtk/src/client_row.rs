@@ -86,16 +86,6 @@ impl ClientRow {
             .sync_create()
             .build();
 
-        // an idle spinner is invisible but still takes up space
-        let spinner_visible_binding = client_object
-            .bind_property(
-                "resolving",
-                &self.imp().dns_loading_indicator.get(),
-                "visible",
-            )
-            .sync_create()
-            .build();
-
         // bind resolving status to spinner
         let resolve_binding = client_object
             .bind_property(
@@ -113,7 +103,6 @@ impl ClientRow {
         bindings.push(port_binding);
         bindings.push(position_binding);
         bindings.push(resolve_binding);
-        bindings.push(spinner_visible_binding);
 
         // not bound to properties, updated by `Window::update_client_state`
         self.refresh_subtitle();

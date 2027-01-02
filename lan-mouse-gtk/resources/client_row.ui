@@ -25,6 +25,7 @@
 		</child>
 		<child type="suffix">
 			<object class="GtkSpinner" id="dns_loading_indicator">
+				<style><class name="dns-spinner"/></style>
 			</object>
 		</child>
 		<!-- host -->
