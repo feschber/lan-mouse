@@ -1,5 +1,6 @@
 use std::{
     cell::Cell,
+    collections::HashSet,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -66,6 +67,8 @@ enum CaptureRequest {
     Create(CaptureHandle, Position, CaptureType),
     /// destory a capture client
     Destroy(CaptureHandle),
+    /// update whether an incoming peer is currently entered
+    SetIncomingEntered(CaptureHandle, bool),
     /// reenable input capture
     Reenable,
     /// change the backend
@@ -150,6 +153,12 @@ impl Capture {
             .expect("channel closed");
     }
 
+    pub(crate) fn set_incoming_entered(&self, handle: CaptureHandle, entered: bool) {
+        self.request_tx
+            .send(CaptureRequest::SetIncomingEntered(handle, entered))
+            .expect("channel closed");
+    }
+
     pub(crate) fn release(&self) {
         self.request_tx
             .send(CaptureRequest::Release)
@@ -182,11 +191,100 @@ macro_rules! debounce {
     };
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BeginAction {
+    Release,
+    Ignore,
+    EnterClient,
+}
+
+#[derive(Default)]
+struct Captures {
+    entries: Vec<(CaptureHandle, Position, CaptureType)>,
+    entered_incoming: HashSet<CaptureHandle>,
+}
+
+impl Captures {
+    fn add(&mut self, handle: CaptureHandle, pos: Position, capture_type: CaptureType) {
+        self.entries.push((handle, pos, capture_type));
+        if capture_type == CaptureType::EnterOnly {
+            self.entered_incoming.insert(handle);
+        }
+    }
+
+    fn remove(&mut self, handle: CaptureHandle) {
+        self.entries.retain(|&(h, ..)| handle != h);
+        self.entered_incoming.remove(&handle);
+    }
+
+    fn set_incoming_entered(&mut self, handle: CaptureHandle, entered: bool) {
+        if entered {
+            if self
+                .entries
+                .iter()
+                .any(|&(h, _, t)| h == handle && t == CaptureType::EnterOnly)
+            {
+                self.entered_incoming.insert(handle);
+            }
+        } else {
+            self.entered_incoming.remove(&handle);
+        }
+    }
+
+    fn is_default_at(&self, pos: Position) -> bool {
+        self.entries
+            .iter()
+            .any(|&(_, p, t)| p == pos && t == CaptureType::Default)
+    }
+
+    fn has_entered_incoming_at(&self, pos: Position) -> bool {
+        self.entries.iter().any(|&(h, p, t)| {
+            p == pos && t == CaptureType::EnterOnly && self.entered_incoming.contains(&h)
+        })
+    }
+
+    fn get_pos(&self, handle: CaptureHandle) -> Position {
+        self.entries
+            .iter()
+            .find(|(h, ..)| *h == handle)
+            .expect("no such capture")
+            .1
+    }
+
+    fn get_type(&self, handle: CaptureHandle) -> CaptureType {
+        self.entries
+            .iter()
+            .find(|(h, ..)| *h == handle)
+            .expect("no such capture")
+            .2
+    }
+
+    fn begin_action(&self, handle: CaptureHandle) -> BeginAction {
+        let pos = self.get_pos(handle);
+        match self.get_type(handle) {
+            CaptureType::EnterOnly => {
+                if self.has_entered_incoming_at(pos) || !self.is_default_at(pos) {
+                    BeginAction::Release
+                } else {
+                    BeginAction::Ignore
+                }
+            }
+            CaptureType::Default => {
+                if self.has_entered_incoming_at(pos) {
+                    BeginAction::Release
+                } else {
+                    BeginAction::EnterClient
+                }
+            }
+        }
+    }
+}
+
 struct CaptureTask {
     active_client: Option<CaptureHandle>,
     capture: InputCaptureProxy,
     cancellation_token: CancellationToken,
-    captures: Vec<(CaptureHandle, Position, CaptureType)>,
+    captures: Captures,
     conn: LanMouseConnection,
     event_tx: Sender<ICaptureEvent>,
     release_bind: Vec<scancode::Linux>,
@@ -196,36 +294,6 @@ struct CaptureTask {
 }
 
 impl CaptureTask {
-    fn add_capture(&mut self, handle: CaptureHandle, pos: Position, capture_type: CaptureType) {
-        self.captures.push((handle, pos, capture_type));
-    }
-
-    fn remove_capture(&mut self, handle: CaptureHandle) {
-        self.captures.retain(|&(h, ..)| handle != h);
-    }
-
-    fn is_default_capture_at(&self, pos: Position) -> bool {
-        self.captures
-            .iter()
-            .any(|&(_, p, t)| p == pos && t == CaptureType::Default)
-    }
-
-    fn get_pos(&self, handle: CaptureHandle) -> Position {
-        self.captures
-            .iter()
-            .find(|(h, ..)| *h == handle)
-            .expect("no such capture")
-            .1
-    }
-
-    fn get_type(&self, handle: CaptureHandle) -> CaptureType {
-        self.captures
-            .iter()
-            .find(|(h, ..)| *h == handle)
-            .expect("no such capture")
-            .2
-    }
-
     async fn run(mut self) {
         loop {
             tokio::select! {
@@ -264,7 +332,7 @@ impl CaptureTask {
             CaptureRequest::SetBackend(backend) => self.capture.set_backend(backend),
             CaptureRequest::Release => self.release_capture().await,
             CaptureRequest::Create(h, p, t) => {
-                self.add_capture(h, p, t);
+                self.captures.add(h, p, t);
                 self.capture.create(h, p);
             }
             CaptureRequest::Destroy(h) => {
@@ -278,8 +346,11 @@ impl CaptureTask {
                 if self.active_client == Some(h) {
                     self.release_capture().await;
                 }
-                self.remove_capture(h);
+                self.captures.remove(h);
                 self.capture.destroy(h);
+            }
+            CaptureRequest::SetIncomingEntered(h, entered) => {
+                self.captures.set_incoming_entered(h, entered);
             }
             CaptureRequest::SetReleaseBind(bind) => self.release_bind = bind,
         }
@@ -307,7 +378,7 @@ impl CaptureTask {
 
     fn enter_event(&self, handle: CaptureHandle) -> ProtoEvent {
         ProtoEvent::Enter {
-            position: to_proto_pos(self.get_pos(handle).opposite()),
+            position: to_proto_pos(self.captures.get_pos(handle).opposite()),
             serial: self.serial,
         }
     }
@@ -329,11 +400,18 @@ impl CaptureTask {
         }
 
         // enter only capture (for incoming connections)
-        if self.get_type(handle) == CaptureType::EnterOnly {
-            // if there is no active outgoing connection at the current capture,
-            // we release the capture
-            if !self.is_default_capture_at(self.get_pos(handle)) {
-                log::info!("releasing capture: no active client at this position");
+        if self.captures.get_type(handle) == CaptureType::EnterOnly {
+            if event == CaptureEvent::Begin
+                && self.captures.begin_action(handle) == BeginAction::Release
+            {
+                if self
+                    .captures
+                    .has_entered_incoming_at(self.captures.get_pos(handle))
+                {
+                    log::info!("releasing capture: returning control to incoming peer");
+                } else {
+                    log::info!("releasing capture: no active client at this position");
+                }
                 self.capture.release();
             }
             // we dont care about events from incoming handles except for releasing the capture
@@ -342,6 +420,11 @@ impl CaptureTask {
 
         match event {
             CaptureEvent::Begin => {
+                if self.captures.begin_action(handle) == BeginAction::Release {
+                    log::info!("releasing capture: returning control to incoming peer");
+                    self.capture.release();
+                    return;
+                }
                 self.serial += 1;
                 // activated a new client
                 if self.send(self.enter_event(handle), handle).await
@@ -457,5 +540,80 @@ fn to_proto_pos(pos: input_capture::Position) -> lan_mouse_proto::Position {
         input_capture::Position::Right => lan_mouse_proto::Position::Right,
         input_capture::Position::Top => lan_mouse_proto::Position::Top,
         input_capture::Position::Bottom => lan_mouse_proto::Position::Bottom,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bidirectional_return_releases_default_first_order() {
+        let mut captures = Captures::default();
+        captures.add(0, Position::Right, CaptureType::Default);
+        captures.add(10, Position::Right, CaptureType::EnterOnly);
+
+        assert_eq!(captures.begin_action(0), BeginAction::Release);
+        assert_eq!(captures.begin_action(10), BeginAction::Release);
+    }
+
+    #[test]
+    fn bidirectional_return_releases_incoming_first_order() {
+        let mut captures = Captures::default();
+        captures.add(10, Position::Right, CaptureType::EnterOnly);
+        captures.add(0, Position::Right, CaptureType::Default);
+
+        assert_eq!(captures.begin_action(10), BeginAction::Release);
+        assert_eq!(captures.begin_action(0), BeginAction::Release);
+    }
+
+    #[test]
+    fn bidirectional_outbound_entry_works_after_incoming_leaves() {
+        let mut captures = Captures::default();
+        captures.add(0, Position::Right, CaptureType::Default);
+        captures.add(10, Position::Right, CaptureType::EnterOnly);
+        captures.set_incoming_entered(10, false);
+
+        assert_eq!(captures.begin_action(0), BeginAction::EnterClient);
+        assert_eq!(captures.begin_action(10), BeginAction::Ignore);
+    }
+
+    #[test]
+    fn one_way_incoming_always_releases_without_default() {
+        let mut captures = Captures::default();
+        captures.add(10, Position::Right, CaptureType::EnterOnly);
+
+        assert_eq!(captures.begin_action(10), BeginAction::Release);
+        captures.set_incoming_entered(10, false);
+        assert_eq!(captures.begin_action(10), BeginAction::Release);
+    }
+
+    #[test]
+    fn multiple_incoming_handles_release_while_any_is_entered() {
+        let mut captures = Captures::default();
+        captures.add(0, Position::Right, CaptureType::Default);
+        captures.add(10, Position::Right, CaptureType::EnterOnly);
+        captures.add(11, Position::Right, CaptureType::EnterOnly);
+        captures.set_incoming_entered(10, false);
+
+        assert_eq!(captures.begin_action(0), BeginAction::Release);
+        assert_eq!(captures.begin_action(10), BeginAction::Release);
+        assert_eq!(captures.begin_action(11), BeginAction::Release);
+
+        captures.set_incoming_entered(11, false);
+        assert_eq!(captures.begin_action(0), BeginAction::EnterClient);
+        assert_eq!(captures.begin_action(10), BeginAction::Ignore);
+        assert_eq!(captures.begin_action(11), BeginAction::Ignore);
+    }
+
+    #[test]
+    fn removing_entered_incoming_restores_outbound_entry() {
+        let mut captures = Captures::default();
+        captures.add(0, Position::Right, CaptureType::Default);
+        captures.add(10, Position::Right, CaptureType::EnterOnly);
+
+        assert_eq!(captures.begin_action(0), BeginAction::Release);
+        captures.remove(10);
+        assert_eq!(captures.begin_action(0), BeginAction::EnterClient);
     }
 }
