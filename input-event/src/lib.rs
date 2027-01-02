@@ -1,5 +1,7 @@
 use std::fmt::{self, Display};
 
+#[cfg(all(unix, feature = "desktop_lock", not(target_os = "macos")))]
+pub mod desktop_lock;
 pub mod error;
 pub mod scancode;
 

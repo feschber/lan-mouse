@@ -35,9 +35,9 @@ use tokio_util::sync::CancellationToken;
 
 use futures_core::Stream;
 
-use input_event::Event;
+use input_event::{Event, desktop_lock::while_unlocked};
 
-use crate::{CaptureEvent, WindowIdentifier, desktop_lock::while_unlocked};
+use crate::{CaptureEvent, WindowIdentifier};
 
 use super::{
     Capture as LanMouseInputCapture, Position,

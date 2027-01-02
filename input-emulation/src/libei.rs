@@ -145,6 +145,7 @@ impl Emulation for LibeiEmulation {
             Poll::Pending
         }
     }
+
     async fn consume(
         &mut self,
         event: Event,

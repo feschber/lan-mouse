@@ -91,6 +91,6 @@ wlroots = [
     "dep:wayland-protocols-misc",
 ]
 x11 = ["dep:x11"]
-remote_desktop_portal = ["dep:ashpd", "ashpd/inhibit"]
-libei = ["dep:reis", "dep:ashpd", "ashpd/inhibit"]
+remote_desktop_portal = ["dep:ashpd", "input-event/desktop_lock"]
+libei = ["dep:reis", "dep:ashpd", "input-event/desktop_lock"]
 uinput = ["dep:evdev"]

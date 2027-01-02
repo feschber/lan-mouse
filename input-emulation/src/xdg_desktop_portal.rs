@@ -1,5 +1,4 @@
 use std::{
-    future::{Future, poll_fn},
     sync::{Arc, Mutex},
     task::{Context, Poll},
 };
@@ -30,92 +29,69 @@ impl DesktopPortalEmulation {
             scroll_accumulator: Default::default(),
         })
     }
-}
 
-#[async_trait]
-impl Emulation for DesktopPortalEmulation {
-    async fn consume(
-        &mut self,
-        event: input_event::Event,
-        _client: EmulationHandle,
-    ) -> Result<(), EmulationError> {
-        let RemoteDesktopSession {
-            proxy,
-            session,
-            closed,
-            ..
-        } = &mut self.portal;
-        let scroll_accumulator = &mut self.scroll_accumulator;
-        let notify = async {
-            match event {
-                Pointer(p) => match p {
-                    PointerEvent::Motion { time: _, dx, dy } => {
-                        proxy
-                            .notify_pointer_motion(session, dx, dy, Default::default())
-                            .await?;
-                    }
-                    PointerEvent::Button {
-                        time: _,
-                        button,
-                        state,
-                    } => {
-                        let state = match state {
-                            0 => KeyState::Released,
-                            _ => KeyState::Pressed,
-                        };
-                        proxy
-                            .notify_pointer_button(
-                                session,
-                                button as i32,
-                                state,
-                                Default::default(),
-                            )
-                            .await?;
-                    }
-                    PointerEvent::AxisDiscrete120 { axis, value } => {
-                        // `value / 120` silently rounds a high-resolution wheel's
-                        // sub-detent deltas (16, 24, ...) down to zero, so scrolling
-                        // does nothing at all. Accumulate them into whole steps.
-                        let steps = scroll_accumulator.accumulate(axis, value);
-                        if steps != 0 {
-                            let axis = match axis {
-                                0 => Axis::Vertical,
-                                _ => Axis::Horizontal,
-                            };
-                            proxy
-                                .notify_pointer_axis_discrete(
-                                    session,
-                                    axis,
-                                    steps,
-                                    Default::default(),
-                                )
-                                .await?;
-                        }
-                    }
-                    PointerEvent::Axis {
-                        time: _,
-                        axis,
-                        value,
-                    } => {
+    async fn notify(&mut self, event: input_event::Event) -> Result<(), ashpd::Error> {
+        let RemoteDesktopSession { proxy, session, .. } = &self.portal;
+        match event {
+            Pointer(p) => match p {
+                PointerEvent::Motion { time: _, dx, dy } => {
+                    proxy
+                        .notify_pointer_motion(session, dx, dy, Default::default())
+                        .await?;
+                }
+                PointerEvent::Button {
+                    time: _,
+                    button,
+                    state,
+                } => {
+                    let state = match state {
+                        0 => KeyState::Released,
+                        _ => KeyState::Pressed,
+                    };
+                    proxy
+                        .notify_pointer_button(session, button as i32, state, Default::default())
+                        .await?;
+                }
+                PointerEvent::AxisDiscrete120 { axis, value } => {
+                    // `value / 120` silently rounds a high-resolution wheel's
+                    // sub-detent deltas (16, 24, ...) down to zero, so scrolling
+                    // does nothing at all. Accumulate them into whole steps.
+                    let steps = self.scroll_accumulator.accumulate(axis, value);
+                    if steps != 0 {
                         let axis = match axis {
                             0 => Axis::Vertical,
                             _ => Axis::Horizontal,
                         };
-                        let (dx, dy) = match axis {
-                            Axis::Vertical => (0., value),
-                            Axis::Horizontal => (value, 0.),
-                        };
                         proxy
-                            .notify_pointer_axis(
-                                session,
-                                dx,
-                                dy,
-                                NotifyPointerAxisOptions::default().set_finish(true),
-                            )
+                            .notify_pointer_axis_discrete(session, axis, steps, Default::default())
                             .await?;
                     }
-                },
-                Keyboard(k) => match k {
+                }
+                PointerEvent::Axis {
+                    time: _,
+                    axis,
+                    value,
+                } => {
+                    let axis = match axis {
+                        0 => Axis::Vertical,
+                        _ => Axis::Horizontal,
+                    };
+                    let (dx, dy) = match axis {
+                        Axis::Vertical => (0., value),
+                        Axis::Horizontal => (value, 0.),
+                    };
+                    proxy
+                        .notify_pointer_axis(
+                            session,
+                            dx,
+                            dy,
+                            NotifyPointerAxisOptions::default().set_finish(true),
+                        )
+                        .await?;
+                }
+            },
+            Keyboard(k) => {
+                match k {
                     KeyboardEvent::Key {
                         time: _,
                         key,
@@ -132,22 +108,21 @@ impl Emulation for DesktopPortalEmulation {
                     KeyboardEvent::Modifiers { .. } => {
                         // ignore
                     }
-                },
+                }
             }
-            Ok::<(), ashpd::Error>(())
-        };
-        futures::pin_mut!(notify);
-        poll_fn(|cx| {
-            // Prefer closure even when the notification reply is also ready.
-            if closed.poll_closed(cx).is_ready() {
-                return Poll::Ready(Err(EmulationError::EndOfStream));
-            }
-            notify
-                .as_mut()
-                .poll(cx)
-                .map(|result| result.map_err(notify_error))
-        })
-        .await
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl Emulation for DesktopPortalEmulation {
+    async fn consume(
+        &mut self,
+        event: input_event::Event,
+        _client: EmulationHandle,
+    ) -> Result<(), EmulationError> {
+        self.notify(event).await.map_err(notify_error)
     }
 
     async fn create(&mut self, _client: EmulationHandle) {}

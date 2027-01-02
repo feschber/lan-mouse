@@ -1999,12 +1999,15 @@ dependencies = [
 name = "input-event"
 version = "0.5.0"
 dependencies = [
+ "ashpd",
+ "futures",
  "futures-core",
  "log",
  "num_enum",
  "reis",
  "serde",
  "thiserror 2.0.18",
+ "tokio",
 ]
 
 [[package]]

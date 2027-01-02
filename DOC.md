@@ -16,10 +16,11 @@ for kernel readiness instead of spinning; input handling does not wait for a
 blocked socket, so session closure and shutdown remain responsive. A socket that
 accepts no data for five seconds is stalled and handled like session loss.
 
-When supported, both backends use the portal's session-state monitor to wait for
-desktop unlock before opening a replacement RemoteDesktop session. Monitoring
-does not inhibit screen locking. Portals without session monitoring retain the
-existing creation behavior, with a warning.
+When supported, the portal's session-state monitor is used to request sessions
+only while the desktop is unlocked, for emulation as well as capture. A request
+that is still pending when the desktop locks is withdrawn by closing its
+connection, and repeated after unlocking. Monitoring does not inhibit screen
+locking. Portals without it get the request immediately, with a warning.
 
 Both backends reuse the saved RemoteDesktop restore token. Tokens are opaque;
 if device selection rejects a cached token with `InvalidArgument`, the rejected
@@ -52,11 +53,9 @@ uses a dedicated portal connection so cancelling backend creation also releases
 its outstanding portal requests without interrupting input emulation.
 
 GNOME ends the capture session when the desktop locks. A permission dialog
-requested in the meantime can not be answered, so a new session is only
-requested while the desktop is unlocked. Input devices can be removed before the
-lock is reported: a request that is still pending when the desktop locks is
-withdrawn by closing its connection, and repeated after unlocking. Portals
-without session monitoring request the session immediately, with a warning.
+requested in the meantime can not be answered, so this waits for the desktop to
+be unlocked as described above. Input devices can be removed before the lock is
+reported, which is why a pending request has to be withdrawn.
 
 Client removals and release-binding changes are preserved during recovery;
 shutdown cancels both the pending retry and pending session creation.

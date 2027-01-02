@@ -19,8 +19,6 @@ pub mod error;
 mod proxy;
 
 #[cfg(libei)]
-mod desktop_lock;
-#[cfg(libei)]
 mod libei;
 
 #[cfg(target_os = "macos")]

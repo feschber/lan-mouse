@@ -1,7 +1,8 @@
 //! Avoids requests to the user while the desktop is locked.
 //!
-//! GNOME ends capture sessions when the desktop locks. If a new one is requested
-//! right away, its permission dialog can not be answered and may get lost.
+//! GNOME ends the portal sessions for input capture and emulation when the desktop
+//! locks. If a new one is requested right away, it can fail, or its permission
+//! dialog can not be answered and may get lost.
 
 use std::{pin::pin, sync::Arc, time::Duration};
 
@@ -18,10 +19,11 @@ use futures::{Future, Stream, StreamExt, stream::BoxStream};
 const INITIAL_STATE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Waits until the desktop is unlocked, then runs `request`. Returns `None` if
-/// the desktop is locked before it completes.
+/// the desktop is locked before it completes. Requests to the portal are only
+/// withdrawn once their connection is closed.
 ///
 /// If the portal does not report the lock state, `request` runs immediately.
-pub(crate) async fn while_unlocked<T>(request: impl Future<Output = T>) -> Option<T> {
+pub async fn while_unlocked<T>(request: impl Future<Output = T>) -> Option<T> {
     match Monitor::new().await {
         Ok(monitor) => {
             let Monitor { states, session } = monitor;
@@ -33,7 +35,7 @@ pub(crate) async fn while_unlocked<T>(request: impl Future<Output = T>) -> Optio
         }
         Err(e) => {
             // not implemented by every desktop portal
-            log::warn!("could not monitor desktop lock state before input capture: {e}");
+            log::warn!("could not monitor desktop lock state: {e}");
             Some(request.await)
         }
     }
@@ -83,7 +85,7 @@ async fn run_while_unlocked<T>(
         .await
         .unwrap_or_default();
     if locked == Some(true) {
-        log::info!("waiting for desktop unlock before requesting input capture");
+        log::info!("waiting for desktop unlock");
     }
     while locked == Some(true) {
         locked = states.next().await;
@@ -102,7 +104,7 @@ async fn run_while_unlocked<T>(
         biased;
         result = request => Some(result),
         _ = locked => {
-            log::info!("desktop locked, withdrawing the request for input capture");
+            log::info!("desktop locked, withdrawing the pending request");
             None
         }
     }

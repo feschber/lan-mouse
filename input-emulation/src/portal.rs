@@ -8,12 +8,12 @@ use std::{
 use ashpd::{
     desktop::{
         PersistMode, Session,
-        inhibit::InhibitProxy,
         remote_desktop::{DeviceType, RemoteDesktop, SelectDevicesOptions},
     },
     zbus::{self, zvariant},
 };
 use futures::{StreamExt, stream::BoxStream};
+use input_event::desktop_lock::while_unlocked;
 
 use crate::WindowIdentifier;
 
@@ -70,13 +70,20 @@ impl RemoteDesktopSession {
     pub(super) async fn new(
         window_identifier: Arc<Mutex<Option<WindowIdentifier>>>,
     ) -> Result<Self, ashpd::Error> {
-        // Cancellation drops this private connection and its portal resources,
-        // including a lock-state monitor or a pending authorization request.
-        let connection = zbus::Connection::session().await?;
-        if let Err(error) = wait_for_session_unlock(connection.clone()).await {
-            // Session monitoring is not implemented by every desktop portal.
-            log::warn!("could not monitor desktop lock state before input emulation: {error}");
+        loop {
+            let request = Self::request(window_identifier.clone());
+            if let Some(session) = while_unlocked(request).await {
+                return session;
+            }
         }
+    }
+
+    async fn request(
+        window_identifier: Arc<Mutex<Option<WindowIdentifier>>>,
+    ) -> Result<Self, ashpd::Error> {
+        // Cancellation drops this private connection and its portal resources,
+        // including a pending authorization request.
+        let connection = zbus::Connection::session().await?;
         let proxy = RemoteDesktop::with_connection(connection.clone()).await?;
         let token_path = get_token_file_path();
         let mut restore_token = read_token(&token_path);
@@ -192,42 +199,10 @@ fn invalidate_token(path: &Path, rejected: &str) -> io::Result<()> {
     Ok(())
 }
 
-async fn wait_until_unlocked(
-    mut states: impl futures::Stream<Item = bool> + Unpin,
-) -> Result<(), ashpd::Error> {
-    while let Some(screensaver_active) = states.next().await {
-        if !screensaver_active {
-            return Ok(());
-        }
-        log::info!("waiting for desktop unlock before creating input emulation");
-    }
-    Err(ashpd::Error::NoResponse)
-}
-
-async fn wait_for_session_unlock(connection: zbus::Connection) -> Result<(), ashpd::Error> {
-    let proxy = InhibitProxy::with_connection(connection).await?;
-    // Subscribe before creating the monitor so its initial state is not lost.
-    let states = proxy.receive_state_changed().await?;
-    let monitor = proxy.create_monitor(None, Default::default()).await?;
-    let result = async {
-        let mut closed = monitor.receive_closed().await?;
-        tokio::select! {
-            biased;
-            _ = closed.next() => Err(ashpd::Error::NoResponse),
-            result = wait_until_unlocked(states.map(|state| state.screensaver_active())) => result,
-        }
-    }
-    .await;
-    if let Err(error) = monitor.close().await {
-        log::debug!("failed to close session state monitor: {error}");
-    }
-    result
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use futures::{FutureExt, task::noop_waker_ref};
+    use futures::task::noop_waker_ref;
 
     #[test]
     fn cached_token_rejection_allows_only_one_fresh_attempt() {
@@ -310,30 +285,5 @@ mod tests {
                 .poll_closed(&mut Context::from_waker(noop_waker_ref()))
                 .is_pending()
         );
-    }
-
-    #[tokio::test]
-    async fn unlocked_desktop_allows_immediate_session_creation() {
-        let waiting = wait_until_unlocked(futures::stream::iter([false]));
-        assert!(matches!(waiting.now_or_never(), Some(Ok(()))));
-    }
-
-    #[tokio::test]
-    async fn locked_desktop_defers_creation_until_unlock() {
-        let (tx, rx) = futures::channel::mpsc::unbounded();
-        let waiting = wait_until_unlocked(rx);
-        tokio::pin!(waiting);
-        tx.unbounded_send(true).expect("state receiver");
-        assert!(waiting.as_mut().now_or_never().is_none());
-        tx.unbounded_send(false).expect("state receiver");
-        assert!(matches!(waiting.as_mut().now_or_never(), Some(Ok(()))));
-    }
-
-    #[tokio::test]
-    async fn closed_monitor_does_not_report_a_locked_desktop_as_unlocked() {
-        assert!(matches!(
-            wait_until_unlocked(futures::stream::iter([true])).await,
-            Err(ashpd::Error::NoResponse)
-        ));
     }
 }
