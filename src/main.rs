@@ -57,12 +57,12 @@ fn run() -> Result<(), LanMouseError> {
     let config = config::Config::new()?;
     match config.command() {
         Some(command) => match command {
-            Command::TestEmulation(args) => run_async(move || emulation_test::run(config, args))?,
-            Command::TestCapture(args) => run_async(move || capture_test::run(config, args))?,
-            Command::Cli(cli_args) => run_async(move || lan_mouse_cli::run(cli_args))?,
+            Command::TestEmulation(args) => run_async(emulation_test::run(config, args))?,
+            Command::TestCapture(args) => run_capture(move || capture_test::run(config, args))?,
+            Command::Cli(cli_args) => run_async(lan_mouse_cli::run(cli_args))?,
             Command::Daemon => {
                 // if daemon is specified we run the service
-                match run_async(move || run_service(config)) {
+                match run_capture(move || run_service(config)) {
                     Err(LanMouseError::Service(ServiceError::IpcListen(
                         IpcListenerCreationError::AlreadyRunning,
                     ))) => log::info!("service already running!"),
@@ -100,7 +100,7 @@ fn run() -> Result<(), LanMouseError> {
             #[cfg(not(feature = "gtk"))]
             {
                 // run daemon if gtk is diabled
-                match run_async(move || run_service(config)) {
+                match run_capture(move || run_service(config)) {
                     Err(LanMouseError::Service(ServiceError::IpcListen(
                         IpcListenerCreationError::AlreadyRunning,
                     ))) => log::info!("service already running!"),
@@ -113,22 +113,22 @@ fn run() -> Result<(), LanMouseError> {
     Ok(())
 }
 
-fn run_async<F, E>(make_future: impl FnOnce() -> F + Send) -> Result<(), LanMouseError>
+/// Like [`run_async`], for futures that capture input.
+///
+/// On macOS this needs the main thread for the AppKit event loop, so the
+/// future is created and run on another one.
+fn run_capture<F, E>(make_future: impl FnOnce() -> F + Send) -> Result<(), LanMouseError>
 where
     F: Future<Output = Result<(), E>>,
     LanMouseError: From<E>,
 {
+    let run = move || run_async(make_future());
     #[cfg(target_os = "macos")]
-    {
-        macos_event_loop::run(move || run_async_local(make_future()))
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        run_async_local(make_future())
-    }
+    let run = move || macos_event_loop::run(run);
+    run()
 }
 
-fn run_async_local<F, E>(future: F) -> Result<(), LanMouseError>
+fn run_async<F, E>(f: F) -> Result<(), LanMouseError>
 where
     F: Future<Output = Result<(), E>>,
     LanMouseError: From<E>,
@@ -140,7 +140,7 @@ where
         .build()?;
 
     // run async event loop
-    Ok(runtime.block_on(LocalSet::new().run_until(future))?)
+    Ok(runtime.block_on(LocalSet::new().run_until(f))?)
 }
 
 #[cfg(feature = "gtk")]
