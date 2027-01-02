@@ -94,10 +94,13 @@ impl Emulation for WindowsEmulation {
     async fn create(&mut self, _handle: EmulationHandle) {}
 
     async fn destroy(&mut self, _handle: EmulationHandle) {
+        self.kill_repeat_task();
         self.motion_remainder = (0.0, 0.0);
     }
 
-    async fn terminate(&mut self) {}
+    async fn terminate(&mut self) {
+        self.kill_repeat_task();
+    }
 }
 
 impl WindowsEmulation {
@@ -123,12 +126,7 @@ impl WindowsEmulation {
 
 fn send_input_safe(input: INPUT) {
     unsafe {
-        loop {
-            /* retval = number of successfully submitted events */
-            if SendInput(&[input], std::mem::size_of::<INPUT>() as i32) > 0 {
-                break;
-            }
-        }
+        SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
     }
 }
 
