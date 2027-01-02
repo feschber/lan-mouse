@@ -87,3 +87,16 @@ the sender sends `Leave` or the cursor returns to the sender, in which case the 
 the receiver knows about. If this is the current one, the sender releases its capture. Otherwise the
 `Enter` got lost and the sender repeats it.
 
+## Display layout on macOS
+
+CoreGraphics only reports display changes made by other processes, e.g. System Settings, while
+the main thread runs the AppKit event loop. Everything that captures input therefore runs on a
+second thread. The event loop is stopped once that thread is done.
+
+A change replaces the whole display layout, so that the desktop also shrinks if a display is
+removed. The captured cursor is always kept inside of a display, because the desktop can contain
+gaps. If its display is moved or removed, the cursor is moved to the closest remaining one at
+the same edge.
+
+The position of a client refers to the edge of the entire desktop, not of a single display.
+

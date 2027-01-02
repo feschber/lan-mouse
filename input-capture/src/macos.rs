@@ -10,7 +10,7 @@ use core_foundation::{
 };
 use core_graphics::{
     base::{CGError, kCGErrorSuccess},
-    display::{CGDisplay, CGPoint},
+    display::{CGDisplay, CGPoint, CGRect},
     event::{
         CGEvent, CGEventField, CGEventFlags, CGEventTap, CGEventTapLocation, CGEventTapOptions,
         CGEventTapPlacement, CGEventTapProxy, CGEventType, CallbackResult, EventField,
@@ -28,22 +28,104 @@ use std::{
     collections::HashSet,
     ffi::{CString, c_char},
     pin::Pin,
-    sync::{Arc, OnceLock},
+    sync::{Arc, LazyLock, OnceLock},
     task::{Context, Poll, ready},
     thread::{self},
 };
 use tokio::sync::{
     Mutex,
     mpsc::{self, Receiver, Sender},
-    oneshot,
+    oneshot, watch,
 };
 
-#[derive(Debug, Default)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Bounds {
     xmin: f64,
     xmax: f64,
     ymin: f64,
     ymax: f64,
+}
+
+impl From<CGRect> for Bounds {
+    fn from(rect: CGRect) -> Self {
+        Self {
+            xmin: rect.origin.x,
+            xmax: rect.origin.x + rect.size.width,
+            ymin: rect.origin.y,
+            ymax: rect.origin.y + rect.size.height,
+        }
+    }
+}
+
+impl Bounds {
+    fn union(self, other: Self) -> Self {
+        Self {
+            xmin: self.xmin.min(other.xmin),
+            xmax: self.xmax.max(other.xmax),
+            ymin: self.ymin.min(other.ymin),
+            ymax: self.ymax.max(other.ymax),
+        }
+    }
+}
+
+/// The arrangement of the active displays
+#[derive(Debug, PartialEq)]
+struct DisplayLayout {
+    /// bounds of each display, at least one
+    displays: Vec<Bounds>,
+    /// bounds of the entire desktop
+    desktop: Bounds,
+}
+
+impl DisplayLayout {
+    /// distance between the captured cursor and the edges of its display
+    const EDGE_OFFSET: f64 = 1.0;
+
+    /// Returns `None` if there is no display the cursor could be on.
+    fn new(displays: impl Iterator<Item = Bounds>) -> Option<Self> {
+        let min_size = 2.0 * Self::EDGE_OFFSET;
+        let displays: Vec<_> = displays
+            .filter(|d| d.xmax - d.xmin >= min_size && d.ymax - d.ymin >= min_size)
+            .collect();
+        let desktop = displays.iter().copied().reduce(Bounds::union)?;
+        Some(Self { displays, desktop })
+    }
+
+    fn current() -> Result<Self, MacosCaptureCreationError> {
+        let ids =
+            CGDisplay::active_displays().map_err(MacosCaptureCreationError::ActiveDisplays)?;
+        Self::new(ids.into_iter().map(|id| CGDisplay::new(id).bounds().into()))
+            .ok_or(MacosCaptureCreationError::NoDisplay)
+    }
+
+    /// The position closest to `point` where the cursor can be kept while it is
+    /// captured at the given edge of the desktop.
+    ///
+    /// The desktop can contain gaps, so this has to be inside of a display.
+    fn anchor(&self, edge: Position, point: CGPoint) -> CGPoint {
+        let distance = |p: &CGPoint| (p.x - point.x).hypot(p.y - point.y);
+        self.displays
+            .iter()
+            .filter(|d| match edge {
+                Position::Left => d.xmin == self.desktop.xmin,
+                Position::Right => d.xmax == self.desktop.xmax,
+                Position::Top => d.ymin == self.desktop.ymin,
+                Position::Bottom => d.ymax == self.desktop.ymax,
+            })
+            .map(|d| {
+                let (xmin, xmax) = (d.xmin + Self::EDGE_OFFSET, d.xmax - Self::EDGE_OFFSET);
+                let (ymin, ymax) = (d.ymin + Self::EDGE_OFFSET, d.ymax - Self::EDGE_OFFSET);
+                let (x, y) = (point.x.clamp(xmin, xmax), point.y.clamp(ymin, ymax));
+                match edge {
+                    Position::Left => CGPoint::new(xmin, y),
+                    Position::Right => CGPoint::new(xmax, y),
+                    Position::Top => CGPoint::new(x, ymin),
+                    Position::Bottom => CGPoint::new(x, ymax),
+                }
+            })
+            .min_by(|a, b| distance(a).total_cmp(&distance(b)))
+            .expect("every edge of the desktop belongs to a display")
+    }
 }
 
 #[derive(Debug)]
@@ -54,8 +136,8 @@ struct InputCaptureState {
     current_pos: Option<Position>,
     /// position where the cursor was captured
     enter_position: Option<CGPoint>,
-    /// bounds of the input capture area
-    bounds: Bounds,
+    /// the displays that make up the input capture area
+    layout: DisplayLayout,
     /// current state of modifier keys
     modifier_state: XMods,
 }
@@ -66,26 +148,24 @@ enum ProducerEvent {
     Create(Position),
     Destroy(Position),
     EventTapDisabled,
-    DisplayReconfigured,
 }
 
 impl InputCaptureState {
     fn new() -> Result<Self, MacosCaptureCreationError> {
-        let mut res = Self {
+        Ok(Self {
             active_clients: Lazy::new(HashSet::new),
             current_pos: None,
             enter_position: None,
-            bounds: Bounds::default(),
+            layout: DisplayLayout::current()?,
             modifier_state: Default::default(),
-        };
-        res.update_bounds()?;
-        Ok(res)
+        })
     }
 
     fn crossed(&mut self, event: &CGEvent) -> Option<Position> {
         let location = event.location();
         let relative_x = event.get_double_value_field(EventField::MOUSE_EVENT_DELTA_X);
         let relative_y = event.get_double_value_field(EventField::MOUSE_EVENT_DELTA_Y);
+        let desktop = self.layout.desktop;
 
         // The cursor can rest exactly on the left / top bound, so the motion
         // must also point towards the barrier. Otherwise moving along the
@@ -93,16 +173,16 @@ impl InputCaptureState {
         for &position in self.active_clients.iter() {
             if (position == Position::Left
                 && relative_x < 0.0
-                && (location.x + relative_x) <= self.bounds.xmin)
+                && (location.x + relative_x) <= desktop.xmin)
                 || (position == Position::Right
                     && relative_x > 0.0
-                    && (location.x + relative_x) >= self.bounds.xmax)
+                    && (location.x + relative_x) >= desktop.xmax)
                 || (position == Position::Top
                     && relative_y < 0.0
-                    && (location.y + relative_y) <= self.bounds.ymin)
+                    && (location.y + relative_y) <= desktop.ymin)
                 || (position == Position::Bottom
                     && relative_y > 0.0
-                    && (location.y + relative_y) >= self.bounds.ymax)
+                    && (location.y + relative_y) >= desktop.ymax)
             {
                 log::debug!("Crossed barrier into position: {position:?}");
                 return Some(position);
@@ -111,20 +191,18 @@ impl InputCaptureState {
         None
     }
 
-    // Get the max bounds of all displays
-    fn update_bounds(&mut self) -> Result<(), MacosCaptureCreationError> {
-        let active_ids =
-            CGDisplay::active_displays().map_err(MacosCaptureCreationError::ActiveDisplays)?;
-        active_ids.iter().for_each(|d| {
-            let bounds = CGDisplay::new(*d).bounds();
-            self.bounds.xmin = self.bounds.xmin.min(bounds.origin.x);
-            self.bounds.xmax = self.bounds.xmax.max(bounds.origin.x + bounds.size.width);
-            self.bounds.ymin = self.bounds.ymin.min(bounds.origin.y);
-            self.bounds.ymax = self.bounds.ymax.max(bounds.origin.y + bounds.size.height);
-        });
-
-        log::debug!("Updated displays bounds: {0:?}", self.bounds);
-        Ok(())
+    /// Use a new display layout and keep a captured cursor inside of it.
+    fn set_layout(&mut self, layout: DisplayLayout) {
+        // macOS reports a change once per display
+        if self.layout == layout {
+            return;
+        }
+        log::info!("display layout changed: {layout:?}");
+        self.layout = layout;
+        if let (Some(edge), Some(anchor)) = (self.current_pos, self.enter_position) {
+            self.enter_position = Some(self.layout.anchor(edge, anchor));
+            self.reset_cursor().unwrap_or_else(|e| log::warn!("{e}"));
+        }
     }
 
     /// Start the input capture by hiding the cursor and keeping it at the edge.
@@ -137,16 +215,7 @@ impl InputCaptureState {
         // not updated while nothing is captured, e.g. when the keys of the
         // release bind are released
         self.modifier_state = pressed_modifiers(event);
-        let mut location = event.location();
-        let edge_offset = 1.0;
-        // move cursor location to display bounds
-        match position {
-            Position::Left => location.x = self.bounds.xmin + edge_offset,
-            Position::Right => location.x = self.bounds.xmax - edge_offset,
-            Position::Top => location.y = self.bounds.ymin + edge_offset,
-            Position::Bottom => location.y = self.bounds.ymax - edge_offset,
-        };
-        self.enter_position = Some(location);
+        self.enter_position = Some(self.layout.anchor(position, event.location()));
         self.reset_cursor()
     }
 
@@ -199,20 +268,6 @@ impl InputCaptureState {
                     self.current_pos = None;
                 }
                 return Err(CaptureError::EventTapDisabled);
-            }
-            ProducerEvent::DisplayReconfigured => {
-                // The macOS display configuration changed — a monitor
-                // was plugged in/out, the resolution changed, the
-                // arrangement was rearranged, etc. Re-fetch the
-                // active-display bounds so barrier crossings and the
-                // cursor-warp on capture-start use the current
-                // geometry instead of whatever was true at process
-                // start.
-                if let Err(e) = self.update_bounds() {
-                    log::warn!("failed to refresh display bounds: {e}");
-                } else {
-                    log::info!("display reconfigured: {:?}", self.bounds);
-                }
             }
         };
         Ok(())
@@ -618,9 +673,6 @@ fn event_tap_thread(
     ready: std::sync::mpsc::Sender<Result<CFRunLoop, MacosCaptureCreationError>>,
     exit: oneshot::Sender<()>,
 ) {
-    // Clone now: create_event_tap consumes notify_tx into its closure.
-    let display_notify_tx = notify_tx.clone();
-
     let _tap = match create_event_tap(client_state, notify_tx, event_tx) {
         Err(e) => {
             ready.send(Err(e)).expect("channel closed");
@@ -633,59 +685,46 @@ fn event_tap_thread(
         }
     };
 
-    // Register a Quartz display-reconfiguration callback so the
-    // capture state's bounds get refreshed when the user plugs in a
-    // monitor, changes resolution, or rearranges displays. The
-    // callback runs on this thread's CFRunLoop. Box-leak the sender
-    // so the C side has a stable user_info pointer; reclaim it after
-    // the run loop exits.
-    let display_user_info = Box::into_raw(Box::new(display_notify_tx)) as *mut c_void;
-    unsafe {
-        CGDisplayRegisterReconfigurationCallback(
-            display_reconfiguration_callback,
-            display_user_info,
-        );
-    }
-
     log::debug!("running CFRunLoop...");
     CFRunLoop::run_current();
     log::debug!("event tap thread exiting!...");
 
-    unsafe {
-        CGDisplayRemoveReconfigurationCallback(display_reconfiguration_callback, display_user_info);
-        // Reclaim the leaked sender Box so we don't leak a tokio
-        // channel sender on every capture create/destroy cycle.
-        drop(Box::from_raw(
-            display_user_info as *mut Sender<ProducerEvent>,
-        ));
-    }
-
     let _ = exit.send(());
+}
+
+/// notifies about changes of the display layout
+static DISPLAY_CHANGES: LazyLock<watch::Sender<()>> = LazyLock::new(Default::default);
+
+/// Subscribe to changes of the display layout.
+///
+/// The notifications are only delivered while the main thread runs the
+/// AppKit event loop.
+fn display_changes() -> Result<watch::Receiver<()>, MacosCaptureCreationError> {
+    // once for the lifetime of the process
+    static REGISTRATION: LazyLock<CGError> = LazyLock::new(|| unsafe {
+        CGDisplayRegisterReconfigurationCallback(
+            display_reconfiguration_callback,
+            std::ptr::null_mut(),
+        )
+    });
+    let changes = DISPLAY_CHANGES.subscribe();
+    match *REGISTRATION {
+        e if e == kCGErrorSuccess => Ok(changes),
+        e => Err(MacosCaptureCreationError::DisplayCallback(e)),
+    }
 }
 
 /// Quartz display-reconfiguration callback. Fires twice per change:
 /// once with `kCGDisplayBeginConfigurationFlag` set (BEFORE the
 /// change is applied — the bounds are still stale at this point),
 /// then again afterwards with the actual change flags (Add, Remove,
-/// Mode, DesktopShapeChanged, etc.). Skip the begin phase; on the
-/// real notification, kick the producer task to refresh bounds.
-extern "C" fn display_reconfiguration_callback(_display: u32, flags: u32, user_info: *mut c_void) {
+/// Mode, DesktopShapeChanged, etc.). Skip the begin phase.
+extern "C" fn display_reconfiguration_callback(_display: u32, flags: u32, _user_info: *mut c_void) {
     const K_CG_DISPLAY_BEGIN_CONFIGURATION_FLAG: u32 = 1 << 0;
     if flags & K_CG_DISPLAY_BEGIN_CONFIGURATION_FLAG != 0 {
         return;
     }
-    if user_info.is_null() {
-        return;
-    }
-    // SAFETY: user_info is a Box::into_raw of Sender<ProducerEvent>
-    // owned by `event_tap_thread`. It's valid for the lifetime of
-    // that thread; the registration is removed before the box is
-    // freed. The callback only fires while the run loop is running
-    // on that thread, so we know the box is live here.
-    let sender = unsafe { &*(user_info as *const Sender<ProducerEvent>) };
-    if let Err(e) = sender.blocking_send(ProducerEvent::DisplayReconfigured) {
-        log::warn!("failed to notify display reconfiguration: {e}");
-    }
+    DISPLAY_CHANGES.send_replace(());
 }
 
 pub struct MacOSInputCapture {
@@ -698,6 +737,8 @@ impl MacOSInputCapture {
     pub async fn new() -> Result<Self, MacosCaptureCreationError> {
         request_macos_capture_permissions()?;
 
+        // subscribe before querying the displays to not miss a change in between
+        let mut display_changes = display_changes()?;
         let state = Arc::new(Mutex::new(InputCaptureState::new()?));
         let (event_tx, event_rx) = mpsc::channel(32);
         let (notify_tx, mut notify_rx) = mpsc::channel(32);
@@ -735,6 +776,13 @@ impl MacOSInputCapture {
                         state.handle_producer_event(producer_event).await.unwrap_or_else(|e| {
                             log::error!("Failed to handle producer event: {e}");
                         })
+                    }
+                    Ok(()) = display_changes.changed() => {
+                        // queried without holding the lock, which would delay mouse events
+                        match DisplayLayout::current() {
+                            Ok(layout) => state.lock().await.set_layout(layout),
+                            Err(e) => log::warn!("failed to refresh the display layout: {e}"),
+                        }
                     }
                     _ = &mut tap_exit_rx => break,
                 }
@@ -869,10 +917,6 @@ extern "C" {
         callback: extern "C" fn(u32, u32, *mut c_void),
         user_info: *mut c_void,
     ) -> CGError;
-    fn CGDisplayRemoveReconfigurationCallback(
-        callback: extern "C" fn(u32, u32, *mut c_void),
-        user_info: *mut c_void,
-    ) -> CGError;
 }
 
 #[link(name = "ApplicationServices", kind = "framework")]
@@ -923,5 +967,109 @@ bitflags! {
         const Mod3Mask = (1<<5);
         const Mod4Mask = (1<<6);
         const Mod5Mask = (1<<7);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn display(x: f64, y: f64, width: f64, height: f64) -> Bounds {
+        Bounds {
+            xmin: x,
+            xmax: x + width,
+            ymin: y,
+            ymax: y + height,
+        }
+    }
+
+    fn layout<const N: usize>(displays: [Bounds; N]) -> DisplayLayout {
+        DisplayLayout::new(displays.into_iter()).unwrap()
+    }
+
+    fn anchor(layout: &DisplayLayout, edge: Position, x: f64, y: f64) -> (f64, f64) {
+        let anchor = layout.anchor(edge, CGPoint::new(x, y));
+        (anchor.x, anchor.y)
+    }
+
+    #[test]
+    fn desktop_spans_all_displays() {
+        let layout = layout([
+            display(0.0, 0.0, 1800.0, 1169.0),
+            display(-1280.0, 369.0, 1280.0, 800.0),
+            display(520.0, -800.0, 1280.0, 800.0),
+        ]);
+        assert_eq!(layout.desktop, display(-1280.0, -800.0, 3080.0, 1969.0));
+    }
+
+    #[test]
+    fn desktop_does_not_have_to_contain_the_origin() {
+        let only = display(500.0, 200.0, 800.0, 600.0);
+        assert_eq!(layout([only]).desktop, only);
+    }
+
+    #[test]
+    fn displays_without_an_area_are_ignored() {
+        let empty = display(-50.0, 0.0, 0.0, 0.0);
+        let real = display(0.0, 0.0, 800.0, 600.0);
+        assert_eq!(layout([empty, real]), layout([real]));
+        assert_eq!(DisplayLayout::new([empty].into_iter()), None);
+    }
+
+    #[test]
+    fn anchor_keeps_the_position_along_the_edge() {
+        let layout = layout([display(0.0, 0.0, 800.0, 600.0)]);
+        assert_eq!(anchor(&layout, Position::Left, 0.0, 70.0), (1.0, 70.0));
+        assert_eq!(anchor(&layout, Position::Right, 800.0, 70.0), (799.0, 70.0));
+        assert_eq!(anchor(&layout, Position::Top, 70.0, 0.0), (70.0, 1.0));
+        assert_eq!(
+            anchor(&layout, Position::Bottom, 70.0, 600.0),
+            (70.0, 599.0)
+        );
+    }
+
+    #[test]
+    fn anchor_avoids_gaps_beside_a_display() {
+        let layout = layout([
+            display(0.0, 0.0, 1800.0, 1169.0),
+            display(520.0, -800.0, 1280.0, 800.0),
+        ]);
+        assert_eq!(anchor(&layout, Position::Top, 100.0, 1.0), (521.0, -799.0));
+    }
+
+    #[test]
+    fn anchor_uses_the_closest_display_at_the_edge() {
+        let layout = layout([
+            display(0.0, 0.0, 1800.0, 1169.0),
+            display(1800.0, 369.0, 1280.0, 800.0),
+        ]);
+        let anchor = anchor(&layout, Position::Bottom, 2500.0, 1000.0);
+        assert_eq!(anchor, (2500.0, 1168.0));
+    }
+
+    #[test]
+    fn anchor_moves_to_a_remaining_display() {
+        let layout = layout([display(0.0, 0.0, 1800.0, 1169.0)]);
+        let anchor = anchor(&layout, Position::Right, 3079.0, 700.0);
+        assert_eq!(anchor, (1799.0, 700.0));
+    }
+
+    #[test]
+    fn rearranging_displays_moves_the_anchor_within_the_same_desktop() {
+        let center = display(0.0, 0.0, 100.0, 100.0);
+        let before = layout([
+            center,
+            display(-100.0, -100.0, 100.0, 100.0),
+            display(100.0, 0.0, 100.0, 100.0),
+        ]);
+        let after = layout([
+            center,
+            display(-100.0, 0.0, 100.0, 100.0),
+            display(100.0, -100.0, 100.0, 100.0),
+        ]);
+        assert_eq!(before.desktop, after.desktop);
+        assert_ne!(before, after);
+        assert_eq!(anchor(&before, Position::Top, -50.0, -99.0), (-50.0, -99.0));
+        assert_eq!(anchor(&after, Position::Top, -50.0, -99.0), (101.0, -99.0));
     }
 }

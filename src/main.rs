@@ -15,6 +15,9 @@ use std::{future::Future, io, process};
 use thiserror::Error;
 use tokio::task::LocalSet;
 
+#[cfg(target_os = "macos")]
+mod macos_event_loop;
+
 #[derive(Debug, Error)]
 enum LanMouseError {
     #[error(transparent)]
@@ -55,11 +58,11 @@ fn run() -> Result<(), LanMouseError> {
     match config.command() {
         Some(command) => match command {
             Command::TestEmulation(args) => run_async(emulation_test::run(config, args))?,
-            Command::TestCapture(args) => run_async(capture_test::run(config, args))?,
+            Command::TestCapture(args) => run_capture(move || capture_test::run(config, args))?,
             Command::Cli(cli_args) => run_async(lan_mouse_cli::run(cli_args))?,
             Command::Daemon => {
                 // if daemon is specified we run the service
-                match run_async(run_service(config)) {
+                match run_capture(move || run_service(config)) {
                     Err(LanMouseError::Service(ServiceError::IpcListen(
                         IpcListenerCreationError::AlreadyRunning,
                     ))) => log::info!("service already running!"),
@@ -97,7 +100,7 @@ fn run() -> Result<(), LanMouseError> {
             #[cfg(not(feature = "gtk"))]
             {
                 // run daemon if gtk is diabled
-                match run_async(run_service(config)) {
+                match run_capture(move || run_service(config)) {
                     Err(LanMouseError::Service(ServiceError::IpcListen(
                         IpcListenerCreationError::AlreadyRunning,
                     ))) => log::info!("service already running!"),
@@ -108,6 +111,21 @@ fn run() -> Result<(), LanMouseError> {
     }
 
     Ok(())
+}
+
+/// Like [`run_async`], for futures that capture input.
+///
+/// On macOS this needs the main thread for the AppKit event loop, so the
+/// future is created and run on another one.
+fn run_capture<F, E>(make_future: impl FnOnce() -> F + Send) -> Result<(), LanMouseError>
+where
+    F: Future<Output = Result<(), E>>,
+    LanMouseError: From<E>,
+{
+    let run = move || run_async(make_future());
+    #[cfg(target_os = "macos")]
+    let run = move || macos_event_loop::run(run);
+    run()
 }
 
 fn run_async<F, E>(f: F) -> Result<(), LanMouseError>
