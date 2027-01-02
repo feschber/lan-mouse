@@ -10,7 +10,7 @@ use core_foundation::{
 };
 use core_graphics::{
     base::{CGError, kCGErrorSuccess},
-    display::{CGDisplay, CGPoint},
+    display::{CGDisplay, CGPoint, CGRect},
     event::{
         CGEvent, CGEventField, CGEventFlags, CGEventTap, CGEventTapLocation, CGEventTapOptions,
         CGEventTapPlacement, CGEventTapProxy, CGEventType, CallbackResult, EventField,
@@ -38,12 +38,40 @@ use tokio::sync::{
     oneshot,
 };
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq)]
 struct Bounds {
     xmin: f64,
     xmax: f64,
     ymin: f64,
     ymax: f64,
+}
+
+impl Bounds {
+    fn from_rects(rects: impl IntoIterator<Item = CGRect>) -> Option<Self> {
+        let mut xmin = f64::INFINITY;
+        let mut xmax = f64::NEG_INFINITY;
+        let mut ymin = f64::INFINITY;
+        let mut ymax = f64::NEG_INFINITY;
+        let mut found = false;
+
+        for rect in rects {
+            if rect.size.width <= 0.0 || rect.size.height <= 0.0 {
+                continue;
+            }
+            xmin = xmin.min(rect.origin.x);
+            xmax = xmax.max(rect.origin.x + rect.size.width);
+            ymin = ymin.min(rect.origin.y);
+            ymax = ymax.max(rect.origin.y + rect.size.height);
+            found = true;
+        }
+
+        found.then_some(Self {
+            xmin,
+            xmax,
+            ymin,
+            ymax,
+        })
+    }
 }
 
 #[derive(Debug)]
@@ -111,17 +139,16 @@ impl InputCaptureState {
         None
     }
 
-    // Get the max bounds of all displays
     fn update_bounds(&mut self) -> Result<(), MacosCaptureCreationError> {
         let active_ids =
             CGDisplay::active_displays().map_err(MacosCaptureCreationError::ActiveDisplays)?;
-        active_ids.iter().for_each(|d| {
-            let bounds = CGDisplay::new(*d).bounds();
-            self.bounds.xmin = self.bounds.xmin.min(bounds.origin.x);
-            self.bounds.xmax = self.bounds.xmax.max(bounds.origin.x + bounds.size.width);
-            self.bounds.ymin = self.bounds.ymin.min(bounds.origin.y);
-            self.bounds.ymax = self.bounds.ymax.max(bounds.origin.y + bounds.size.height);
-        });
+        let Some(bounds) =
+            Bounds::from_rects(active_ids.iter().map(|d| CGDisplay::new(*d).bounds()))
+        else {
+            log::warn!("no non-empty active display bounds found; keeping previous bounds");
+            return Ok(());
+        };
+        self.bounds = bounds;
 
         log::debug!("Updated displays bounds: {0:?}", self.bounds);
         Ok(())
@@ -923,5 +950,65 @@ bitflags! {
         const Mod3Mask = (1<<5);
         const Mod4Mask = (1<<6);
         const Mod5Mask = (1<<7);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Bounds;
+    use core_graphics::display::{CGPoint, CGRect, CGSize};
+
+    fn rect(x: f64, y: f64, width: f64, height: f64) -> CGRect {
+        CGRect::new(&CGPoint::new(x, y), &CGSize::new(width, height))
+    }
+
+    #[test]
+    fn bounds_union_of_multiple_displays() {
+        let bounds = Bounds::from_rects([
+            rect(-2560.0, 0.0, 2560.0, 1440.0),
+            rect(0.0, 0.0, 1496.0, 967.0),
+        ]);
+        assert_eq!(
+            bounds,
+            Some(Bounds {
+                xmin: -2560.0,
+                xmax: 1496.0,
+                ymin: 0.0,
+                ymax: 1440.0,
+            })
+        );
+    }
+
+    #[test]
+    fn bounds_shrink_after_reconfiguration() {
+        let single_wide = Bounds::from_rects([rect(0.0, 0.0, 2560.0, 1440.0)]).unwrap();
+        assert_eq!(single_wide.xmax, 2560.0);
+
+        let dual_shifted = Bounds::from_rects([
+            rect(-2560.0, 0.0, 2560.0, 1440.0),
+            rect(0.0, 0.0, 1496.0, 967.0),
+        ])
+        .unwrap();
+        assert_eq!(dual_shifted.xmin, -2560.0);
+        assert_eq!(dual_shifted.xmax, 1496.0);
+
+        let single_narrow = Bounds::from_rects([rect(0.0, 0.0, 1496.0, 967.0)]).unwrap();
+        assert_eq!(single_narrow.xmin, 0.0);
+        assert_eq!(single_narrow.xmax, 1496.0);
+    }
+
+    #[test]
+    fn bounds_ignores_empty_rects_and_returns_none_when_none_valid() {
+        assert_eq!(Bounds::from_rects([]), None);
+        assert_eq!(Bounds::from_rects([rect(0.0, 0.0, 0.0, 0.0)]), None);
+        assert_eq!(
+            Bounds::from_rects([rect(0.0, 0.0, 0.0, 0.0), rect(100.0, 50.0, 800.0, 600.0),]),
+            Some(Bounds {
+                xmin: 100.0,
+                xmax: 900.0,
+                ymin: 50.0,
+                ymax: 650.0,
+            })
+        );
     }
 }
